@@ -44,6 +44,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <sstream>
 #include <string>
 
 static int g_fail = 0;
@@ -327,6 +328,108 @@ int main(int argc, char** argv)
         check(inside.find("scenery 0 50: inside the walls") != std::string::npos && outside.find("scenery") == std::string::npos,
               "...scenery inside the walls is, and scenery past the rim is not");
         check(KartArena::Solid(out, Fixed::Zero(), KartArena::F(128)).IsZero(), "scenery is not ground");
+
+        // ── 5b. room under it: a hole to drive through, shells to drive up ──
+        std::printf("\n-- 5b. room under a shape --\n");
+        const Fixed climb = KartArena::F(35, 100), nose = KartArena::F(7, 10);
+        // A kart's way over the ground, as KartBattle::groundLocked takes it: a
+        // step a twentieth of a unit (3 u/s at 50 Hz is far slower than a kart
+        // drives; slower is stricter), its feet on what Height says is under
+        // them, stopped where the ground rises more than climb() in a step or
+        // noseRise() 0.9 ahead. How far it gets, and the highest it stood.
+        auto drive = [&](const KartArena::Map& dm, double x0, double z0, double dx, double dz, double far, double& top) {
+            Fixed feet = KartArena::Height(dm, Fixed::From(x0), Fixed::From(z0), Fixed::Zero(), climb);
+            top = feet.ToDouble();
+            double went = 0.0;
+            for (; went < far; went += 0.05)
+            {
+                const double x = x0 + dx * (went + 0.05), z = z0 + dz * (went + 0.05);
+                const Fixed g = KartArena::Height(dm, Fixed::From(x), Fixed::From(z), feet, climb);
+                const Fixed n = KartArena::Height(dm, Fixed::From(x + dx * 0.9), Fixed::From(z + dz * 0.9), feet, climb);
+                if (g - feet > climb || n - feet > nose) break;
+                feet = g;
+                top = std::max(top, feet.ToDouble());
+            }
+            return went;
+        };
+        // The desert's: its corner pyramids 0.4 its size, apart; its top on their apexes.
+        verb(great, "Pyramid.SetFractal", "1, 0.4");
+        KartArena::Map hm2;
+        hm2.shapes.push_back(shape(great, 0.0f, 0.0f, 45));
+        KartArena::Prepare(hm2);
+        const Fixed f0 = Fixed::Zero();
+        const double top0 = KartArena::Top(hm2, f0, f0).ToDouble();
+        const double under = KartArena::Height(hm2, f0, f0, f0, climb).ToDouble();
+        const double shot = KartArena::Height(hm2, f0, f0, KartArena::F(2), Fixed::Zero()).ToDouble();
+        const double roof = KartArena::Height(hm2, f0, f0, KartArena::F(5), Fixed::Zero()).ToDouble();
+        std::printf("        (its top over the middle %.4f; the ground there for a kart on the floor %.4f, a shot 2 up %.4f, one in its top %.4f)\n",
+                    top0, under, shot, roof);
+        check(std::fabs(top0 - 10.0) < 1e-4 && std::fabs(under) < 1e-6 && std::fabs(shot) < 1e-6 && roof > 9.0,
+              "the hole is a hole: over the middle its top is 10 up, and under it the floor -- for a kart, and a shot -- but in it, its top");
+        double hi = 0.0;
+        const double ns = drive(hm2, 0.0, -40.0, 0.0, 1.0, 80.0, hi);
+        double hi2 = 0.0;
+        const double ew = drive(hm2, -40.0, 0.0, 1.0, 0.0, 80.0, hi2);
+        std::printf("        (driven north through it %.1f of 80, at most %.3f up; east %.1f, at most %.3f up)\n", ns, hi, ew, hi2);
+        check(ns >= 80.0 - 1e-6 && ew >= 80.0 - 1e-6 && hi < 1e-6 && hi2 < 1e-6,
+              "...a kart drives straight through it, north to south and east to west, on the floor all the way");
+        double side = 0.0;
+        // Nine east of the way, over a corner one's shoulder under the top
+        // there is room (2 over it); twelve east, there is not.
+        const double wide = drive(hm2, 9.0, -40.0, 0.0, 1.0, 80.0, side);
+        double side12 = 0.0;
+        const double wall = drive(hm2, 12.0, -40.0, 0.0, 1.0, 80.0, side12);
+        std::printf("        (9 east of the way: through, %.1f of 80, %.2f up at most; 12 east: stopped after %.1f, %.2f up)\n", wide, side, wall, side12);
+        check(wide >= 80.0 - 1e-6 && side > 1.5 && wall < 40.0,
+              "...over a corner one's shoulder with room under the top, and not where there is too little: the corner ones are solid");
+        // A corner one's slope under the top: a kart climbing it meets the
+        // top's foot with less than Headroom() over it, and that is a wall.
+        const double into = drive(hm2, 8.0, 8.0, 0.7071, 0.7071, 20.0, side);
+        check(into < 12.0 && side < 4.0 - 1.4, "...up a corner one's slope toward the top, it is stopped before its head meets it");
+
+        // A shell's coil, a road: the desert's funnel and corkscrew. Its top
+        // climbed from the floor at its tip, along the tube (Seashell.Point,
+        // its middle), at most climb() a step and never through the coil
+        // over it.
+        auto road = [&](ETCS::Entity* sh, float drop, int samples, double& rose, double& worst, double& lowest) {
+            KartArena::Map rm;
+            KartArena::Shape s = shape(sh, 0.0f, 0.0f, 0);
+            s.drop = Fixed::From(drop);
+            rm.shapes.push_back(s);
+            KartArena::Prepare(rm);
+            Fixed feet = Fixed::Zero();
+            rose = 0.0; worst = 0.0; lowest = 1e9;
+            int ok = 0;
+            for (int i = 1; i <= samples; ++i)
+            {
+                std::istringstream p(verb(sh, "Seashell.Point", std::to_string(0.98 * (i - 1) / samples)));
+                float px = 0, py = 0, pz = 0;
+                p >> px >> py >> pz;
+                const Fixed g = KartArena::Height(rm, Fixed::From(px), Fixed::From(pz), feet, climb);
+                const double step = (g - feet).ToDouble();
+                worst = std::max(worst, step);
+                if (!(g - feet > climb)) ++ok;
+                // How far the road is over the tube's middle: the tube's
+                // top, not the floor and not the coil above.
+                lowest = std::min(lowest, g.ToDouble() - (py - drop));
+                feet = g;
+                rose = std::max(rose, g.ToDouble());
+            }
+            return ok == samples;
+        };
+        ETCS::Entity* funnel = ETCS::spawn_entity("GeometryProvider", "Seashell", env, loader);
+        ETCS::Entity* cork = ETCS::spawn_entity("GeometryProvider", "Seashell", env, loader);
+        verb(funnel, "Seashell.Create", "9, 3.4, 2.5");
+        const std::string fform = verb(funnel, "Seashell.SetForm", "2, 4, 0.45");
+        verb(cork, "Seashell.Create", "5, 1.6, 3");
+        const std::string cform = verb(cork, "Seashell.SetForm", "4.5, 1, 0.5");
+        double fr = 0, fw = 0, fl = 0, cr = 0, cw = 0, cl = 0;
+        const bool fok = road(funnel, 0.6f, 900, fr, fw, fl), cok = road(cork, 1.4f, 900, cr, cw, cl);
+        std::printf("        (the funnel's road: up to %.2f, its worst step %.3f, over the tube's middle by %.3f at least)\n", fr, fw, fl);
+        std::printf("        (the corkscrew's: up to %.2f, its worst step %.3f, over the middle by %.3f at least)\n", cr, cw, cl);
+        check(fform == "ok" && cform == "ok", "a shell's form: a funnel and a corkscrew");
+        check(fok && cok && fr > 10.0 && cr > 18.0, "...each coil a road from the floor at its tip to its mouth high up, no step on it a wall");
+        check(fl > 0.0 && cl > 0.0, "...the road its tube's top all the way, not the floor under it nor the coil over it");
     }
 
     // A seed every runtime that can interact picks alike: the loader's epoch,
