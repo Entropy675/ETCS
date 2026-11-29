@@ -168,8 +168,8 @@ int main(int, char**)
     ETCS::Entity* host = battle[0];
     ETCS::Entity* g1 = battle[1];
     ETCS::Entity* g2 = battle[2];
-    check(verb(host, "KartBattle.Maps") == "bowl\npillars\ncrossroads\nhills\nskatepark\nlava\ntowers\nserpent\nrandom\n",
-          "the arena has its nine maps, in order");
+    check(verb(host, "KartBattle.Maps") == "bowl\npillars\ncrossroads\nhills\nskatepark\nlava\ntowers\nserpent\ndesert\nrandom\n",
+          "the arena has its ten maps, in order");
     {
         const std::string faults = verb(host, "KartBattle.Faults");
         if (faults != "none") std::printf("%s\n", faults.c_str());
@@ -1100,6 +1100,30 @@ int main(int, char**)
         std::printf("        (a slick at z %.1f: g2 gained %.3f u/s in ten ticks before it, %.3f at most on it, %d ticks slipping)\n", slick, before, onIt, slipped);
         check(slipped > 10 && onIt < before * 0.6f, "a kart on a slick has oil on its tyres: its pedal does a third of what it did");
         check(where(host, "host").slip == 0, "...and not the kart that dropped it");
+    }
+
+    // -- 8b. the desert: another module's shapes ------------------------------
+    // GeometryProvider's pyramids and heaps, put on the map by their facets
+    // (kart_map_desert.etcs). Its ground is nothing but them and the floor --
+    // no ramp, hill or deck -- so a kart that goes up anything goes up a
+    // shape; and §9 below is then a battle played on them.
+    std::cout << "\n-- 8b. the desert --\n";
+    verb(host, "KartBattle.Abandon");
+    run(2);
+    check(verb(host, "KartBattle.Configure", "desert 60") == "ok" && start() == "ok", "a round on the desert");
+    run(2);
+    {
+        const std::string lh = verb(host, "KartBattle.Layout"), l1 = verb(g1, "KartBattle.Layout"), l2 = verb(g2, "KartBattle.Layout");
+        std::printf("        (%s)\n", lh.c_str());
+        check(lh.compare(0, 7, "desert ") == 0 && lh == l1 && lh == l2, "...the same map on every runtime, its shapes to the bit");
+        const Kart k0 = where(host, "host");
+        float top = k0.y;
+        key(host, 'W', true);
+        for (int i = 0; i < 400; ++i) { run(1); top = std::max(top, where(host, "host").y); }
+        key(host, 'W', false);
+        run(100);
+        std::printf("        (the host from %.1f,%.1f at the middle: up from %.2f to %.2f)\n", k0.x, k0.z, k0.y, top);
+        check(top > k0.y + 1.0f, "the host driven at the middle goes up a shape: its top is the ground there");
     }
 
     // -- 9. the same battle --------------------------------------------------

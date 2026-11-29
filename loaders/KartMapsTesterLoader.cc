@@ -16,6 +16,14 @@
 //      ground, where there is any, is a third of it or more, with two ramps
 //      out or more.
 //   4. THE SAME AGAIN. A seed makes the same map twice.
+//   5. A SHAPE'S GROUND. Another module's shape (GeometryProvider), read off
+//      its tag surface as AddShape reads it: its top is the ground, to the
+//      plane -- a pyramid turned and moved is the cone it says it is, a
+//      heap's sides stand at its angle of repose, Sierpinski's valleys run
+//      down to the floor and its summit is its height -- turned exactly as
+//      the node that draws it is (the OrderVector's own matrix), and the
+//      faults a shape can have are told: across a pit's edge, on other
+//      ground, past the walls, and scenery inside them.
 //
 // It also prints how much of each thing a map has on average and at most: the
 // numbers to look at after a change to the generator. A few layouts seen in
@@ -182,6 +190,143 @@ int main(int argc, char** argv)
         check(worst < 1e-4f, "the fire's warp is one field in integers and in floats: what is drawn is what was decided");
         check(jump < 0.01f && hi - lo > 0.8f, "...smooth, and not flat");
         check(apart < 1e-3f, "...and the Warp with Perlin in its slot pushes alike in both");
+    }
+
+    // ── 5. a shape's ground ─────────────────────────────────────────────
+    {
+        std::printf("\n-- 5. a shape's ground --\n");
+        WIRE_CONTEXT();
+        auto verb = [](ETCS::Entity* e, const std::string& a, const std::string& d = "") {
+            ETCS::Buffer x(a.c_str()), y(d.c_str()); e->call(x, y); return y.toString(); };
+        // A shape on a map, as KartBattle::AddShape puts it there.
+        auto shape = [&](ETCS::Entity* e, float x, float z, int yaw, bool scenery = false) {
+            KartArena::Shape s;
+            std::string v;
+            const bool read = e->valueOf(ETCS::Buffer("surface"), v) && KartArena::ReadFacets(v, s.local);
+            s.x = Fixed::From(x); s.z = Fixed::From(z); s.yaw = yaw; s.scenery = scenery;
+            if (!read) s.local.clear();
+            return s;
+        };
+        ETCS::Entity* pyr = ETCS::spawn_entity("GeometryProvider", "Pyramid", env, loader);
+        ETCS::Entity* pile = ETCS::spawn_entity("GeometryProvider", "GrainSet", env, loader);
+        ETCS::Entity* great = ETCS::spawn_entity("GeometryProvider", "Pyramid", env, loader);
+        ETCS::Entity* shell = ETCS::spawn_entity("GeometryProvider", "Seashell", env, loader);
+        if (!pyr || !pile || !great || !shell) { std::printf("FAILED (no GeometryProvider)\n"); return 1; }
+        verb(pyr, "Pyramid.Create", "20, 4, 4");
+
+        // A square pyramid with its corners on its axes is a cone of the L1
+        // norm: h = H (1 - (|lx| + |lz|) / R). Turned 30 and moved off the middle.
+        KartArena::Map m;
+        m.shapes.push_back(shape(pyr, 10.0f, -5.0f, 30));
+        KartArena::Prepare(m);
+        const KartArena::Shape& s = m.shapes[0];
+        check(!s.local.empty() && !s.top.empty(), "AddShape's read: the pyramid's facets, four of them facing up");
+        double worst = 0.0, slope = 0.0;
+        int on = 0, off = 0;
+        for (int i = -15; i <= 15; ++i)
+            for (int k = -15; k <= 15; ++k)
+            {
+                const double wx = 10.0 + i * 0.83, wz = -5.0 + k * 0.83;
+                const double c = std::cos(30.0 * M_PI / 180.0), sn = std::sin(30.0 * M_PI / 180.0);
+                const double lx = (wx - 10.0) * c - (wz + 5.0) * sn, lz = (wx - 10.0) * sn + (wz + 5.0) * c;
+                const double l1 = std::fabs(lx) + std::fabs(lz);
+                Fixed gx, gz;
+                const double h = KartArena::Solid(m, Fixed::From(wx), Fixed::From(wz), &gx, &gz).ToDouble();
+                const double want = l1 < 10.0 ? 4.0 * (1.0 - l1 / 10.0) : 0.0;
+                worst = std::max(worst, std::fabs(h - want));
+                if (l1 < 9.5 && std::fabs(lx) > 0.2 && std::fabs(lz) > 0.2)
+                {
+                    slope = std::max(slope, std::fabs(std::sqrt(gx.ToDouble() * gx.ToDouble() + gz.ToDouble() * gz.ToDouble()) - 0.4 * std::sqrt(2.0)));
+                    ++on;
+                }
+                else if (l1 > 10.0) ++off;
+            }
+        std::printf("        (%d points on it, %d off: the ground off the cone by at most %.2e, its slope by %.2e)\n", on, off, worst, slope);
+        check(on > 100 && off > 100 && worst < 1e-4, "a pyramid turned 30 and moved: its ground is the cone it says it is, and the floor off it");
+        check(slope < 1e-4, "...its slope on a face is the face's (height over apothem)");
+
+        // Drawn as the ground is: the node's facing is (cos yaw/2, 0, sin
+        // yaw/2, 0) (KartBattle::poseNode) and the device draws with its
+        // matrix; every corner of the pyramid lands where its ground is.
+        double apart = 0.0;
+        for (int yaw : { 0, 30, 45, 90, 135, 210, 300 })
+        {
+            KartArena::Map mm;
+            mm.shapes.push_back(shape(pyr, 3.0f, 4.0f, yaw));
+            KartArena::Prepare(mm);
+            OrderVector o;
+            Fixed ys, yc;
+            (Fixed::TwoPi() * KartArena::F(yaw, 720)).SinCos(ys, yc);
+            o.qw = yc; o.qx = Fixed::Zero(); o.qy = ys; o.qz = Fixed::Zero();
+            const Matrix4 r = o.ToMatrix4();
+            const KartArena::Shape& sh = mm.shapes[0];
+            for (size_t i = 0; i < sh.local.size(); ++i)
+            {
+                const KartArena::Tri& t = sh.local[i];
+                const KartArena::Tri& w = sh.world[i];
+                const float lx = t.ax.ToFloat(), ly = t.ay.ToFloat(), lz = t.az.ToFloat();
+                const float dx = r.at(0, 0) * lx + r.at(0, 1) * ly + r.at(0, 2) * lz + 3.0f;
+                const float dz = r.at(2, 0) * lx + r.at(2, 1) * ly + r.at(2, 2) * lz + 4.0f;
+                apart = std::max({ apart, std::fabs(static_cast<double>(dx - w.ax.ToFloat())), std::fabs(static_cast<double>(dz - w.az.ToFloat())) });
+            }
+        }
+        std::printf("        (drawn and driven on at most %.2e apart, over seven turns)\n", apart);
+        check(apart < 1e-3, "a shape is turned for its ground as its node is turned for the picture");
+
+        // A heap's sides at its repose.
+        verb(pile, "GrainSet.Create");
+        verb(pile, "GrainSet.SetRepose", "32");
+        for (int i = 0; i < 8; ++i) verb(pile, "GrainSet.SpawnGrain", std::to_string(i % 3) + ", 1, " + std::to_string(i / 3) + ", 1.75");
+        KartArena::Map hm;
+        hm.shapes.push_back(shape(pile, -40.0f, 20.0f, 0));
+        KartArena::Prepare(hm);
+        const KartArena::Shape& hs = hm.shapes[0];
+        double heap = 0.0;
+        for (const KartArena::Face& f : hs.top)
+            heap = std::max(heap, std::fabs(std::sqrt(f.gx.ToDouble() * f.gx.ToDouble() + f.gz.ToDouble() * f.gz.ToDouble()) - std::tan(32.0 * M_PI / 180.0)));
+        std::printf("        (a heap's %zu faces off tan 32 by at most %.2e)\n", hs.top.size(), heap);
+        check(hs.top.size() == 24 && heap < 1e-5, "a heap's ground is its sides, every one at the angle of repose");
+
+        // Sierpinski's, as the desert has it.
+        verb(great, "Pyramid.Create", "64, 10, 4");
+        verb(great, "Pyramid.SetFractal", "1, 0.5");
+        KartArena::Map gm;
+        gm.shapes.push_back(shape(great, 0.0f, 0.0f, 45));
+        KartArena::Prepare(gm);
+        const double summit = KartArena::Solid(gm, Fixed::Zero(), Fixed::Zero()).ToDouble();
+        const double valley = KartArena::Solid(gm, KartArena::F(18), Fixed::Zero()).ToDouble();
+        const double foot = KartArena::Solid(gm, KartArena::F(10), Fixed::Zero()).ToDouble();
+        std::printf("        (Sierpinski's: the summit %.4f, a valley %.4f, the top one's foot %.4f)\n", summit, valley, foot);
+        check(std::fabs(summit - 10.0) < 1e-4 && std::fabs(valley) < 1e-4 && foot >= 5.0,
+              "Sierpinski's: its summit its height, its valleys down to the floor, the top one standing on the four");
+
+        // The faults a shape can have.
+        auto faults = [&](KartArena::Map& f) { KartArena::Prepare(f); return KartArena::Faults(f); };
+        KartArena::Map pit;
+        pit.pits.push_back({ KartArena::F(30), Fixed::Zero(), KartArena::F(20), KartArena::F(20), KartArena::F(2) });
+        pit.ramps.push_back([] { KartArena::Ramp r; r.x = KartArena::F(30); r.z = Fixed::Zero(); r.yaw = 0; r.width = KartArena::F(4);
+                                 r.up = KartArena::F(6); r.flat = r.down = Fixed::Zero(); r.height = KartArena::F(2); return r; }());
+        pit.shapes.push_back(shape(pyr, 22.0f, 0.0f, 0));
+        const std::string across = faults(pit);
+        KartArena::Map ramp;
+        ramp.ramps.push_back([] { KartArena::Ramp r; r.x = Fixed::Zero(); r.z = Fixed::Zero(); r.yaw = 0; r.width = KartArena::F(30);
+                                  r.up = KartArena::F(30); r.flat = r.down = Fixed::Zero(); r.height = KartArena::F(3); return r; }());
+        ramp.shapes.push_back(shape(pyr, 0.0f, 0.0f, 0));
+        const std::string onramp = faults(ramp);
+        KartArena::Map past;
+        past.shapes.push_back(shape(pyr, 90.0f, 0.0f, 0));
+        const std::string pastwalls = faults(past);
+        verb(shell, "Seashell.Create", "6, 2.5, 2.5");
+        KartArena::Map in, out;
+        in.shapes.push_back(shape(shell, 0.0f, 50.0f, 0, true));
+        out.shapes.push_back(shape(shell, 0.0f, 128.0f, 0, true));
+        const std::string inside = faults(in), outside = faults(out);
+        check(across.find("a shape across its edge") != std::string::npos, "a shape across a pit's edge is told so");
+        check(onramp.find("shape 0 0: not on level ground") != std::string::npos, "...one on a ramp is not on level ground");
+        check(pastwalls.find("shape 90 0: past the walls") != std::string::npos, "...one past the walls is told so");
+        check(inside.find("scenery 0 50: inside the walls") != std::string::npos && outside.find("scenery") == std::string::npos,
+              "...scenery inside the walls is, and scenery past the rim is not");
+        check(KartArena::Solid(out, Fixed::Zero(), KartArena::F(128)).IsZero(), "scenery is not ground");
     }
 
     // A seed every runtime that can interact picks alike: the loader's epoch,
