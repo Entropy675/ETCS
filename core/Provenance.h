@@ -54,6 +54,10 @@ struct ActionLine
     std::vector<std::pair<std::string, RID_T>> refs;   // @name -> RID at the time
     RID_T       stream_to = 0;   // a stream pair's consumer, when this line was one
     std::string stream_verb;
+    // Issued under a quiet edge (`run -q`, Log.h): every binary the call
+    // reaches stays quiet for its body. Not part of what is replayed -- a
+    // replay is run by its own driver, which says for itself what it logs.
+    bool        quiet = false;
 };
 
 struct ActionRecord
@@ -113,6 +117,7 @@ struct ActionScope
     ActionFrame  frame;
     ActionFrame* saved = nullptr;
     bool         outer = false;
+    bool         quieted = false;
 
     // A line stated by whoever runs it (the executor's script lines).
     explicit ActionScope(ActionLine line)
@@ -121,6 +126,7 @@ struct ActionScope
         if (saved) return;
         outer      = true;
         frame.line = std::move(line);
+        frame.line.quiet = frame.line.quiet || log_quiet_depth() > 0;
         frame.id   = next_action_frame_id();
         current_action_frame() = &frame;
     }
@@ -131,15 +137,22 @@ struct ActionScope
         saved = current_action_frame();
         if (saved) return;
         outer = true;
-        if (carried) { current_action_frame() = const_cast<ActionFrame*>(carried); return; }
+        if (carried)
+        {
+            current_action_frame() = const_cast<ActionFrame*>(carried);
+            // The caller's quiet edge, honoured in THIS binary's log for the body.
+            if (carried->line.quiet) { ++log_quiet_depth(); quieted = true; }
+            return;
+        }
         frame.line.receiver = receiver;
+        frame.line.quiet    = log_quiet_depth() > 0;
         frame.lazy_verb     = verb;
         frame.lazy_payload  = payload;
         frame.lazy          = true;
         frame.id            = next_action_frame_id();
         current_action_frame() = &frame;
     }
-    ~ActionScope() { if (outer) current_action_frame() = saved; }
+    ~ActionScope() { if (quieted) --log_quiet_depth(); if (outer) current_action_frame() = saved; }
     ActionScope(const ActionScope&) = delete;
     ActionScope& operator=(const ActionScope&) = delete;
 };

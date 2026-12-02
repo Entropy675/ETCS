@@ -1995,10 +1995,15 @@ inline ExecuteResult execute_command(const Command& cmd,
             ::std::thread child_thread;
             try
             {
+            // A thread starts at depth 0, so the quiet it is launched under
+            // -- this edge's, or one the detaching script is itself inside --
+            // is carried in and raised there.
+            const bool quiet = c.quiet || ETCS::log_quiet_depth() > 0;
             child_thread = ::std::thread([script_path, child_names, exec,
-                                      child_entity, child_sig,
+                                      child_entity, child_sig, quiet,
                                       source = ::std::move(source)]() mutable
             {
+                ETCS::LogQuietGuard quiet_guard(quiet);
                 ::std::istringstream in(::std::move(source));
                 // The child Thread entity is this job's root when there is
                 // one: everything the script spawns is then owned by the job
@@ -2101,7 +2106,12 @@ inline ExecuteResult execute_command(const Command& cmd,
                 ETCS_LOG("CommandExecutor", "run: " << script_path << label << " (blocking)");
                 auto t0 = ::std::chrono::steady_clock::now();
                 ExecuteStatus child_status = ExecuteStatus::Ok;
-                bool ok = run_script(body_in, script_path, child_ctx, &child_status);
+                bool ok = false;
+                {
+                    // The jump's quiet (run -q): the child and all it reaches.
+                    ETCS::LogQuietGuard quiet_guard(c.quiet);
+                    ok = run_script(body_in, script_path, child_ctx, &child_status);
+                }
                 auto t1 = ::std::chrono::steady_clock::now();
                 ::std::string elapsed = ETCS::format_duration_ns(
                     ::std::chrono::duration_cast<::std::chrono::nanoseconds>(t1 - t0).count());
@@ -3565,6 +3575,21 @@ inline void repl_shell_print_live_modules(::std::vector<::std::string>& all_mods
     for (auto& m : live_only) all_mods.push_back(::std::move(m));
 }
 
+// `cd` in the navigator, for hands that type it in every other terminal.
+// Below Root, `cd ..` (or `cd..`) is `back`, and `cd <name>` is choosing
+// <name>, exactly as typing it bare does; `back` itself still works. Root's
+// own `cd` moves the working directory and is handled where Root reads.
+inline void repl_nav_cd(::std::string& input)
+{
+    if (input == "cd .." || input == "cd..") { input = "back"; return; }
+    if (input.rfind("cd ", 0) == 0)
+    {
+        size_t a = input.find_first_not_of(" \t", 3);
+        size_t b = input.find_last_not_of(" \t");
+        if (a != ::std::string::npos) input = input.substr(a, b - a + 1);
+    }
+}
+
 // ── Action loop ─────────────────────────────────────────────────────────────
 // nav_root is the navigation scope's own Root (repl_shell_loop_with), threaded
 // down purely as a bootstrap anchor for whatever a dispatched action needs to
@@ -3873,6 +3898,7 @@ inline void repl_shell_action_loop(ETCS::Entity* e, ETCS::Root& nav_root,
 
         ::std::string a_in;
         if (!in(tag_name + " Act> ", a_in)) break;
+        repl_nav_cd(a_in);
         if (a_in == "back")                   { break; }
         if (a_in == "exit" || a_in == "quit") { return; }
         if (sig.isInterrupted() || sig.isTerminated()) break;
@@ -4159,6 +4185,7 @@ inline void repl_shell_instance_loop(const ::std::string& mod_name, const ::std:
 
         ::std::string i_in;
         if (!in(tag_name + " Inst> ", i_in)) break;
+        repl_nav_cd(i_in);
         if (i_in == "back")                   { break; }
         if (i_in == "exit" || i_in == "quit") { return; }
 
@@ -4322,6 +4349,7 @@ inline void repl_shell_tag_loop(const ::std::string& mod_name, ETCS::Root& nav_r
 
         ::std::string t_in;
         if (!in(mod_name + " Tag> ", t_in)) break;
+        repl_nav_cd(t_in);
         if (t_in.empty()) continue;
 
         // Standing in a module, `log file` means THIS module -- which is the
@@ -4499,6 +4527,14 @@ inline void repl_shell_loop_with(ETCS::SignalContext& sig, ReplLineSource& in)
         if (mod_input == "exit" || mod_input == "quit") break;
         if (mod_input.empty()) continue;
 
+        // Bare `cd` and `cd ~` go home; `cd ~/x` is under it, as in a shell.
+        if (mod_input == "cd" || mod_input == "cd ~" || mod_input.rfind("cd ~/", 0) == 0)
+        {
+            const char* home = ::std::getenv("HOME");
+            ::std::string dest = home ? home : "/";
+            if (mod_input.size() > 5) dest += mod_input.substr(4);
+            mod_input = "cd " + dest;
+        }
         if (mod_input.substr(0, 3) == "cd ")
         {
             try { fs::current_path(mod_input.substr(3)); }

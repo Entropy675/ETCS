@@ -419,6 +419,7 @@ struct CmdDetach
 {
     ::std::string                                     script;
     ::std::vector<::std::pair<::std::string,::std::string>> bindings;
+    bool                                              quiet = false;   // detach -q (Log.h)
 };
 
 struct CmdRun
@@ -436,9 +437,13 @@ struct CmdRun
     // before the first row runs (the shared dimension of the product). The
     // entity bindings above are the same for every row.
     bool        from_stream = false;
-    ::std::string producer_receiver;
-    ::std::string producer_action;
-    ::std::string producer_payload;
+    ::std::string producer_receiver{};
+    ::std::string producer_action{};
+    ::std::string producer_payload{};
+
+    // run -q / -> run -q: the child and everything it reaches log nothing
+    // (Log.h, "quiet is a property of the jump"); this line itself still does.
+    bool        quiet = false;
 };
 
 struct CmdExit {};
@@ -757,13 +762,16 @@ inline Command parse_line(const ::std::string& raw)
                 ::std::istringstream iss(rhs.substr(4));
                 ::std::string script_tok;
                 iss >> script_tok;
-                if (script_tok.empty())
+                const bool quiet = (script_tok == "-q");
+                if (quiet) iss >> script_tok;
+                if (script_tok.empty() || script_tok == "-q")
                     return CmdError{"stream: -> run expects a script filename"};
                 ::std::vector<::std::pair<::std::string,::std::string>> bindings;
                 if (!detail::parse_bindings(iss, "run", bindings, err))
                     return CmdError{err};
                 CmdRun run{script_tok, ::std::move(bindings)};
                 run.from_stream       = true;
+                run.quiet             = quiet;
                 run.producer_receiver = prod.receiver;
                 run.producer_action   = prod.member;
                 run.producer_payload  = prod.payload;
@@ -949,14 +957,25 @@ inline Command parse_line(const ::std::string& raw)
         ::std::istringstream iss(rest);
         ::std::string script_tok;
         iss >> script_tok;
+        const bool quiet = (script_tok == "-q");
+        if (quiet) iss >> script_tok;
+        if (script_tok.empty() || script_tok == "-q")
+            return CmdError{verb + ": expected a script filename"};
 
         ::std::vector<::std::pair<::std::string,::std::string>> bindings;
         ::std::string err;
         if (!detail::parse_bindings(iss, verb.c_str(), bindings, err))
             return CmdError{err};
 
-        if (verb == "detach") return CmdDetach{script_tok, ::std::move(bindings)};
-        return CmdRun{script_tok, ::std::move(bindings)};
+        if (verb == "detach")
+        {
+            CmdDetach d{script_tok, ::std::move(bindings)};
+            d.quiet = quiet;
+            return d;
+        }
+        CmdRun r{script_tok, ::std::move(bindings)};
+        r.quiet = quiet;
+        return r;
     }
 
     if (auto why = detail::removed_construct(verb))

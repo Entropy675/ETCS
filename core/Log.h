@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <cstdlib>
 
 /*
  * WHERE A LINE GOES IS A RUNTIME PROPERTY, not a compile-time one.
@@ -134,6 +135,39 @@ namespace ETCS {
     inline void set_log_enabled(bool on) { log_enabled.store(on, ::std::memory_order_relaxed); }
     inline bool get_log_enabled()        { return log_enabled.load(::std::memory_order_relaxed); }
 
+    /*
+ * QUIET IS A PROPERTY OF THE JUMP (`run -q`, `detach -q`, `-> run -q`).
+ *
+ * A control script logs; what it reaches through a quiet edge does not --
+ * and the same leaf run directly still does, because the silence belongs to
+ * the edge, not to the script. Depth rather than a flag, so nested jumps under
+ * a quiet edge stay quiet and leaving one restores exactly what was there.
+ *
+ * Per binary and per thread, like everything else in this file: the loader
+ * raises it for the child it runs; a module raises its own copy when a call
+ * arrives carrying a quiet frame (ActionScope, Provenance.h), which is how the
+ * silence reaches a work function on a pool thread. Only ETCS_VERBOSE (read
+ * once per binary) reopens it. Warnings and errors do not pass through
+ * ETCS_LOG and are never muted.
+ */
+    inline int& log_quiet_depth() { static thread_local int d = 0; return d; }
+    inline bool log_verbose()
+    {
+        static const bool v = [] { const char* e = ::std::getenv("ETCS_VERBOSE");
+                                   return e && *e && *e != '0'; }();
+        return v;
+    }
+    inline bool log_quiet() { return log_quiet_depth() > 0 && !log_verbose(); }
+
+    struct LogQuietGuard
+    {
+        bool on;
+        explicit LogQuietGuard(bool quiet) : on(quiet) { if (on) ++log_quiet_depth(); }
+        ~LogQuietGuard() { if (on) --log_quiet_depth(); }
+        LogQuietGuard(const LogQuietGuard&)            = delete;
+        LogQuietGuard& operator=(const LogQuietGuard&) = delete;
+    };
+
     // Thread-local ETCS_LOG redirect. Set via LogSinkGuard only -- direct
     // assignment skips the restore that nested guards rely on.
     //
@@ -217,6 +251,7 @@ namespace ETCS {
     do { \
         if (ETCS::log_sink) ETCS_LOG_LINE(type, msg, *ETCS::log_sink, false); \
         else if (!ETCS::log_enabled.load(::std::memory_order_relaxed)) {} \
+        else if (ETCS::log_quiet()) {} \
         else if (ETCS::log_to_file.load(::std::memory_order_relaxed)) \
                           { ETCS_LOG_LINE(type, msg, getModuleLog(), true); getModuleLog().flush(); } \
         else              { ETCS_LOG_LINE(type, msg, ::std::cout, false); ::std::cout.flush(); } \
