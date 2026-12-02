@@ -615,7 +615,10 @@ int main(int argc, char* argv[])
     // ace's questions for the loader that holds the key (core/Trust.h). Before
     // anything starts: they load no module and print one answer.
     if (const int rc = ETCS::trust::cli(argc, argv); rc >= 0) return rc;
+#if !defined(_WIN32)
+    // --attach speaks to a daemon's Unix socket (attach_lines, above): no such door on Windows yet.
     if (const int rc = attach_lines(argc, argv); rc >= 0) return rc;   // a line carrier, not a runtime
+#endif
     ETCS::trust::swap_at_start(argv);               // a staged epoch goes in place before anything loads
 #endif
     // -q before anything logs: the modules take it as they load
