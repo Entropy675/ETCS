@@ -3164,25 +3164,66 @@ public:
         if (!producer_entity) return;
         if (callAcrossRuntimes(producer_entity, conjugateAction, conjugateActionRcv, config, ctx))
             return;
-        /*
-     * NAMED LOCALS, not the structured bindings themselves. A lambda below
-     * captures tag_type and action, and capturing a structured binding is a
-     * C++20 extension -- this tree builds as C++17, so clang takes it and
-     * warns, on every module, every build. The binding is still where the
-     * two names come from; these are ordinary variables copied out of it, so
-     * the capture is an ordinary capture.
-     */
-        auto [tag_type_b, action_b]     = parseConjugateActionKey(conjugateAction);
         auto [tag_type_r, action_r] = parseConjugateActionKey(conjugateActionRcv);
+        if (!hasTag(tag_type_r))
+        {
+            ETCS_LOG("[CALL]", "Stream call failed -- consumer RID:" << getRID()
+                     << " has " << tag_type_r << ": false");
+            return;
+        }
+        const ETCS::Buffer consumer_tag = tag_type_r, consumer_action = action_r;
+        streamPair(producer_entity, conjugateAction, consumer_tag, config, ctx,
+            [&](ETCS::MirrorBuffer&, ETCS::MBuffer& transportConsumer)
+        {
+            if (ModuleBundle* b = safeBundleFor(consumer_tag, "consumer"))
+                (*b)(getRID(), myConjugateKey(), consumer_action, transportConsumer, ctx);
+        });
+    }
+
+    /*
+     * A STREAM WHOSE CONSUMER IS NOT AN ACTION: the reader is handed the
+     * consumer half directly and reads it (readRaw) until EOF, on this
+     * thread. What the executor uses to make a script a stream's consumer
+     * (`<producer> -> run <fragment>`, one run per row). Everything about the
+     * producer's life -- dispatch, the close of the read side, the bounded
+     * wait, teardown -- is streamPair's, shared with the call above.
+     */
+    void callReading(ETCS::Entity*        producer_entity,
+                     const ETCS::Buffer&  conjugateAction,
+                     const ETCS::Buffer&  config,
+                     SignalContext        ctx,
+                     const ::std::function<void(ETCS::MirrorBuffer&)>& reader)
+    {
+        if (!producer_entity) return;
+        auto [tag_type_b, action_b] = parseConjugateActionKey(conjugateAction);
+        const ETCS::Buffer own_tag = tag_type_b;   // pair masks need a tag; the producer's names this edge
+        streamPair(producer_entity, conjugateAction, own_tag, config, ctx,
+            [&](ETCS::MirrorBuffer& consumer, ETCS::MBuffer&) { reader(consumer); });
+    }
+
+private:
+    /*
+     * THE PAIR, ONCE: the page, the two halves, the producer dispatched on its
+     * own pool, the consumer side run here by `consume`, then the read side
+     * closed, the producer waited for (bounded) and the pair torn down. Both
+     * public stream calls above go through this, so the producer-lifetime
+     * rules below exist in one place.
+     */
+    template <typename Consume>
+    void streamPair(ETCS::Entity*        producer_entity,
+                    const ETCS::Buffer&  conjugateAction,
+                    const ETCS::Buffer&  tag_type_r,
+                    const ETCS::Buffer&  config,
+                    SignalContext        ctx,
+                    Consume&&            consume)
+    {
+        auto [tag_type_b, action_b] = parseConjugateActionKey(conjugateAction);
         const ETCS::Buffer tag_type = tag_type_b;
         const ETCS::Buffer action   = action_b;
-        if (!producer_entity->hasTag(tag_type) || !hasTag(tag_type_r))
+        if (!producer_entity->hasTag(tag_type))
         {
             ETCS_LOG("[CALL]", "Stream call failed -- producer RID:"
-                     << producer_entity->getRID() << " has " << tag_type << ": "
-                     << producer_entity->hasTag(tag_type)
-                     << ", consumer RID:" << getRID() << " has " << tag_type_r << ": "
-                     << hasTag(tag_type_r));
+                     << producer_entity->getRID() << " has " << tag_type << ": false");
             return;
         }
         ETCS::SharedPage* page = ETCS::SharedPage::allocate(getArena(), getRID());
@@ -3305,8 +3346,7 @@ public:
         };
         try
         {
-            if (ModuleBundle* b = safeBundleFor(tag_type_r, "consumer"))
-                (*b)(getRID(), myConjugateKey(), action_r, transportConsumer, ctx);
+            consume(consumer, transportConsumer);
         }
         catch (const ::std::exception& e)
         {
@@ -3320,6 +3360,8 @@ public:
         ETCS::MirrorBuffer::teardownPair<ETCS::StrategyPipe, ETCS::SharedPage>(
             producer, consumer, page);
     }
+public:
+
 #endif /*
  * ETCS_LOADER
  * -----------------------------------------------------------------------

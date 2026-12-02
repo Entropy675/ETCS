@@ -423,8 +423,22 @@ struct CmdDetach
 
 struct CmdRun
 {
-    ::std::string                                     script;
+    ::std::string script;
     ::std::vector<::std::pair<::std::string,::std::string>> bindings;
+
+    // <producer>.Action(payload) -> run <script> name=name ...
+    //
+    // THE FRAGMENT AS A STREAM'S CONSUMER: one run per row the producer
+    // writes. The first frame is the matrix's header ("#name\tname..."),
+    // naming its columns; each later frame is one row, tab-separated. A
+    // {{name}} in the fragment is filled from that row's column of the same
+    // name -- the names the fragment uses must all be in the header, checked
+    // before the first row runs (the shared dimension of the product). The
+    // entity bindings above are the same for every row.
+    bool        from_stream = false;
+    ::std::string producer_receiver;
+    ::std::string producer_action;
+    ::std::string producer_payload;
 };
 
 struct CmdExit {};
@@ -734,6 +748,27 @@ inline Command parse_line(const ::std::string& raw)
             ::std::string err;
             if (!detail::parse_dotted(lhs, prod, err))
                 return CmdError{"stream producer: " + err};
+
+            // A fragment as the consumer: `-> run <script> name=name ...`.
+            if (rhs.compare(0, 4, "run ") == 0)
+            {
+                if (!detail::is_uppercase_start(prod.member))
+                    return CmdError{"stream: the producer must be a module action (TitleCase)"};
+                ::std::istringstream iss(rhs.substr(4));
+                ::std::string script_tok;
+                iss >> script_tok;
+                if (script_tok.empty())
+                    return CmdError{"stream: -> run expects a script filename"};
+                ::std::vector<::std::pair<::std::string,::std::string>> bindings;
+                if (!detail::parse_bindings(iss, "run", bindings, err))
+                    return CmdError{err};
+                CmdRun run{script_tok, ::std::move(bindings)};
+                run.from_stream       = true;
+                run.producer_receiver = prod.receiver;
+                run.producer_action   = prod.member;
+                run.producer_payload  = prod.payload;
+                return run;
+            }
             if (!detail::parse_dotted(rhs, cons, err))
                 return CmdError{"stream consumer: " + err};
 

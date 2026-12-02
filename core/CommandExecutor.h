@@ -1066,6 +1066,9 @@ inline void preflight_one(const ::std::string& path,
                     ? ::std::get<CmdDetach>(sl.cmd).bindings
                     : ::std::get<CmdRun>(sl.cmd).bindings;
 
+            if (const CmdRun* rr = ::std::get_if<CmdRun>(&sl.cmd); rr && rr->from_stream)
+                need_receiver(rr->producer_receiver);   // the stream's producer, like any receiver
+
             PreflightScope child_provided;
             for (const auto& [child_key, parent_key] : bindings)
             {
@@ -2068,100 +2071,231 @@ inline ExecuteResult execute_command(const Command& cmd,
                 ETCS::exec_warn(src, "run: could not open '" + script_path + "'");
                 return {ExecuteStatus::Error, "run: file not found."};
             }
- 
-            // Own local sig and own local Root, both scoped to exactly this
-            // run's lifetime -- same reasoning as detach's, in sequential
-            // form. A nested run wanting a DIFFERENT module than the parent's
-            // root already has bound would otherwise be silently dropped by
-            // attachModule's already-bound guard.
-            RunSignalScope run_scope(c.script, ctx.sig);
-            ETCS::Root run_root(run_scope.local_sig);
-            child_names["root"] = NameBinding{run_root.getRID(), "", ""};
- 
-            ExecutionContext child_ctx;
-            child_ctx.sig         = &run_scope.local_sig;
-            child_ctx.names       = child_names;
-            child_ctx.root_entity = &run_root;
-            child_ctx.is_root     = false;
-            for (const auto& [n, b] : child_ctx.names)
-                if (ETCS::resolve_bound_entity(b)) child_ctx.own(b.rid);
- 
-            ETCS_LOG("CommandExecutor", "run: " << script_path << " (blocking)");
-            auto t0 = ::std::chrono::steady_clock::now();
-            ExecuteStatus child_status = ExecuteStatus::Ok;
-            bool ok = run_script(in, script_path, child_ctx, &child_status);
-            auto t1 = ::std::chrono::steady_clock::now();
-            ::std::string elapsed = ETCS::format_duration_ns(
-                ::std::chrono::duration_cast<::std::chrono::nanoseconds>(t1 - t0).count());
+            const ::std::string script_text((::std::istreambuf_iterator<char>(in)),
+                                            ::std::istreambuf_iterator<char>());
 
-            /*
- * THE CLOSURE IS THE ROOT'S, so what this run made joins the caller's record.
- *
- * child_ctx is a stack set that dies at the closing brace below. Everything
- * the child spawned that does not hang off a name the caller passed in --
- * anything rooted on the child's own `root` -- would leave the record entirely,
- * and dissolve_closure would then walk a set that no longer describes the
- * closure. The scene scripts are exactly that shape: they spawn under an
- * `anchor` they were handed, so cascading covers them, and a script that
- * spawns under its own root is the case that was silently unrecorded.
- *
- * Safe because `run` is BLOCKING. The caller cannot be doing anything else
- * with these RIDs while the child holds them, and by here the child is done.
- *
- * TWO THINGS ARE FILTERED OUT, and neither is an optimisation.
- *
- * run_root is a stack Root destroyed at this brace, and it entered
- * child_ctx.owned_ through the "root" binding above -- carrying it up would
- * seed the caller's set with a RID guaranteed to stop resolving, which the
- * liveness probe in run_script reads as "the closure dissolved". It is skipped
- * by identity rather than by the resolve test, because it is still very much
- * alive right here.
- *
- * Anything that no longer resolves is skipped too: a child that deleted its own
- * entity and moved on is not in error, for the reason Command.h already gives,
- * and a dead RID in the caller's set says the same false thing.
- */
-            const ETCS::RID run_root_rid = run_root.getRID();
-            for (ETCS::RID rid : child_ctx.owned_)
-                if (rid != run_root_rid && ETCS::resolve_entity_anywhere(rid)) ctx.own(rid);
+            // ONE CHILD RUN of `body` (the script, or the script with a row's
+            // values in it): its own sig and Root, blocking; what it made joins
+            // this closure. Empty optional: the caller goes on.
+            auto run_one = [&](const ::std::string& body, const ::std::string& label)
+                -> ::std::optional<ETCS::ExecuteResult>
+            {
+                ::std::istringstream body_in(body);
+                // Own local sig and own local Root, both scoped to exactly this
+                // run's lifetime -- same reasoning as detach's, in sequential
+                // form. A nested run wanting a DIFFERENT module than the parent's
+                // root already has bound would otherwise be silently dropped by
+                // attachModule's already-bound guard.
+                RunSignalScope run_scope(c.script, ctx.sig);
+                ETCS::Root run_root(run_scope.local_sig);
+                child_names["root"] = NameBinding{run_root.getRID(), "", ""};
+ 
+                ExecutionContext child_ctx;
+                child_ctx.sig         = &run_scope.local_sig;
+                child_ctx.names       = child_names;
+                child_ctx.root_entity = &run_root;
+                child_ctx.is_root     = false;
+                for (const auto& [n, b] : child_ctx.names)
+                    if (ETCS::resolve_bound_entity(b)) child_ctx.own(b.rid);
+ 
+                ETCS_LOG("CommandExecutor", "run: " << script_path << label << " (blocking)");
+                auto t0 = ::std::chrono::steady_clock::now();
+                ExecuteStatus child_status = ExecuteStatus::Ok;
+                bool ok = run_script(body_in, script_path, child_ctx, &child_status);
+                auto t1 = ::std::chrono::steady_clock::now();
+                ::std::string elapsed = ETCS::format_duration_ns(
+                    ::std::chrono::duration_cast<::std::chrono::nanoseconds>(t1 - t0).count());
 
-            if (ok)
+                /*
+     * THE CLOSURE IS THE ROOT'S, so what this run made joins the caller's record.
+     *
+     * child_ctx is a stack set that dies at the closing brace below. Everything
+     * the child spawned that does not hang off a name the caller passed in --
+     * anything rooted on the child's own `root` -- would leave the record entirely,
+     * and dissolve_closure would then walk a set that no longer describes the
+     * closure. The scene scripts are exactly that shape: they spawn under an
+     * `anchor` they were handed, so cascading covers them, and a script that
+     * spawns under its own root is the case that was silently unrecorded.
+     *
+     * Safe because `run` is BLOCKING. The caller cannot be doing anything else
+     * with these RIDs while the child holds them, and by here the child is done.
+     *
+     * TWO THINGS ARE FILTERED OUT, and neither is an optimisation.
+     *
+     * run_root is a stack Root destroyed at this brace, and it entered
+     * child_ctx.owned_ through the "root" binding above -- carrying it up would
+     * seed the caller's set with a RID guaranteed to stop resolving, which the
+     * liveness probe in run_script reads as "the closure dissolved". It is skipped
+     * by identity rather than by the resolve test, because it is still very much
+     * alive right here.
+     *
+     * Anything that no longer resolves is skipped too: a child that deleted its own
+     * entity and moved on is not in error, for the reason Command.h already gives,
+     * and a dead RID in the caller's set says the same false thing.
+     */
+                const ETCS::RID run_root_rid = run_root.getRID();
+                for (ETCS::RID rid : child_ctx.owned_)
+                    if (rid != run_root_rid && ETCS::resolve_entity_anywhere(rid)) ctx.own(rid);
+
+                if (ok)
+                {
+                    ETCS_LOG("CommandExecutor", "  [run] completed " << c.script
+                             << " in " << elapsed);
+                }
+                else if (child_status == ExecuteStatus::Exit)
+                {
+                    ETCS_LOG("CommandExecutor", "  [run] " << c.script
+                             << " stopped via 'exit' after " << elapsed);
+                }
+                else if (child_status == ExecuteStatus::Unmet)
+                {
+                    // The child declared a requirement this call did not satisfy.
+                    // Its own report already listed every one; the caller
+                    // continues, because a run that could not start is a recorded
+                    // outcome like any other refusal.
+                    ETCS_LOG("CommandExecutor", "  [run] " << c.script
+                             << " did not start -- unmet requirements (" << elapsed << ")");
+                }
+                else if (child_status == ExecuteStatus::Vanished)
+                {
+                    // Control returns to this caller at the next line. The caller
+                    // is not killed -- it may separately vanish on its own next
+                    // reference, and that is a different event.
+                    ETCS_LOG("CommandExecutor", "  [run] " << c.script
+                             << " stopped: a dependency vanished (" << elapsed << ")");
+                }
+                else if (run_scope.local_sig.isInterrupted() || run_scope.local_sig.isTerminated())
+                {
+                    ETCS_LOG("CommandExecutor", "  [run] " << c.script
+                             << " interrupted after " << elapsed << " (parent unaffected)");
+                }
+                else
+                {
+                    ::std::cerr << "  [run] " << c.script << " crashed after " << elapsed << "\n";
+                    return ETCS::ExecuteResult{ExecuteStatus::Fatal, "run: child script hit a fatal error."};
+                }
+                return ::std::nullopt;
+            };
+
+            if (!c.from_stream)
             {
-                ETCS_LOG("CommandExecutor", "  [run] completed " << c.script
-                         << " in " << elapsed);
+                if (auto r = run_one(script_text, "")) return *r;
+                return {ExecuteStatus::Ok, ""};
             }
-            else if (child_status == ExecuteStatus::Exit)
+
+#ifdef ETCS_LOADER
+            // ---- the fragment as a stream's consumer: one run per row -------
+            auto prod = ETCS::resolve_receiver(c.producer_receiver, ctx, src);
+            if (!prod)
+                return {ctx.lost_rid ? ExecuteStatus::Vanished : ExecuteStatus::Error,
+                        "run: producer '" + c.producer_receiver + "' unavailable."};
+            ETCS::Buffer prod_buf, config;
+            const ::std::string payload = ETCS::substitute_name_tokens(c.producer_payload, ctx);
+            if (!prod_buf.write((prod->binding.tag + "." + c.producer_action).c_str())
+                || (!payload.empty() && !config.write(payload.c_str())))
+                return {ExecuteStatus::Error, "run: producer payload or action name exceeds a work "
+                        "buffer -- refused, not truncated."};
+
+            // THE FRAGMENT'S VALUE SIGNATURE: every {{name}} it uses. The
+            // matrix must name each of them -- checked at the header, before
+            // any row runs.
+            ::std::set<::std::string> uses;
+            for (size_t p = script_text.find("{{"); p != ::std::string::npos; p = script_text.find("{{", p + 2))
             {
-                ETCS_LOG("CommandExecutor", "  [run] " << c.script
-                         << " stopped via 'exit' after " << elapsed);
+                const size_t e = script_text.find("}}", p + 2);
+                if (e == ::std::string::npos) break;
+                uses.insert(script_text.substr(p + 2, e - p - 2));
             }
-            else if (child_status == ExecuteStatus::Unmet)
+
+            auto unescape = [](const ::std::string& f)
             {
-                // The child declared a requirement this call did not satisfy.
-                // Its own report already listed every one; the caller
-                // continues, because a run that could not start is a recorded
-                // outcome like any other refusal.
-                ETCS_LOG("CommandExecutor", "  [run] " << c.script
-                         << " did not start -- unmet requirements (" << elapsed << ")");
-            }
-            else if (child_status == ExecuteStatus::Vanished)
+                ::std::string o; o.reserve(f.size());
+                for (size_t k = 0; k < f.size(); ++k)
+                {
+                    if (f[k] == '\\' && k + 1 < f.size())
+                    {
+                        const char n = f[++k];
+                        o += n == 't' ? '\t' : n == 'n' ? '\n' : n;
+                    }
+                    else o += f[k];
+                }
+                return o;
+            };
+            auto split_tabs = [](const ::std::string& line)
             {
-                // Control returns to this caller at the next line. The caller
-                // is not killed -- it may separately vanish on its own next
-                // reference, and that is a different event.
-                ETCS_LOG("CommandExecutor", "  [run] " << c.script
-                         << " stopped: a dependency vanished (" << elapsed << ")");
-            }
-            else if (run_scope.local_sig.isInterrupted() || run_scope.local_sig.isTerminated())
+                ::std::vector<::std::string> out; size_t a2 = 0;
+                for (size_t b2; (b2 = line.find('\t', a2)) != ::std::string::npos; a2 = b2 + 1)
+                    out.push_back(line.substr(a2, b2 - a2));
+                out.push_back(line.substr(a2));
+                return out;
+            };
+
+            ::std::vector<::std::string> header;
+            ::std::optional<ETCS::ExecuteResult> stopped;
+            ::std::string refused;
+            size_t rows = 0, skipped = 0;
+            ETCS_LOG("CommandExecutor", c.producer_receiver << "." << c.producer_action
+                     << " -> run " << c.script << (payload.empty() ? "" : " [" + payload + "]"));
+            // ONE ACTION for the whole edge (core/Provenance.h): every row's
+            // run happens inside this frame, so a replay keeps one line.
+            ETCS::ActionScope action_scope(ETCS::ActionLine{
+                prod->binding.rid, c.producer_action, c.producer_payload,
+                ETCS::collect_name_refs(c.producer_payload, ctx), 0, "run " + c.script });
+            try
             {
-                ETCS_LOG("CommandExecutor", "  [run] " << c.script
-                         << " interrupted after " << elapsed << " (parent unaffected)");
+                // HOSTED BY THE PRODUCER: a script's Root is a lifetime anchor,
+                // not an Entity, and the reader is this edge itself -- the pair
+                // needs an entity only for its arena and its RID.
+                prod->entity->callReading(prod->entity, prod_buf, config, *ctx.sig,
+                    [&](ETCS::MirrorBuffer& stream)
+                {
+                    ETCS::Buffer frame;
+                    while (!stopped && refused.empty() && stream.readRaw(frame))
+                    {
+                        const ::std::string line = frame.toString();
+                        if (header.empty())
+                        {
+                            if (line.empty() || line[0] != '#')
+                            { refused = "the first frame is not a header (#name\\tname...)"; break; }
+                            for (auto& h : split_tabs(line.substr(1))) header.push_back(unescape(h));
+                            for (const auto& u : uses)
+                                if (::std::find(header.begin(), header.end(), u) == header.end())
+                                    refused += (refused.empty() ? "" : ", ") + u;
+                            if (!refused.empty()) refused = "the matrix does not name {{" + refused + "}}";
+                            continue;
+                        }
+                        const auto cells = split_tabs(line);
+                        if (cells.size() != header.size()) { ++skipped; continue; }
+                        ::std::string body = script_text; bool ok_row = true;
+                        for (size_t k = 0; k < header.size() && ok_row; ++k)
+                        {
+                            const ::std::string v = unescape(cells[k]);
+                            if (v.find_first_of("()\'\"\n") != ::std::string::npos) { ok_row = false; break; }
+                            const ::std::string tok = "{{" + header[k] + "}}";
+                            for (size_t q = body.find(tok); q != ::std::string::npos; q = body.find(tok, q + v.size()))
+                                body.replace(q, tok.size(), v);
+                        }
+                        if (!ok_row) { ++skipped; continue; }
+                        ++rows;
+                        if (auto r = run_one(body, " [row " + ::std::to_string(rows) + "]")) stopped = r;
+                    }
+                });
             }
-            else
+            catch (const ::std::exception& ex)
             {
-                ::std::cerr << "  [run] " << c.script << " crashed after " << elapsed << "\n";
-                return {ExecuteStatus::Fatal, "run: child script hit a fatal error."};
+                ETCS::exec_warn(src, ::std::string("run stream error: ") + ex.what());
+                return {ExecuteStatus::Error, ex.what()};
             }
+            if (!refused.empty())
+                return {ExecuteStatus::Error, "run: " + c.script + ": " + refused + " -- refused before any row ran."};
+            ETCS_LOG("CommandExecutor", "  [run] " << c.script << ": " << rows << " row(s) run"
+                     << (skipped ? ", " + ::std::to_string(skipped) + " skipped (wrong width, or a value "
+                                   "carrying ( ) quote or newline, which a line cannot hold)" : ""));
+            if (stopped) return *stopped;
+            return {ExecuteStatus::Ok, ""};
+#else
+            return {ExecuteStatus::Error, "run: a stream into a run needs the loader."};
+#endif
 #endif
             return {ExecuteStatus::Ok, ""};
         }
