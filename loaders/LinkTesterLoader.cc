@@ -155,7 +155,7 @@ int main(int, char**)
             "book.Author(host)\n"
             "spawn NetworkProvider::Room room\n"
             "room.SetName(host)\n"
-            "room.Publish(book @book Head Since Follow)\n"
+            "room.Publish(book @book Head Since Follow Append)\n"
             "room.Host(@links t1)\n");
         if (!ETCS::run_script(in, std::string(ETCS_ACE_ROOT) + "/loaders/link_host.etcs", host))
         { std::printf("FAILED (the host script)\n"); return 1; }
@@ -291,7 +291,8 @@ int main(int, char**)
             ETCS::trust::mc::crypto_wipe(secret, 64);
         }
         const ETCS::sig::Key ident = ETCS::trust::identity_of(ETCS::trust::path_of({}, key));
-        const std::string mine = ETCS::trust::hex(key.data(), 32) + " " + ETCS::trust::hex(ident.data(), 32) + " 0 0";
+        const std::string mine = ETCS::trust::hex(key.data(), 32) + " " + ETCS::trust::hex(ident.data(), 32) + " 0 0 "
+                               + std::string(64, '0') + " 0";
         ETCS::ExecutionContext third(&root, &ctx);
         std::istringstream in(
             "spawn NetworkProvider::Peer peer3\n"
@@ -326,8 +327,24 @@ int main(int, char**)
               && why.compare(0, 13, "another epoch") == 0,
               "and for its own epoch: a loader running another refuses the link");
 
+        // Credited by what the link proved, not the name it said.
+        if (mirror3)
+        {
+            const std::string by_name = verb(mirror3, "Ledger.Append", "said by name");
+            check(verb(book, "Ledger.Credit", "proof").find('1') != std::string::npos, "the host's record set to credit by proof");
+            const std::string by_proof = verb(mirror3, "Ledger.Append", "said by proof");
+            verb(book, "Ledger.Credit", "name");
+            const std::string tail = verb(book, "Ledger.Since", "4000");
+            std::printf("        (%s)\n", tail.substr(tail.find('\n') + 1).c_str());
+            check(tail.find(" third said by name") != std::string::npos
+                  && tail.find(" k:" + mine.substr(0, 16) + " said by proof") != std::string::npos,
+                  "a guest's line is credited to its link's name, or under Credit(proof) to the key it proved (k:, a local identity)");
+            (void)by_name; (void)by_proof;
+        }
+        const std::string head_now = verb(book, "Ledger.Head");
+
         // Altered on the way: the guest's answer does not open, the link closes.
-        check(mirror3 && verb(mirror3, "Ledger.Head") == head, "...and the surface over it reads the host's record");
+        check(mirror3 && verb(mirror3, "Ledger.Head") == head_now, "...and the surface over it reads the host's record");
         relay.flip = 1;
         const std::string altered = mirror3 ? verb(mirror3, "Ledger.Head") : std::string("x");
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -365,6 +382,20 @@ int main(int, char**)
         check(peer6 && verb(peer6, "Peer.Who") == "-" && verb(room, "Room.Who", "sixth") == "-",
               "...turns a local identity away at the hello");
         verb(room, "Room.Admit", "anyone");
+
+        // A room for one ACE identity: a local identity was certified by none.
+        check(verb(room, "Room.Allow", std::string(64, 'a')).find('1') != std::string::npos
+              && verb(room, "Room.Allow", "not-hex").find('1') == std::string::npos,
+              "a room set to allow one ACE identity (64 hex digits)");
+        ETCS::ExecutionContext stranger(&root, &ctx);
+        std::istringstream in4(
+            "spawn NetworkProvider::Peer peer7\n"
+            "peer7.SetName(seventh)\n"
+            "peer7.Connect(ws://127.0.0.1:18471/link/t1)\n");
+        ETCS::run_script(in4, std::string(ETCS_ACE_ROOT) + "/loaders/link_stranger.etcs", stranger);
+        ETCS::Entity* peer7 = entity(stranger, "peer7");
+        check(peer7 && verb(peer7, "Peer.Who") == "-" && verb(room, "Room.Who", "seventh") == "-",
+              "...turns away a key no allowed identity certified, whatever Admit says");
     }
 
     relay.close();

@@ -977,6 +977,31 @@ int main(int, char**)
               && portal("members", token).find(hex(N.pub.data(), 32) + " retired") != std::string::npos
               && portal("retire", token + " " + hex(D.pub.data(), 32)) == "refused: not keys of one account\n",
               "and for its word to retire one of the account's keys, and no other's");
+        {
+            // The member's standing lent to a key it does not hold: a tab's session key.
+            namespace tr = ETCS::trust;
+            auto chain_of = [](const std::string& h) {
+                std::vector<sig::Certificate> c;
+                std::string t = h;
+                while (!t.empty() && t.back() == '\n') t.pop_back();
+                std::string raw(t.size() / 2, '\0');
+                if (raw.empty() || !unhex(t, reinterpret_cast<uint8_t*>(&raw[0]), raw.size())
+                    || !sig::decode_chain(raw.data(), raw.size(), c)) c.clear();
+                return c;
+            };
+            const std::vector<sig::Certificate> own = chain_of(reg(ask(A, registrar, head, E3)));
+            Loader T = fresh();
+            const std::vector<sig::Certificate> lent = chain_of(portal("lend", token + " " + hex(T.pub.data(), 32) + " " + hex(E3.data(), 32)));
+            check(own.size() > 1 && lent.size() == own.size() && lent[0].role == sig::Role::Lent && lent[0].subject == T.pub
+                  && lent[1].subject == own[1].subject && tr::registration_valid(lent, T.pub, sig::Key{}, true),
+                  "a session lends its member's standing to a page's key: a Lent certificate by the member's own ACE identity");
+            check(!tr::registration_valid(lent, T.pub) && tr::registration_current(lent, E3) && !tr::registration_current(lent, E2),
+                  "...a link's word only, for the epoch it was lent in");
+            check(portal("lend", token + " " + hex(T.pub.data(), 32) + " " + hex(E.data(), 32)) == "refused: an epoch this registrar does not serve\n"
+                  && portal("lend", token + " " + hex(A.pub.data(), 32) + " " + hex(E3.data(), 32)) == "refused: a member's own key needs no lending\n"
+                  && portal("lend", token2 + " " + hex(T.pub.data(), 32) + " " + hex(E3.data(), 32)) == "refused: the session is not signed in\n",
+                  "and not for an epoch it does not serve, the member's own key, or a session not signed in");
+        }
         Loader F = fresh();
         std::string code3, token3;
         reg(ask(F, registrar, head, E3));

@@ -447,7 +447,7 @@ struct PairMaskEvent : Event
 //   Vouch    a = a link's transcript, hex      out = "<key> <chain|-> <epoch> <signature>": this
 //            name = 'd' (dialled) or 'a'         loader's word on that link, and only
 //                                                on one (sig::link_statement)
-//   Recognize a = the far side's word           out = "<identity> <registered> <guild>", or
+//   Recognize a = the far side's word           out = "<identity> <registered> <guild> <ace> <lent>", or
 //            b = the transcript, hex             "another epoch ...": a link is one epoch's
 //            name = the far side's 'd' or 'a'
 //   Identify (nothing)                         out = "<head> <epoch>": what this loader is

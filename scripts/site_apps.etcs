@@ -57,6 +57,14 @@ tree.SetMountPrefix(golf)
 run GolfProvider/scripts/golf_mounts.etcs tree=tree
 tree.SetMountPrefix()
 
+# ── /chat ────────────────────────────────────────────────────────────────────
+# A pair's ledger in a tab: kept by a runtime that hosts it through the hub,
+# signed in at the portal (/pki) and lent its member's standing
+# (NetworkProvider/scripts/chat_mounts.etcs).
+tree.SetMountPrefix(chat)
+run NetworkProvider/scripts/chat_mounts.etcs tree=tree
+tree.SetMountPrefix()
+
 # ── /kart ────────────────────────────────────────────────────────────────────
 # A battle between runtimes: hosted by a visitor's tab, joined from others over
 # the site's hub, listed in the same hall the chess tables are

@@ -444,6 +444,37 @@ const char* etcs_web_notice()
     return held.c_str();
 }
 
+/*
+ * A MEMBER'S STANDING LENT TO THIS TAB (core/Trust.h, take_lent). The page
+ * asks for the key its links are vouched for with -- a session key, made for
+ * this tab and forgotten with it -- has the portal lend it a member's
+ * standing (CryptProvider's Registrar, portal/lend), and hands the chain in:
+ * "" when taken, else why not. Same string-lifetime bargain as the drain.
+ */
+extern "C" EMSCRIPTEN_KEEPALIVE
+const char* etcs_web_link_key()
+{
+    static std::string held;
+    std::string why;
+    if (!ETCS::trust::session_link_pub(held, why)) held.clear();
+    return held.c_str();
+}
+// The epoch this loader runs in, hex: what a lending is asked for.
+extern "C" EMSCRIPTEN_KEEPALIVE
+const char* etcs_web_epoch()
+{
+    static std::string held;
+    held = ETCS::trust::hex(ETCS::trust::loader_epoch().data(), 32);
+    return held.c_str();
+}
+extern "C" EMSCRIPTEN_KEEPALIVE
+const char* etcs_web_lend(const char* chain_hex)
+{
+    static std::string held;
+    held = ETCS::trust::take_lent(chain_hex ? chain_hex : "");
+    return held.c_str();
+}
+
 extern "C" EMSCRIPTEN_KEEPALIVE
 const char* etcs_web_shell_drain()
 {

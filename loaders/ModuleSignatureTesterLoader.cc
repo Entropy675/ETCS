@@ -1383,8 +1383,38 @@ int main(int, char**)
             std::string out, wy;
             tr::take_heal();
             tr::take_heal_peers();
-            check(tr::recognize_in('d', word(E, &E), th, out, wy, E, MI, parent) && out.size() == 64 + 4 && out.substr(65) == "1 1",
+            const sig::Key ace_of = head_of({ { sig::Role::Root, R }, { sig::Role::Intermediate, active.pub },
+                                               { sig::Role::Registrar, gate.pub }, { sig::Role::Identity, ace.pub } });
+            check(tr::recognize_in('d', word(E, &E), th, out, wy, E, MI, parent) && out.size() == 64 + 5 + 64 + 2
+                  && out.substr(65, 3) == "1 1",
                   "a guild peer's word in this epoch is recognised: registered, of this guild");
+            check(out.substr(69, 64) == tr::hex(ace_of.data(), 32) && out.substr(133) == " 0",
+                  "and its ACE identity, the one that certified its key, is said with it");
+            {
+                std::string lo, lw;
+                check(tr::recognize_in('d', word(E, nullptr), th, lo, lw, E, MI, parent) && lo.substr(65, 3) == "0 0"
+                      && lo.substr(69) == std::string(64, '0') + " 0",
+                      "a local identity's word is recognised with no ACE identity");
+            }
+            {
+                // A member's standing lent to a key it does not hold (a tab's session key).
+                const std::vector<sig::Certificate> lent{ issue(ace, sig::Role::Lent, far.pub, {}),
+                    issue(gate, sig::Role::Identity, ace.pub, { E }), issue(active, sig::Role::Registrar, gate.pub, {}), ic, rc };
+                const std::string c = sig::encode_chain(lent);
+                uint8_t s2[64];
+                const std::string m = sig::link_statement('d', t, E);
+                mc::crypto_ed25519_sign(s2, far.secret, reinterpret_cast<const uint8_t*>(m.data()), m.size());
+                const std::string lw = tr::hex(far.pub.data(), 32) + " " + tr::hex(reinterpret_cast<const uint8_t*>(c.data()), c.size())
+                                     + " " + tr::hex(E.data(), 32) + " " + tr::hex(s2, 64);
+                std::string lo, lwy;
+                check(tr::recognize_in('d', lw, th, lo, lwy, E, MI, parent) && lo.substr(65, 3) == "1 1"
+                      && lo.substr(69, 64) == tr::hex(ace_of.data(), 32) && lo.substr(133) == " 1",
+                      "a standing lent by a member's ACE identity is recognised as that identity, marked lent");
+                check(!tr::registration_valid(lent, far.pub) && tr::registration_valid(lent, far.pub, sig::Key{}, true),
+                      "...and is a link's word only: no registration a loader installs");
+                check(!sig::may_issue(sig::Role::Lent, sig::Role::Module) && !sig::may_issue(sig::Role::Registrar, sig::Role::Lent),
+                      "a lent key issues nothing, and only an ACE identity lends");
+            }
             check(!tr::recognize_in('a', word(E, &E), th, out, wy, E, MI, parent) && wy == "its signature on this link does not verify",
                   "its epoch is under its signature, with the side and the link");
             check(!tr::recognize_in('d', word(E9, nullptr), th, out, wy, E, MI, parent) && wy.rfind("another epoch", 0) == 0

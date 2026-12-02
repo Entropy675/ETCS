@@ -118,15 +118,21 @@ struct ActionFrame;   // core/Provenance.h
  *
  * A LOCAL identity is a key alone: the same key as before, nothing more said.
  * A REGISTERED one climbs a chain to a root; `guild` says the root's active
- * key is this loader's own identity's too. The name is the far side's word,
+ * key is this loader's own identity's too. Its `ace` is the identity one step
+ * short of its key: the ACE identity that certified it (CryptProvider's
+ * Registrar), derived from the member's key -- so the same for a member and
+ * every browser tab it lends its standing to. Which keys share an ACCOUNT is
+ * the registrar's alone to know (its rows are sealed): no link says it. The name is the far side's word,
  * a label for people, never what anything is keyed by.
  */
 struct Peer
 {
     uint8_t key[32]      = {};
     uint8_t identity[32] = {};
+    uint8_t ace[32]      = {};   // what certified the key: its ACE identity; zero for a local one
     uint8_t registered   = 0;
     uint8_t guild        = 0;
+    uint8_t lent         = 0;    // its standing was lent it by its ACE identity: a browser tab's -- degraded
     char    name[46]     = {};
 
     bool known() const
@@ -134,11 +140,15 @@ struct Peer
         for (uint8_t b : key) if (b) return true;
         return false;
     }
-    // The key's first eight bytes in hex: what a line is authored as.
-    void fingerprint(char out[17]) const
+    // The key's first eight bytes in hex.
+    void fingerprint(char out[17]) const { print8(key, out); }
+    // The ACE identity's first eight bytes in hex, for a registered key; its key's for a local one.
+    void aceprint(char out[17]) const { print8(registered ? ace : key, out); }
+private:
+    static void print8(const uint8_t* b, char out[17])
     {
         static const char* d = "0123456789abcdef";
-        for (int i = 0; i < 8; ++i) { out[2 * i] = d[key[i] >> 4]; out[2 * i + 1] = d[key[i] & 15]; }
+        for (int i = 0; i < 8; ++i) { out[2 * i] = d[b[i] >> 4]; out[2 * i + 1] = d[b[i] & 15]; }
         out[16] = '\0';
     }
 };

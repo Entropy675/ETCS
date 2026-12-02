@@ -60,10 +60,17 @@ using Epoch = std::array<uint8_t, 32>;
  */
 enum class Role : uint8_t
 {
-    Root = 1, Intermediate = 2, Marketplace = 3, Loader = 4, Module = 5, Release = 6, Registrar = 7, Identity = 8
+    Root = 1, Intermediate = 2, Marketplace = 3, Loader = 4, Module = 5, Release = 6, Registrar = 7, Identity = 8,
+    // A member's standing LENT to a key it does not hold -- a browser tab's,
+    // made for the session and forgotten with it -- by the member's own ACE
+    // identity, for one epoch, at the portal (CryptProvider's Registrar). It
+    // vouches for links and for nothing else: it issues nothing, so no module
+    // is ever signed under it, and no loader installs it as its registration.
+    // A link says it was lent (Peer.lent): DEGRADED, a sandbox's word.
+    Lent = 9
 };
 
-inline bool role_valid(uint8_t r) { return r >= 1 && r <= 8; }
+inline bool role_valid(uint8_t r) { return r >= 1 && r <= 9; }
 
 inline bool may_issue(Role issuer, Role subject)
 {
@@ -73,11 +80,12 @@ inline bool may_issue(Role issuer, Role subject)
         case Role::Intermediate: return subject == Role::Marketplace || subject == Role::Release
                                      || subject == Role::Registrar;
         case Role::Registrar:    return subject == Role::Loader || subject == Role::Identity;
-        case Role::Identity:     return subject == Role::Loader;
+        case Role::Identity:     return subject == Role::Loader || subject == Role::Lent;
         case Role::Marketplace:
         case Role::Release:
         case Role::Loader:       return subject == Role::Module;
         case Role::Module:       return false;
+        case Role::Lent:         return false;
     }
     return false;
 }
@@ -94,12 +102,13 @@ inline const char* role_name(Role r)
         case Role::Release:      return "release";
         case Role::Registrar:    return "registrar";
         case Role::Identity:     return "identity";
+        case Role::Lent:         return "lent";
     }
     return "?";
 }
 inline bool role_from_name(const std::string& s, Role& out)
 {
-    for (uint8_t r = 1; r <= 8; ++r)
+    for (uint8_t r = 1; r <= 9; ++r)
         if (s == role_name(static_cast<Role>(r))) { out = static_cast<Role>(r); return true; }
     return false;
 }

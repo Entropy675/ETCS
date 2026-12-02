@@ -194,6 +194,7 @@ inline sig::Role above(sig::Role r)
         case sig::Role::Marketplace: case sig::Role::Release: case sig::Role::Registrar: return sig::Role::Intermediate;
         case sig::Role::Loader: case sig::Role::Identity:                           return sig::Role::Registrar;
         case sig::Role::Module:                                                     return sig::Role::Loader;
+        case sig::Role::Lent:                                                       return sig::Role::Identity;
     }
     return sig::Role::Loader;
 }
@@ -1021,11 +1022,15 @@ inline bool random_bytes(uint8_t* out, size_t n)
 // it -- from its top or from a root on it -- must come to `head` at `pub`: a
 // registration whose identity that is. A root attesting another above is
 // checked as any link is.
-inline bool registration_valid(const std::vector<sig::Certificate>& reg, const sig::Key& pub, const sig::Key& head = sig::Key{})
+// `lent`: a link's word may stand on a member's standing lent to its key
+// (sig::Role::Lent) -- a link's, and nothing a loader installs or signs under.
+inline bool registration_valid(const std::vector<sig::Certificate>& reg, const sig::Key& pub, const sig::Key& head = sig::Key{},
+                               bool lent = false)
 {
     if (reg.empty() || reg[0].subject != pub) return false;
     const sig::Role r = reg[0].role;
-    if (r != sig::Role::Loader && r != sig::Role::Marketplace && r != sig::Role::Release && r != sig::Role::Registrar)
+    if (r != sig::Role::Loader && r != sig::Role::Marketplace && r != sig::Role::Release && r != sig::Role::Registrar
+        && !(lent && r == sig::Role::Lent))
         return false;
     for (size_t i = 0; i < reg.size(); ++i)
     {
@@ -2702,6 +2707,52 @@ inline bool session_link_key(uint8_t secret[64], sig::Key& pub, std::string& why
 }
 
 /*
+ * A STANDING LENT TO THE TAB. A browser's session key is a local identity --
+ * until a member lends it the member's standing: the portal (CryptProvider's
+ * Registrar, portal/lend) issues the session key a Lent certificate under the
+ * member's own ACE identity, for this epoch, and the page hands the chain in
+ * (etcs_web_lend). From then on the tab's word on a link carries it: the far
+ * side recognises the member's ACE identity, marked lent -- DEGRADED, a
+ * sandbox's word, and never more than a link's (a Lent key issues nothing).
+ * Held in memory with the key, and gone with it: a reload is somebody new, to
+ * be lent to again.
+ */
+struct LentStanding { std::mutex m; std::vector<sig::Certificate> chain; };
+inline LentStanding& lent_standing() { static LentStanding s; return s; }
+
+// The key a tab's links are vouched for with, hex: what the portal lends to.
+inline bool session_link_pub(std::string& out, std::string& why)
+{
+    uint8_t secret[64];
+    sig::Key pub{};
+    if (!session_link_key(secret, pub, why)) return false;
+    mc::crypto_wipe(secret, 64);
+    out = hex(pub.data(), 32);
+    return true;
+}
+
+// Takes a lent chain for this session's key, hex: "" when taken, else why not.
+inline std::string take_lent(const std::string& chain_hex)
+{
+    std::string why, pub_hex;
+    if (!session_link_pub(pub_hex, why)) return why;
+    sig::Key pub{};
+    unhex(pub_hex, pub.data(), pub.size());
+    std::string raw(chain_hex.size() / 2, '\0');
+    std::vector<sig::Certificate> reg;
+    if (chain_hex.size() % 2 || raw.empty() || !unhex(chain_hex, reinterpret_cast<uint8_t*>(&raw[0]), raw.size())
+        || !sig::decode_chain(raw.data(), raw.size(), reg))
+        return "not a chain";
+    if (reg[0].role != sig::Role::Lent) return "not a lent standing";
+    if (!registration_valid(reg, pub, sig::Key{}, true)) return "not a standing lent to this session's key";
+    if (!registration_current(reg, loader_epoch())) return "lent for another epoch than this loader's";
+    LentStanding& s = lent_standing();
+    std::lock_guard<std::mutex> g(s.m);
+    s.chain = std::move(reg);
+    return std::string();
+}
+
+/*
  * AN UNTRUSTED BUILD VOUCHES WITH A SESSION KEY TOO, never the store's: it
  * runs modules nothing checked, and its loader key is the developer's word
  * everywhere that key is known -- lending it to an unchecked runtime would be
@@ -2713,7 +2764,11 @@ inline bool link_secret(uint8_t secret[64], sig::Key& pub, std::vector<sig::Cert
 {
     reg.clear();
 #if defined(__EMSCRIPTEN__)
-    return session_link_key(secret, pub, why);
+    if (!session_link_key(secret, pub, why)) return false;
+    LentStanding& s = lent_standing();
+    std::lock_guard<std::mutex> g(s.m);
+    if (!s.chain.empty() && s.chain[0].subject == pub && registration_current(s.chain, loader_epoch())) reg = s.chain;
+    return true;
 #else
     if (untrusted_build)
     {
@@ -2747,9 +2802,10 @@ inline bool vouch(char side, const std::string& transcript_hex, std::string& out
 
 /*
  * Recognize: the far side's word on the same transcript -> "<identity>
- * <registered> <guild>". A LINK IS BETWEEN RUNTIMES OF ONE EPOCH
- * (ontology/Epoch.h): a word said in another is refused, "another epoch ...".
- * When its key is registered in this loader's guild for the epoch it says,
+ * <registered> <guild> <ace> <lent>", the ACE identity zero for a local
+ * identity, `lent` 1 for a key a member lent its standing to (a tab's).
+ * A LINK IS BETWEEN RUNTIMES OF ONE EPOCH (ontology/Epoch.h): a word said
+ * in another is refused, "another epoch ...". When its key is registered in this loader's guild for the epoch it says,
  * that is ACE's word that the two have parted, and this loader heals
  * (want_heal_for): the one behind finds the newer set, the one ahead nothing.
  * `here`, `head` and `parent` are this loader's epoch, identity and its parent.
@@ -2774,7 +2830,7 @@ inline bool recognize_in(char side, const std::string& word, const std::string& 
     {
         std::string raw(c.size() / 2, '\0');
         if (c.size() % 2 || raw.empty() || !unhex(c, reinterpret_cast<uint8_t*>(&raw[0]), raw.size())
-            || !sig::decode_chain(raw.data(), raw.size(), reg) || !registration_valid(reg, pub))
+            || !sig::decode_chain(raw.data(), raw.size(), reg) || !registration_valid(reg, pub, sig::Key{}, true))
         { why = "its chain is not a registration of its key"; return false; }
     }
     const auto in_guild = [&](const std::vector<sig::Certificate>& r) {
@@ -2795,7 +2851,13 @@ inline bool recognize_in(char side, const std::string& word, const std::string& 
     const sig::Key ident = identity_of(p);
     // In this loader's guild: under its identity's parent (the same active
     // key), or under the identity itself.
-    out = hex(ident.data(), 32) + " " + (reg.empty() ? "0" : "1") + " " + (in_guild(reg) ? "1" : "0");
+    // Its ACE identity: what certified the key, one step short of it. And
+    // whether that identity only LENT the key its standing (a browser tab's):
+    // the same member, a sandbox's word -- degraded.
+    const sig::Key ace = reg.empty() ? sig::Key{} : parent_of(p);
+    const bool lent = !reg.empty() && reg[0].role == sig::Role::Lent;
+    out = hex(ident.data(), 32) + " " + (reg.empty() ? "0" : "1") + " " + (in_guild(reg) ? "1" : "0")
+        + " " + hex(ace.data(), 32) + " " + (lent ? "1" : "0");
     return true;
 }
 inline bool recognize(char side, const std::string& word, const std::string& transcript_hex, std::string& out, std::string& why)
@@ -3513,7 +3575,8 @@ inline int cli(int argc, char** argv)
         if (!account_word(dir, verb[2], registrar, other, line, why)) { std::fprintf(stderr, "etcs: %s\n", why.c_str()); return 2; }
         if (verb == "--portal")
             std::fprintf(stderr, "etcs: this lets the browser showing that code act for your account -- see who is in it, admit and "
-                                 "retire keys -- until it signs out or times out. Paste it only into a page you opened yourself.\n");
+                                 "retire keys, and link as you (lent, degraded) -- until it signs out or times out. Paste it only "
+                                 "into a page you opened yourself.\n");
         std::printf("%s\n", line.c_str());
         return 0;
     }
