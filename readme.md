@@ -2,7 +2,7 @@ ETCS (Entity Tag Component System) is a C++ substrate for defining types, ABI co
 
 See https://anticurrententropy.com/whitepaper.html for details.
 
-Currently building on linux, targeting ARM and x64, + emscripten WASM (see build instructions below)
+Currently building on linux, targeting ARM and x64, + emscripten WASM (see build instructions below), + Windows x64 through MinGW-w64 from a Linux host (`ace mingw make`, artifacts in `bin/mingw/`; in progress: the core loader and most modules build, NetworkProvider, RenderProvider and ShellProvider are being ported)
 
 Tools & Modules
 - https://github.com/Entropy675/ACE-Build-Tools 
