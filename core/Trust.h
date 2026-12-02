@@ -2500,12 +2500,14 @@ inline void stopped_for_heal(const std::string& origin, int line)
 
 inline void forget_heal_place() { heal_place() = Place{}; }
 
-// The line a script starts at: 1 unless it is the one a heal stopped.
-inline int continue_from(const std::string& origin)
+// The line a script starts at: 1 unless it is the one a heal stopped. A line
+// number is never below 1, so it is unsigned here, where that is checked --
+// the same type as every line number it is compared with.
+inline size_t continue_from(const std::string& origin)
 {
     Place& c = continue_place();
     if (c.line <= 0 || origin.empty() || origin[0] == '(' || place_path(origin) != c.script) return 1;
-    const int line = c.line;
+    const size_t line = static_cast<size_t>(c.line);
     c = Place{};
     return line;
 }
@@ -2831,7 +2833,13 @@ inline bool answer(uint8_t op, const std::string& name, const std::string& a, co
         return false;
     }
 #else
-    (void)grant;
+    // Grants come only from a native loader's own heal. One arriving here
+    // is a caller's mistake, and is said, not ignored.
+    if (!grant.empty())
+    {
+        out = "a grant was presented to a browser loader, which has none to check it against";
+        return false;
+    }
 #endif
     if (op == 5 || op == 6)
     {

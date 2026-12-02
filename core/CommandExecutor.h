@@ -2388,15 +2388,15 @@ inline size_t dissolve_closure(ExecutionContext& ctx, const ExecSource& src)
 #if defined(ETCS_LOADER) && !defined(__EMSCRIPTEN__) && !defined(ETCS_UNTRUSTED)
 namespace trust {
 inline void stopped_for_heal(const ::std::string& origin, int line);
-inline int continue_from(const ::std::string& origin);
+inline size_t continue_from(const ::std::string& origin);
 inline ::std::atomic<bool>& scene_resumed();
 }
 inline void heal_stopped_at(const ::std::string& origin, int line) { trust::stopped_for_heal(origin, line); }
-inline int heal_continue_from(const ::std::string& origin) { return trust::continue_from(origin); }
+inline size_t heal_continue_from(const ::std::string& origin) { return trust::continue_from(origin); }
 inline void heal_scene_resumed() { trust::scene_resumed().store(true); }
 #else
 inline void heal_stopped_at(const ::std::string&, int) {}
-inline int heal_continue_from(const ::std::string&) { return 1; }
+inline size_t heal_continue_from(const ::std::string&) { return 1; }
 inline void heal_scene_resumed() {}
 #endif
 
@@ -2446,7 +2446,7 @@ inline bool run_script(::std::istream& in,
     // A closure ends once -- see the block below.
     bool closure_ended = false;
 #endif
-    const int first_line = ctx.is_root ? heal_continue_from(origin) : 1;
+    const size_t first_line = ctx.is_root ? heal_continue_from(origin) : 1;
 
     for (const auto& sl : lines)
     {
@@ -5217,12 +5217,20 @@ inline void heal_page(const ::std::string& why, const ::std::string& cause)
         held.push_back(epoch); e = held.back().c_str();
     }
     MAIN_THREAD_ASYNC_EM_ASM({
-        var cause = UTF8ToString($0);
-        var epoch = UTF8ToString($1);
-        var say = function (s) { if (typeof Module !== 'undefined' && Module.printErr) Module.printErr(s); else console.warn(s); };
-        var key = 'etcs-heal:' + cause;
-        var was = '';
-        try { was = sessionStorage.getItem(key) || ''; } catch (x) {}
+        const cause = UTF8ToString($0);
+        const epoch = UTF8ToString($1);
+        const say = function (s) { if (typeof Module !== 'undefined' && Module.printErr) Module.printErr(s); else console.warn(s); };
+        const key = 'etcs-heal:' + cause;
+        let was = '';
+        let remembered = true;
+        try { was = sessionStorage.getItem(key) || ''; }
+        catch (x) { remembered = false; say('etcs: heal (' + cause + '): this tab keeps no session storage (' + x + ')'); }
+        // Without storage a reload cannot know it already happened, and would
+        // heal again on arrival: a loop. So it does not reload; it says so.
+        if (!remembered) {
+            say('etcs: heal (' + cause + '): not loading again -- without storage the next load could not tell it was a heal; reload by hand');
+            return;
+        }
         if (was === epoch) {
             say('etcs: heal (' + cause + '): the site served nothing newer than epoch ' + epoch
                 + ' -- not loading again; the other side is the one behind');
@@ -5230,10 +5238,18 @@ inline void heal_page(const ::std::string& why, const ::std::string& cause)
         }
         if (Module.__etcsHealing) return;
         Module.__etcsHealing = true;
-        try { sessionStorage.setItem(key, epoch); sessionStorage.setItem('etcs-resume', '1'); } catch (x) {}
+        try { sessionStorage.setItem(key, epoch); sessionStorage.setItem('etcs-resume', '1'); }
+        catch (x) {
+            say('etcs: heal (' + cause + '): could not mark the heal in session storage (' + x + ') -- not loading again; reload by hand');
+            Module.__etcsHealing = false;
+            return;
+        }
         say('etcs: heal (' + cause + '): loading this page again from the site');
-        if (typeof window.etcsBeforeHeal === 'function') { try { window.etcsBeforeHeal(); } catch (x) {} }
-        var go = function () { window.location.reload(); };
+        if (typeof window.etcsBeforeHeal === 'function') {
+            try { window.etcsBeforeHeal(); }
+            catch (x) { say('etcs: heal (' + cause + '): the page\'s etcsBeforeHeal failed (' + x + '); healing anyway'); }
+        }
+        const go = function () { window.location.reload(); };
         try {
             FS.syncfs(false, function (err) {
                 if (err) say('etcs: /persist was not written before the heal: ' + err);
