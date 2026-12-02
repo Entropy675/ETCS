@@ -224,8 +224,9 @@ int main(int, char**)
           "three parts on every runtime, drawn as three colours: the team's, the blue, the white");
     check(std::fabs(h.weight - weight) < 2e-3 && h.weight == o.weight,
           "it weighs its parts at their materials' densities: steel heavy, plastic less, foam next to nothing");
-    check(h.body == "1.60000002, 2.5, 2.4000001" && o.body == h.body,
-          "its body is the parts' bounds about its ride height: 1.6 across, 2.5 up, 2.4 along");
+    // Said in a full-sized kart's metres, taken at KartBattle::kartScale() (0.7).
+    check(h.body == "1.12, 1.75, 1.67999995" && o.body == h.body,
+          "its body is the parts' bounds about its ride height: 1.6 across, 2.5 up, 2.4 along, at the karts' 0.7");
     check(verb(host, "KartBattle.Vehicles") == arena, "...and no vehicle of the arena's: the build is the seat's");
     said(g1, "KartBattle.LockIn", "1");
     check(verb(host, "KartBattle.Standing", "g1") == "0 0 0", "it waits for the host: g1 cannot lock in on it");
@@ -246,7 +247,7 @@ int main(int, char**)
     check(verb(g2, "KartBattle.Standing", "g1") == "1 1 0", "...and g1 locks in on it");
     send(host, "ours;truck;top 30");
     check(where(g1, "host").vehicle == "ours" && verb(g1, "KartBattle.Standing", "host") == "0 1 0", "the host's own build needs no one's word");
-    check(std::fabs(where(host, "g1").y - 0.25f) < 1e-3f, "g1's build stands on its tyres: its body's centre at 0.25");
+    check(std::fabs(where(host, "g1").y - 0.175f) < 1e-3f, "g1's build stands on its tyres: its body's centre at 0.25, at the karts' 0.7");
     start();
     run(2);
     // A guest's key is a line: on the host's trace before the clock runs on.

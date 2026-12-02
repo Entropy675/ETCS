@@ -141,7 +141,7 @@ int main(int, char**)
 
     // -- 1. the scripts --------------------------------------------------------
     std::cout << "\n-- 1. the scripts --\n";
-    check(verb(host, "KartBattle.Vehicles") == "kart\nmoto\nbike\npickup\ntruck\n", "the arena has the kart, two bikes and two trucks, in order");
+    check(verb(host, "KartBattle.Vehicles") == "kart\nmoto\nbike\npickup\ntruck\nbuggy\nracer\ntank\nquad\nhotrod\nhover\n", "the arena has its ten: the kart, two bikes, two trucks and six more, in order");
     // The same on every runtime, as a script would be.
     bool taken = true, ranged = true, took = true;
     for (ETCS::Entity* b : battle)
@@ -156,7 +156,7 @@ int main(int, char**)
     }
     check(taken, "a name taken (another's, or the kart's) is refused, and the Tune and VehicleLook after it");
     check(ranged, "a number out of its range, or one too few, or a word nobody tunes, is refused");
-    check(took && verb(g2, "KartBattle.Vehicles") == "kart\nmoto\nbike\npickup\ntruck\ntest\n", "one more, tuned, after them");
+    check(took && verb(g2, "KartBattle.Vehicles") == "kart\nmoto\nbike\npickup\ntruck\nbuggy\nracer\ntank\nquad\nhotrod\nhover\ntest\n", "one more, tuned, after them");
 
     // -- the session, on a strip of its own: the host in a corner, facing the
     // far one down the arena's diagonal; the guests in the two others, off it.
@@ -218,7 +218,11 @@ int main(int, char**)
     key(g1, 263, true); key(g1, 263, false);
     check(rides(host, "g1", "test") && rides(g2, "g1", "test"), "g1's, left: round past the kart to the last");
     key(g1, 263, true); key(g1, 263, false);
-    check(rides(host, "g1", "truck") && rides(g2, "g1", "truck"), "...and left again: the truck");
+    check(rides(host, "g1", "hover") && rides(g2, "g1", "hover"), "...and left again: the hover, the last of the arena's");
+    // On round, leftward past the six that came after the truck: the hotrod, the quad,
+    // the tank, the racer, the buggy -- and the truck.
+    for (int k = 0; k < 6; ++k) { key(g1, 263, true); key(g1, 263, false); run(4); }
+    check(rides(host, "g1", "truck") && rides(g2, "g1", "truck"), "...and on round to the truck");
     check(verb(host, "KartBattle.Ride", "hovercraft") == "refused", "a vehicle nobody made is refused");
     check(verb(host, "KartBattle.Ride", "moto") == "ok" && rides(g1, "host", "moto"), "Ride names one: the host's moto, everywhere");
     {
@@ -230,7 +234,8 @@ int main(int, char**)
         rides(g2, "host", "truck");
         const float truck = where(g2, "host").y;
         std::printf("        (ride heights: the moto %.3f, the bike %.3f, the truck %.3f)\n", moto, bike, truck);
-        check(std::fabs(moto - 0.25f) < 1e-3f && std::fabs(bike - 0.25f) < 1e-3f && std::fabs(truck - 0.34f) < 1e-3f,
+        // A full-sized kart's 0.25 and 0.34, at the karts' 0.7 (KartBattle::kartScale).
+        check(std::fabs(moto - 0.175f) < 1e-3f && std::fabs(bike - 0.175f) < 1e-3f && std::fabs(truck - 0.238f) < 1e-3f,
               "a vehicle rides on its tyres: the moto's and the bike's body at 0.25, the truck's at 0.34");
     }
 

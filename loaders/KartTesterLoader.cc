@@ -78,6 +78,12 @@
 #include <string>
 #include <thread>
 
+// The karts' scale (KartBattle::kartScale): a kart's numbers -- its ride over the
+// ground, the eye's boom behind it and over it -- are a full-sized kart's at this.
+static constexpr float kKart  = 0.7f;
+static constexpr float kRide  = 0.25f * kKart;   // a body's middle over the ground, on its tyres
+static constexpr float kBehind = 7.5f * kKart, kOver = 3.6f * kKart;   // the eye's boom
+
 static int g_fail = 0;
 static void check(bool ok, const char* what)
 {
@@ -168,8 +174,8 @@ int main(int, char**)
     ETCS::Entity* host = battle[0];
     ETCS::Entity* g1 = battle[1];
     ETCS::Entity* g2 = battle[2];
-    check(verb(host, "KartBattle.Maps") == "bowl\npillars\ncrossroads\nhills\nskatepark\nlava\ntowers\nserpent\ndesert\nrandom\n",
-          "the arena has its ten maps, in order");
+    check(verb(host, "KartBattle.Maps") == "bowl\npillars\ncrossroads\nhills\nskatepark\nlava\ntowers\nserpent\ndesert\nspire\nreef\nrandom\n",
+          "the arena has its twelve maps, in order");
     {
         const std::string faults = verb(host, "KartBattle.Faults");
         if (faults != "none") std::printf("%s\n", faults.c_str());
@@ -328,7 +334,7 @@ int main(int, char**)
     const Kart h0 = where(host, "host"), a0 = where(host, "g1"), b0 = where(host, "g2");
     std::printf("        (host %.1f,%.1f  g1 %.1f,%.1f  g2 %.1f,%.1f)\n", h0.x, h0.z, a0.x, a0.z, b0.x, b0.z);
     check(h0.slot == 0 && a0.slot == 1 && b0.slot == 2, "three drivers, each in a kart of their own");
-    check(near(h0.x, 0, 0.01f) && near(h0.z, -61.5f, 0.01f) && near(h0.hz, 1, 1e-3f) && h0.speed == 0.0f && near(h0.y, 0.25f, 1e-3f),
+    check(near(h0.x, 0, 0.01f) && near(h0.z, -61.5f, 0.01f) && near(h0.hz, 1, 1e-3f) && h0.speed == 0.0f && near(h0.y, kRide, 1e-3f),
           "the host at the bowl's first spawn, on the ground, facing the middle, still");
     check(near(a0.z, 61.5f, 0.01f) && near(a0.hz, -1, 1e-3f), "g1 at the spawn furthest from the host, facing it across the middle");
     check(near(b0.x, 61.5f, 0.01f) && near(b0.z, 0, 0.01f) && near(b0.hx, -1, 1e-3f), "g2 at the spawn furthest from both");
@@ -391,7 +397,7 @@ int main(int, char**)
     key(host, 'W', false);
     const Kart h2 = where(host, "host");
     std::printf("        (stopped at z %.2f, y %.2f)\n", h2.z, h2.y);
-    check(near(h2.y, -2.25f, 0.01f), "...over the ring road's edge and down the ramp into the bowl's low ground");
+    check(near(h2.y, -2.5f + kRide, 0.01f), "...over the ring road's edge and down the ramp into the bowl's low ground");
     check(h2.z > -25.8f && h2.z < -24.8f, "the bumper in its way there stops it: solid meets solid");
     {
         // The wheel, standing still: A puts it at half the lock at once -- to
@@ -450,7 +456,7 @@ int main(int, char**)
         // rear two square.
         Causal_* wc = static_cast<Causal_*>(worlds[0]->getInterfacePointer(ETCS::Buffer("Causal")));
         std::vector<Causal_*> karts, by;
-        wc->Near(Fixed::From(b1.x), Fixed::From(0.25), Fixed::From(b1.z), Fixed::From(0.1), karts);
+        wc->Near(Fixed::From(b1.x), Fixed::From(kRide), Fixed::From(b1.z), Fixed::From(0.1), karts);
         Causal_* body = nullptr;
         for (Causal_* c : karts) if (c->Solid().shape == CausalSolid::Sphere) body = c;
         if (body) body->Near(Fixed::Zero(), Fixed::Zero(), Fixed::Zero(), Fixed::From(1.4), by);
@@ -459,9 +465,9 @@ int main(int, char**)
         {
             std::lock_guard<std::recursive_mutex> lk(c->TreeMutex());
             const OrderVector& r = c->Order4();
-            // A wheel by its size: a reach of |(0.23, 0.12, 0.23)|. The kart,
-            // the ground and the bar over it are all other sizes.
-            if (c->Solid().shape != CausalSolid::Off || std::fabs(r.radius.ToFloat() - 0.347f) > 0.01f) continue;
+            // A wheel by its size: a reach of |(0.23, 0.12, 0.23)| at the karts'
+            // scale. The kart, the ground and the bar over it are all other sizes.
+            if (c->Solid().shape != CausalSolid::Off || std::fabs(r.radius.ToFloat() - 0.347f * kKart) > 0.01f) continue;
             Fixed ax = Fixed::Zero(), ay = Fixed::One(), az = Fixed::Zero();
             r.RotateVector(ax, ay, az);
             // How far the axle is off the kart's own across (hz, -hx), either end.
@@ -608,7 +614,9 @@ int main(int, char**)
     for (int i = 0; i < 300 && where(host, "g1").hp == 100; ++i) run(2);   // 162 units at 30 u/s
     const int rocket = 100 - where(host, "g1").hp;
     std::printf("        (the rocket did %d)\n", rocket);
-    check(rocket >= 37 && rocket <= 40, "it bursts on the kart it meets: up to 40 at the burst's centre");
+    // A kart at kKart catches less of the burst's tree (the tree is the world's size, its
+    // reach the kart's): a hit on its face does 35 where a full-sized kart's did 37 or more.
+    check(rocket >= 33 && rocket <= 40, "it bursts on the kart it meets: up to 40 at the burst's centre");
 
     verb(host, "KartBattle.Give", "host fuse");
     fire(host);
@@ -709,7 +717,7 @@ int main(int, char**)
             run(1);
             const Kart k = where(host, "host");
             if (k.air == "ground" && k.z > -46.0f && k.z < -38.0f && onRampErr < 0.0f)
-                onRampErr = std::fabs(k.y - (0.25f + 3.0f * (k.z + 48.0f) / 12.0f));
+                onRampErr = std::fabs(k.y - (kRide + 3.0f * (k.z + 48.0f) / 12.0f));
             if (k.air == "air" && !flew) { flew = true; liftZ = k.z; }
             if (flew) topY = std::max(topY, k.y);
             if (flew && k.air == "ground") { landed = true; landZ = k.z; }
@@ -747,7 +755,7 @@ int main(int, char**)
         const Kart k = where(host, "g1");
         proposed(g1, 'W', false);
         std::printf("        (g1 stopped at z %.2f, y %.2f)\n", k.z, k.y);
-        check(k.z > 48.4f && k.z < 49.6f && near(k.y, 0.25f, 0.01f) && k.speed < 0.5f,
+        check(k.z > 48.4f && k.z < 49.6f && near(k.y, kRide, 0.01f) && k.speed < 0.5f,
               "a lip met from the drop side is a wall: g1 stops at it, on the ground");
     }
     verb(host, "KartBattle.Abandon");
@@ -775,7 +783,7 @@ int main(int, char**)
         for (const char* who : { "host", "g1", "g2" })
         {
             const Kart k = where(host, who);
-            grounded = grounded && k.air == "ground" && (near(k.y, 0.25f, 0.01f) || near(k.y, -2.25f, 0.01f));   // the high ground, or the low
+            grounded = grounded && k.air == "ground" && (near(k.y, kRide, 0.01f) || near(k.y, -2.5f + kRide, 0.01f));   // the high ground, or the low
         }
         check(spawns == 8 && pickups >= 1 && pads >= 1 && springs >= 2 && decks >= 1 && pits <= 1
               && blocks + ramps + hills >= 3 && grounded,
@@ -823,11 +831,11 @@ int main(int, char**)
             const View v4 = eye(g2);
             std::printf("        (g2's eye %.2f %.2f %.2f; looked right %.2f %.2f %.2f; the look %.0f after 0.5 s, %.0f after 2.2 s, %.0f after 14 s)\n",
                         v0.ex, v0.ey, v0.ez, v1.ex, v1.ey, v1.ez, v2.yaw, v3.yaw, v4.yaw);
-            check(near(v0.ex, 31.5f, 0.05f) && near(v0.ey, 3.85f, 0.05f) && near(v0.ez, 0, 0.05f) && near(v0.ax, 20, 0.05f),
+            check(near(v0.ex, 24 + kBehind, 0.05f) && near(v0.ey, kOver + kRide, 0.05f) && near(v0.ez, 0, 0.05f) && near(v0.ax, 20, 0.05f),
                   "the eye rides behind its kart and over it, looking past it");
-            check(near(v1.ex, 24, 0.05f) && near(v1.ez, -7.5f, 0.05f) && near(v1.ey, 3.85f, 0.05f) && near(v1.az, 4, 0.05f),
+            check(near(v1.ex, 24, 0.05f) && near(v1.ez, -kBehind, 0.05f) && near(v1.ey, kOver + kRide, 0.05f) && near(v1.az, 4, 0.05f),
                   "looked round to the right, it swings to the kart's left side and looks across it");
-            check(near(v2.yaw, 90, 0.01f) && v3.yaw > 20.0f && v3.yaw < 50.0f && near(v4.yaw, 0, 0.01f) && near(v4.ex, 31.5f, 0.05f),
+            check(near(v2.yaw, 90, 0.01f) && v3.yaw > 20.0f && v3.yaw < 50.0f && near(v4.yaw, 0, 0.01f) && near(v4.ex, 24 + kBehind, 0.05f),
                   "...holds while the look is fresh, then drifts back behind the kart, slowly");
             verb(g2, "KartBattle.Key", "69 1");
             frames(g2, 5);
@@ -850,7 +858,7 @@ int main(int, char**)
         {
             run(1);
             const Kart k = where(host, "g2");
-            if (k.x > 8.5f && k.x < 15.5f) { ++below; under = std::max(under, std::fabs(k.y - 0.25f)); if (k.air != "ground") under = 9.0f; }
+            if (k.x > 8.5f && k.x < 15.5f) { ++below; under = std::max(under, std::fabs(k.y - kRide)); if (k.air != "ground") under = 9.0f; }
             if (k.x > 9.0f && k.x < 11.0f) { const View v = eye(g2); eye_under = std::max(eye_under, v.ey); eye_x = v.ex; }
             if (k.x < -10.0f && k.x > -31.0f) { top = std::max(top, k.y); flew = flew || k.air != "ground"; }
             up = k.x < -30.9f && k.air == "ground";
@@ -862,9 +870,9 @@ int main(int, char**)
         std::printf("        (up the ramp to y %.2f, off its top into the air: %d; on the storey at x %.1f, y %.2f, its eye at y %.2f)\n", top, flew, s2.x, s2.y, vs.ey);
         check(below > 10 && under < 0.01f, "a kart below a deck drives under it, on the floor");
         check(eye_under > 1.0f && eye_under < 3.25f && eye_x < 16.0f, "...and its eye comes in under the deck with it");
-        check(up && top > 4.74f && near(s2.y, 4.75f, 0.01f),
+        check(up && top > 4.5f + kRide - 0.01f && near(s2.y, 4.5f + kRide, 0.01f),
               "a long ramp up to a storey's edge is a way up: driven up it and straight on, a kart is on the storey");
-        check(vs.ey > 8.0f, "...and up there its eye is over it again");
+        check(vs.ey > 4.5f + kRide + kOver - 0.1f, "...and up there its eye is over it again");
         // g1 down its lane: into the pit, across its floor, up the ramp out.
         proposed(g1, 'W', true);
         float deepest = 0.0f, floorZ = 0.0f; bool fell = false, out = false;
@@ -875,7 +883,7 @@ int main(int, char**)
             const Kart k = where(host, "g1");
             if (k.air == "air" && k.z < 22.5f && k.z > 14.0f) fell = true;
             if (k.air == "ground" && k.y < deepest) { deepest = k.y; floorZ = k.z; pit_eye = eye(g1); }
-            out = k.z < 7.0f && k.air == "ground" && near(k.y, 0.25f, 0.02f);
+            out = k.z < 7.0f && k.air == "ground" && near(k.y, kRide, 0.02f);
         }
         proposed(g1, 'W', false);
         proposed(g1, 'S', true);
@@ -883,7 +891,7 @@ int main(int, char**)
         proposed(g1, 'S', false);
         std::printf("        (g1 fell in: %d, down to y %.2f at z %.1f; out: %d, stopped at z %.1f)\n", fell, deepest, floorZ, out, where(host, "g1").z);
         std::printf("        (g1's eye as it landed: z %.2f, y %.2f)\n", pit_eye.ez, pit_eye.ey);
-        check(fell && near(deepest, -2.25f, 0.01f) && floorZ > 14.0f, "a kart driven into a pit falls to its floor");
+        check(fell && near(deepest, -2.5f + kRide, 0.01f) && floorZ > 14.0f, "a kart driven into a pit falls to its floor");
         check(pit_eye.ez < 22.0f && pit_eye.ez > floorZ && pit_eye.ey > -1.5f && pit_eye.ey < 1.35f,
               "...and its eye comes down into the pit with it, this side of the wall behind");
         check(out, "...and the ramp as high as the pit is deep is the way back up");
@@ -905,12 +913,12 @@ int main(int, char**)
         key(host, 'S', false);
         const Kart d0 = where(host, "host");
         // Up at 7.5 u/s standing and half the kart's speed more: as high as that goes under 10 u/s/s.
-        const float kick = 7.5f + 0.5f * upV, high = 0.25f + kick * kick / 20.0f;
+        const float kick = 7.5f + 0.5f * upV, high = kRide + kick * kick / 20.0f;
         std::printf("        (thrown up at z %.1f at %.1f u/s to y %.2f (%.2f for a kick of %.1f); down at z %.1f, y %.2f; stopped at z %.1f, y %.2f)\n",
                     upZ, upV, peak, high, kick, onZ, onY, d0.z, d0.y);
         check(thrown && upZ > -19.6f && upZ < -16.4f && std::fabs(peak - high) < 0.15f,
               "a spring throws a kart up: a hop standing, and half the kart's speed more");
-        check(on && near(onY, 2.75f, 0.01f) && onZ > -12.5f && onZ < 2.0f && near(d0.y, 2.75f, 0.01f),
+        check(on && near(onY, 2.5f + kRide, 0.01f) && onZ > -12.5f && onZ < 2.0f && near(d0.y, 2.5f + kRide, 0.01f),
               "...and it comes down on the deck: a level plane in the air, and it stands on it");
         key(host, 'W', true);
         bool off = false;
@@ -1144,6 +1152,111 @@ int main(int, char**)
         std::printf("        (a slick at z %.1f: g2 gained %.3f u/s in ten ticks before it, %.3f at most on it, %d ticks slipping)\n", slick, before, onIt, slipped);
         check(slipped > 10 && onIt < before * 0.6f, "a kart on a slick has oil on its tyres: its pedal does a third of what it did");
         check(where(host, "host").slip == 0, "...and not the kart that dropped it");
+    }
+
+    // -- 8a. the oil's fire ----------------------------------------------------
+    // A slick holds heat over its mass and lights at its flash point; a burst whose
+    // fire reaches it lights it outright; lit, its burning is decided: the fire runs
+    // out over it from the point it lit, each point burns a while and is then clean
+    // ground, and the slick is gone when its farthest point is burnt (THE OIL'S FIRE,
+    // KartBattle.h). The host, standing, lays a slick and a mine on it; g2 comes up the
+    // lane into the mine.
+    std::cout << "\n-- 8a. the oil's fire --\n";
+    {
+        struct Slick { float x = 0, z = 0, reach = 0, heat = 0; long lit = -1; float lx = 0, lz = 0, flash = 0; };
+        auto slicks = [&](ETCS::Entity* b) {
+            std::vector<Slick> out;
+            std::istringstream in(verb(b, "KartBattle.Slicks"));
+            for (std::string line; std::getline(in, line); )
+            {
+                if (line.empty() || line == "-") continue;
+                Slick s; std::istringstream l(line);
+                l >> s.x >> s.z >> s.reach >> s.heat >> s.lit >> s.lx >> s.lz >> s.flash;
+                out.push_back(s);
+            }
+            return out;
+        };
+        auto tickOf = [&](ETCS::Entity* b) { return std::stol(verb(b, "KartBattle.Hash")); };
+        // A round of its own: the range again, every shot of the last gone with it, and
+        // the host up the lane as before, g2 behind it.
+        verb(host, "KartBattle.Abandon");
+        run(2);
+        check(verb(host, "KartBattle.Configure", "range 60") == "ok" && start() == "ok" && slicks(host).empty(),
+              "a round on the range again: no oil on it");
+        run(2);
+        key(host, 'W', true);
+        run(100);
+        key(host, 'W', false);
+        for (int i = 0; i < 150 && where(host, "host").speed > 0.05f; ++i) run(1);
+        const Kart h = where(host, "host");
+        verb(host, "KartBattle.Give", "host oil");
+        fire(host);
+        verb(host, "KartBattle.Give", "host mine");
+        fire(host);
+        run(30);   // the mine arms
+        std::vector<Slick> laid = slicks(host);
+        std::printf("        (the host at z %.1f; slicks: %zu, the big one at z %.1f, reach %.2f, heat %.3f of %.3f)\n",
+                    h.z, laid.size(), laid.empty() ? 0.f : laid[0].z, laid.empty() ? 0.f : laid[0].reach, laid.empty() ? 0.f : laid[0].heat,
+                    laid.empty() ? 0.f : laid[0].flash);
+        check(!laid.empty() && laid[0].lit < 0 && laid[0].heat == 0.0f, "a slick laid, a mine on it: oil, cold, not lit");
+        // g2 up the lane into it.
+        const int hp0 = where(host, "g2").hp;
+        proposed(g2, 'W', true);
+        long litAt = -1; int hpBurst = -1;
+        for (int i = 0; i < 600 && litAt < 0; ++i)
+        {
+            run(1);
+            const std::vector<Slick> now = slicks(host);
+            for (const Slick& s : now) if (s.lit >= 0) { litAt = s.lit; hpBurst = where(host, "g2").hp; }
+        }
+        proposed(g2, 'W', false);
+        const std::vector<Slick> lit = slicks(host);
+        const std::vector<Slick> lit1 = slicks(g1), lit2 = slicks(g2);
+        std::printf("        (lit at tick %ld; g2 hp %d -> %d at the burst)\n", litAt, hp0, hpBurst);
+        check(litAt >= 0, "the mine's burst reaches the slick: it is lit");
+        check(!lit.empty() && lit.size() == lit1.size() && lit.size() == lit2.size() && lit[0].lit == lit1[0].lit && lit[0].lit == lit2[0].lit
+              && lit[0].lx == lit1[0].lx && lit[0].lz == lit2[0].lz,
+              "...on every runtime, at the same tick and the same point");
+        // Burning: every point lights when the front reaches it and burns three seconds;
+        // the slick is gone when its farthest point has burnt.
+        Slick s;
+        for (const Slick& o : lit) if (o.lit >= 0) s = o;   // the lit one, not its drops
+        const float far = std::sqrt((s.lx - s.x) * (s.lx - s.x) + (s.lz - s.z) * (s.lz - s.z)) + s.reach;
+        const long end = s.lit + static_cast<long>(far * 50.0f / 12.0f) + 150;
+        long gone = -1;
+        int hpLow = where(host, "g2").hp;
+        for (int i = 0; i < 400 && gone < 0 && s.lit >= 0; ++i)
+        {
+            run(1);
+            hpLow = std::min(hpLow, where(host, "g2").hp);
+            bool still = false;
+            for (const Slick& o : slicks(host)) if (o.lit == s.lit) still = true;
+            if (!still) gone = tickOf(host);
+        }
+        std::printf("        (the slick burnt out at tick %ld, the schedule said %ld; g2 down to %d hp while it burned)\n", gone, end, hpLow);
+        // Within four ticks: the battle reckons the schedule in its rows' integers (a
+        // tick a whole tick), this in floats from Slicks' three places.
+        check(gone >= end - 4 && gone <= end + 4, "...and burns out on its schedule: the front over it at 12 u/s, three seconds a point");
+        check(verb(host, "KartBattle.Hash") == verb(g1, "KartBattle.Hash") && verb(host, "KartBattle.Hash") == verb(g2, "KartBattle.Hash"),
+              "...the same fire on every runtime: each guest at the host's tick has its hash");
+        // A tyre on a slick warms it: braking hard over a fresh one.
+        verb(host, "KartBattle.Give", "g2 oil");
+        proposed(g2, 'S', true);
+        run(20);
+        proposed(g2, 'S', false);
+        fire(g2);
+        run(10);
+        float heat = 0.0f, flash = 0.0f; bool lit_by_tyres = false;
+        proposed(g2, 'S', true);   // back onto it, and hard over it
+        proposed(g2, 'A', true);
+        for (int i = 0; i < 200; ++i)
+        {
+            run(1);
+            for (const Slick& o : slicks(host)) if (o.reach > 3.0f) { heat = std::max(heat, o.heat); flash = o.flash; lit_by_tyres = lit_by_tyres || o.lit >= 0; }
+        }
+        proposed(g2, 'S', false); proposed(g2, 'A', false);
+        std::printf("        (g2 spun on its own slick: its heat rose to %.3f of the %.3f that lights it%s)\n", heat, flash, lit_by_tyres ? "; it lit" : "");
+        check(heat > 0.0f, "a tyre on a slick warms it: what the tyre sheds, a share into the oil");
     }
 
     // -- 8b. the desert: another module's shapes ------------------------------
