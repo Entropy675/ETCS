@@ -3085,17 +3085,29 @@ public:
         Entity* surface = far_producer ? producer_entity : this;
         const ETCS::Buffer& key = far_producer ? conjugateAction : conjugateActionRcv;
         const ETCS::Buffer verb = parseConjugateActionKey(key).second;
-        const int fd = (far_producer ? far_producer : far_consumer)->RemoteStream(
-            verb, config, far_producer != nullptr, ctx);
-        if (fd < 0)
+        // A STREAM OUTLIVES A LINK THAT HEALS. The near half ends when its
+        // socket does, which is the same whether the far side ended the pair
+        // or the link under it was lost. The wire knows which (RemoteResume):
+        // a lost link that came back is the pair opened again on it -- a fresh
+        // MirrorBuffer, the near half run again from its start -- so the line
+        // that said the pair goes on saying it, as long as the link heals.
+        ETCS::IWireRemote* wire = far_producer ? far_producer : far_consumer;
+        for (bool again = false;; again = true)
         {
-            ETCS_LOG("[CALL]", "remote " << (far_producer ? "producer " : "consumer ")
-                     << verb << " did not open.");
-            return true;
+            const int fd = wire->RemoteStream(verb, config, far_producer != nullptr, ctx);
+            if (fd < 0)
+            {
+                ETCS_LOG("[CALL]", "remote " << (far_producer ? "producer " : "consumer ")
+                         << verb << (again ? " did not open again on the healed link." : " did not open."));
+                return true;
+            }
+            if (again) ETCS_LOG("[CALL]", "remote " << verb << " opened again on the healed link.");
+            if (far_producer) consumeFrom(conjugateActionRcv, config, fd, ctx, surface);
+            else              producer_entity->produceOnto(conjugateAction, config, fd, ctx, surface);
+            if (ctx.isInterrupted() || ctx.isTerminated() || !wire->RemoteResume(ctx)) return true;
+            wire = surface->remoteWire();
+            if (!wire) return true;
         }
-        if (far_producer) consumeFrom(conjugateActionRcv, config, fd, ctx, surface);
-        else              producer_entity->produceOnto(conjugateAction, config, fd, ctx, surface);
-        return true;
     }
     // The source-region hash of "Tag.Action" as this entity's bundle has it --
     // what a link compares before running a verb or a stream half for the far

@@ -389,6 +389,12 @@ struct IWireObservable
 //                   the far node, as the producer (`produces`) or consumer
 //                   of the pair, with this config. The near half is then an
 //                   ordinary StrategySocket pair on it. -1 if none opened.
+//   RemoteResume -- asked once the near half of a stream on this wire has
+//                   returned: true if the link it ran on was LOST, not ended
+//                   by the far side, and is back -- the caller then opens the
+//                   pair again, near half and all, on the healed link. It
+//                   waits as long as the link is healing and the caller is
+//                   not interrupted; false when there is nothing to resume.
 // ---------------------------------------------------------------------------
 struct IWireRemote
 {
@@ -396,6 +402,7 @@ struct IWireRemote
     virtual bool RemoteWork(const Buffer& action, Buffer& data, const SignalContext& ctx) = 0;
     virtual int  RemoteStream(const Buffer& action, const Buffer& config, bool produces,
                               const SignalContext& ctx) = 0;
+    virtual bool RemoteResume(const SignalContext& ctx) = 0;
 };
 
 // ---------------------------------------------------------------------------

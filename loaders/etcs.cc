@@ -553,7 +553,13 @@ int main(int argc, char* argv[])
         {
             // Its owner asks: at its first quiet point this loader asks its
             // remotes for what is newer (core/Trust.h, heal_reason).
+#if defined(__EMSCRIPTEN__)
+            // A browser loader's body is its page's: it does not heal itself
+            // (core/Trust.h, heal_page). Taken, and said, not hidden.
+            ETCS_LOG("ETCS", "--heal: not done by the WASM runtime -- its page loads it again from the site.");
+#else
             ETCS::trust::heal_asked().store(true);
+#endif
             argv++;
             argc--;
             continue;
@@ -567,7 +573,12 @@ int main(int argc, char* argv[])
                 if (std::string_view(argv[i]).size() > 5
                     && std::string_view(argv[i]).substr(std::string_view(argv[i]).size() - 5) == ".etcs")
                 {
+#if defined(__EMSCRIPTEN__)
+                    ETCS_LOG("ETCS", "--from " << line << ": not done by the WASM runtime -- a heal's wind-back is "
+                             "a native loader's; " << argv[i] << " runs from its first line.");
+#else
                     ETCS::trust::continue_place() = ETCS::trust::Place{ ETCS::trust::place_path(argv[i]), line };
+#endif
                     break;
                 }
             const int used = argc >= 3 ? 2 : 1;

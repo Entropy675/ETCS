@@ -280,6 +280,21 @@ inline constexpr bool untrusted_build = false;
 // (defined in core/CommandExecutor.h, where the console is).
 inline void trust_warn(const std::string& text);
 
+#if defined(__EMSCRIPTEN__)
+/*
+ * A HEAL HANDED TO THE PAGE. A browser loader's body -- its binary, its
+ * modules, the epoch they are signed in -- is the page's: the site served it
+ * and only the site serves its successor. So where a native loader heals
+ * itself (heal_at_quiet_point, core/CommandExecutor.h), this one says it is
+ * wanted, when it is wanted, and the page that serves it reloads at a quiet
+ * point of its own (session_page.js, takeNotice). `why` is said; `cause`
+ * names what asked -- a peer's epoch, a module's name -- so a page that
+ * reloaded for it once and came back the same knows the site had nothing
+ * newer. Defined in core/CommandExecutor.h beside the notice it rides on.
+ */
+inline void heal_page(const std::string& why, const std::string& cause);
+#endif
+
 /*
  * AN UNTRUSTED BUILD IS NEVER A SIGNED LOADER. It carries a marker, and no
  * loader signs, passes off, mints or takes as a loader binary bytes that hold
@@ -587,8 +602,14 @@ inline HealWanted& heal_state() { static HealWanted h; return h; }
 inline void want_heal(const std::string& name)
 {
     HealWanted& h = heal_state();
-    std::lock_guard<std::mutex> l(h.mu);
-    if ((" " + h.names + " ").find(" " + name + " ") == std::string::npos) h.names += (h.names.empty() ? "" : " ") + name;
+    {
+        std::lock_guard<std::mutex> l(h.mu);
+        if ((" " + h.names + " ").find(" " + name + " ") != std::string::npos) return;
+        h.names += (h.names.empty() ? "" : " ") + name;
+    }
+#if defined(__EMSCRIPTEN__)
+    heal_page("'" + name + "' was refused for another epoch", "module " + name);
+#endif
 }
 
 // A peer registered in this loader's guild, met running another epoch
@@ -597,10 +618,16 @@ inline void want_heal(const std::string& name)
 inline void want_heal_for(const sig::Epoch& far)
 {
     HealWanted& h = heal_state();
-    std::lock_guard<std::mutex> l(h.mu);
-    if (std::find(h.met.begin(), h.met.end(), far) != h.met.end()) return;
-    h.met.push_back(far);
-    h.peers.push_back(far);
+    {
+        std::lock_guard<std::mutex> l(h.mu);
+        if (std::find(h.met.begin(), h.met.end(), far) != h.met.end()) return;
+        h.met.push_back(far);
+        h.peers.push_back(far);
+    }
+#if defined(__EMSCRIPTEN__)
+    const std::string e = hex(far.data(), 32).substr(0, 12);
+    heal_page("a peer of this guild runs epoch " + e, "peer " + e);
+#endif
 }
 
 inline bool heal_wanted()
@@ -2795,11 +2822,17 @@ inline bool answer(uint8_t op, const std::string& name, const std::string& a, co
                    const std::string& grant = std::string())
 {
     out.clear();
+#if !defined(__EMSCRIPTEN__)
+    // A browser loader has no grant to check: ops 0 to 4 are asked of it all
+    // the same, and fail below saying why -- the asking is not hidden.
     if (op <= 4 && !granted(grant))
     {
         out = "asked only by this loader's own heal, of a remote built into it (etcs --heal)";
         return false;
     }
+#else
+    (void)grant;
+#endif
     if (op == 5 || op == 6)
     {
         std::string why;
@@ -2815,7 +2848,10 @@ inline bool answer(uint8_t op, const std::string& name, const std::string& a, co
     }
 #if defined(__EMSCRIPTEN__)
     (void)op; (void)name; (void)a; (void)b;
-    out = "a browser loader keeps no store";
+    static const char* const ops[] = {"Request", "Install", "Survey", "Replace", "Resync"};
+    out = std::string(op <= 4 ? ops[op] : "this op")
+        + ": not done by the WASM runtime -- a browser loader keeps no store, no binary and no epoch to heal; "
+          "its page is reloaded from the site instead";
     return false;
 #else
     std::string why;

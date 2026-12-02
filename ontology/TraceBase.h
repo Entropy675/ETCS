@@ -35,7 +35,12 @@
  *                    (default: none); the authority's own seat too
  *   LeavingConcrete  the line a seat's stream ending is taken as, as that
  *                    seat (default: none)
- *   EndedConcrete    the authority's trace ended under a mirror
+ *   EndedConcrete    the authority's trace ended under a mirror: it said
+ *                    so (`end`, the last message of a trace it ended)
+ *   LostConcrete     the stream a mirror followed went without `end` --
+ *                    a link lost, not a trace ended; the pair is opened
+ *                    again if the link heals (IWireRemote::RemoteResume)
+ *   BackConcrete     a mirror that lost its stream follows again
  *   ReadyConcrete    whether lines may be applied yet (default: always);
  *                    a mirror's lines wait until it is, and readyLocked
  *                    applies them once it says so
@@ -58,6 +63,8 @@ ETCS_SUPERTYPE_BASE(Trace)
     virtual std::string OpeningConcrete() { return std::string(); }
     virtual std::string LeavingConcrete() { return std::string(); }
     virtual void        EndedConcrete() {}
+    virtual void        LostConcrete() {}
+    virtual void        BackConcrete() {}
     virtual void        DiffersConcrete(uint64_t at, const std::string& mine, const std::string& theirs) { (void)at; (void)mine; (void)theirs; }
     virtual bool        ReadyConcrete() { return true; }
     virtual void        ResyncedConcrete(uint64_t at) { (void)at; }
@@ -66,15 +73,25 @@ ETCS_SUPERTYPE_BASE(Trace)
     // Alone: the authority of a trace nobody follows, so none is kept.
     void Practice(const std::string& name)
     {
-        std::lock_guard<std::mutex> g(m_mu);
-        beginLocked(name, name, true, false);
+        uint64_t was = 0;
+        {
+            std::lock_guard<std::mutex> g(m_mu);
+            was = m_gen;
+            beginLocked(name, name, true, false);
+        }
+        awaitEnd(was);
     }
     // The authority of a trace others may follow and sit in.
     bool Host(const std::string& name)
     {
         if (name.empty()) return false;
-        std::lock_guard<std::mutex> g(m_mu);
-        beginLocked(name, name, true, true);
+        uint64_t was = 0;
+        {
+            std::lock_guard<std::mutex> g(m_mu);
+            was = m_gen;
+            beginLocked(name, name, true, true);
+        }
+        awaitEnd(was);
         return true;
     }
     // A mirror of `owner`'s trace, from its first line; this copy's seat
@@ -82,22 +99,75 @@ ETCS_SUPERTYPE_BASE(Trace)
     bool Join(const std::string& name, const std::string& owner)
     {
         if (name.empty() || owner.empty() || name == owner || name.find(' ') != std::string::npos) return false;
-        std::lock_guard<std::mutex> g(m_mu);
-        beginLocked(name, owner, false, true);
-        std::random_device rd;
-        char n[17];
-        std::snprintf(n, sizeof n, "%08x%08x", rd(), rd());
-        m_nonce = n;
-        m_outbox.push_back(name + " " + m_nonce);
+        uint64_t was = 0;
+        {
+            std::lock_guard<std::mutex> g(m_mu);
+            was = m_gen;
+            beginLocked(name, owner, false, true);
+            std::random_device rd;
+            char n[17];
+            std::snprintf(n, sizeof n, "%08x%08x", rd(), rd());
+            m_nonce = n;
+            m_seat_line = name + " " + m_nonce;
+            m_outbox.push_back(m_seat_line);
+        }
+        awaitEnd(was);
         return true;
+    }
+    // A mirror's seat stream opening again (a healed link): its first
+    // message is the seat's again, so the authority hears the same key take
+    // the same seat (Trace.h). Before anything else still waiting to leave.
+    void Resit(uint64_t gen)
+    {
+        std::lock_guard<std::mutex> g(m_mu);
+        if (gen != m_gen || m_authority || !m_seat_sent) return;
+        m_seat_sent = false;
+        m_outbox.push_front(m_seat_line);
+    }
+    // The streams producing this trace, by generation. A trace that ends
+    // says `end` on each (etcs_trace_produce), and whoever ended it waits
+    // for them to have said it (awaitEnd) -- so a host that closes, and then
+    // drops its room, has told every mirror its trace ended rather than
+    // leaving them to take the room going for a link lost.
+    void ProducerIn(uint64_t gen)  { std::lock_guard<std::mutex> g(m_mu); ++m_producing[gen]; }
+    void ProducerOut(uint64_t gen)
+    {
+        std::lock_guard<std::mutex> g(m_mu);
+        auto it = m_producing.find(gen);
+        if (it != m_producing.end() && --it->second <= 0) m_producing.erase(it);
+        m_grew.notify_all();
+    }
+    // The stream a mirror followed went without the authority saying `end`.
+    void Lost(uint64_t gen)
+    {
+        std::lock_guard<std::mutex> g(m_mu);
+        if (gen != m_gen || !m_session || m_authority) return;
+        m_lost = true;
+        LostConcrete();
     }
     // Out of the session; the state stays where its last line left it.
     void Leave()
     {
-        std::lock_guard<std::mutex> g(m_mu);
-        nextGenerationLocked();
-        m_me.clear(); m_owner.clear(); m_authority = false; m_session = false;
-        m_seats.clear(); m_outbox.clear(); m_parked.clear();
+        uint64_t was = 0;
+        {
+            std::lock_guard<std::mutex> g(m_mu);
+            was = m_gen;
+            nextGenerationLocked();
+            m_me.clear(); m_owner.clear(); m_authority = false; m_session = false;
+            m_seats.clear(); m_outbox.clear(); m_parked.clear();
+            m_seat_line.clear(); m_seat_sent = false; m_lost = false;
+        }
+        awaitEnd(was);
+    }
+    // Until every stream producing generation `gen` has said its `end` --
+    // they wake at once (m_grew), so this is the time a local pipe takes. A
+    // reader that will not take it (a stalled link) is not waited on past a
+    // bound: the `end` is a courtesy to the mirrors, and holding the owner
+    // on a peer that has stopped reading would hand that peer the owner.
+    void awaitEnd(uint64_t gen)
+    {
+        std::unique_lock<std::mutex> g(m_mu);
+        m_grew.wait_for(g, std::chrono::seconds(2), [&] { return m_producing.find(gen) == m_producing.end(); });
     }
 
     // ── Trace_ ─────────────────────────────────────────────────────────
@@ -106,6 +176,7 @@ ETCS_SUPERTYPE_BASE(Trace)
         std::lock_guard<std::mutex> g(m_mu);
         if (gen != m_gen) return false;
         if (m_authority) return true;
+        if (m_lost) { m_lost = false; BackConcrete(); }
         uint64_t seq = 0; std::string author, line;
         const uint64_t next = m_lines.size() + m_parked.size();
         if (!ParseLine(msg, seq, author, line) || seq < next) return true;
@@ -168,6 +239,7 @@ ETCS_SUPERTYPE_BASE(Trace)
         if (stale || m_outbox.empty()) return false;
         out = std::move(m_outbox.front());
         m_outbox.pop_front();
+        if (!m_seat_line.empty() && out == m_seat_line) m_seat_sent = true;
         return true;
     }
     void Ended(uint64_t gen) override
@@ -275,6 +347,7 @@ private:
         nextGenerationLocked();
         m_me.clear(); m_owner.clear(); m_authority = false; m_session = false;
         m_seats.clear(); m_outbox.clear(); m_nonce.clear(); m_parked.clear();
+        m_seat_line.clear(); m_seat_sent = false; m_lost = false;
         restartLocked();
         m_me = me; m_owner = owner; m_authority = authority; m_session = session;
         if (!authority) return;
@@ -350,6 +423,10 @@ private:
     uint64_t                 m_tokens = 0;
     std::string              m_nonce;   // a mirror's: how it knows its own seat
     std::deque<std::string>  m_outbox;  // a mirror's: its seat's name first, then its lines
+    std::string              m_seat_line;          // a mirror's: its seat's first message, said again on a healed link
+    bool                     m_seat_sent = false;  // ...and whether it has left on a stream since
+    bool                     m_lost = false;       // a mirror whose followed stream went without `end`
+    std::map<uint64_t, int>  m_producing;          // streams producing this trace, by generation (awaitEnd)
     bool                     m_differed = false;
     bool                     m_replaying = false;
     std::deque<std::pair<std::string, std::string>> m_parked;   // a mirror's lines (author, line) waiting for ReadyConcrete
@@ -376,19 +453,31 @@ inline void etcs_trace_depart(Leaf& self, uint64_t pgen, const std::string& who)
 }
 
 // trace.Trace(<from>) -> ...: this copy's lines from `from`, then each as kept.
+// A trace that ends under its stream (another session begun) says `end` last:
+// a stream that stops without it was cut, not ended (etcs_trace_follow).
 template <class Leaf, class Stream>
 inline void etcs_trace_produce(Leaf& self, Stream& stream, ETCS::SignalContext ctx, uint64_t from)
 {
     const uint64_t gen = self.Generation();
+    struct Producing
+    {
+        Leaf& s; uint64_t g;
+        Producing(Leaf& s_, uint64_t g_) : s(s_), g(g_) { s.ProducerIn(g); }
+        ~Producing() { s.ProducerOut(g); }
+    } producing(self, gen);
     std::vector<std::string> batch;
     while (!ctx.isInterrupted() && !ctx.isTerminated() && !stream.readerGone())
     {
         batch.clear();
-        if (!self.Lines(gen, from, batch)) break;
+        if (!self.Lines(gen, from, batch)) { stream.writeMessage(std::string("end")); return; }
         for (const auto& l : batch) { if (!stream.writeMessage(l)) return; ++from; }
     }
 }
 // theirs.Trace(0) -> mine.Follow(): a mirror, for as long as the trace lasts.
+// ENDED IS SAID, LOST IS NOT: the authority's `end` ends the trace here; a
+// stream that stops without one lost its link, and the mirror waits as it
+// was -- the pair is opened again on the healed link and follows from the
+// first line again, the lines it has already passed over (Follow).
 template <class Leaf, class Stream>
 inline void etcs_trace_follow(Leaf& self, Stream& stream, ETCS::SignalContext ctx)
 {
@@ -396,17 +485,22 @@ inline void etcs_trace_follow(Leaf& self, Stream& stream, ETCS::SignalContext ct
     const std::string owner = self.Owner();
     const uint64_t pgen = etcs_trace_arrive(self, owner);
     std::string m;
-    bool ended = true;
+    bool ended = false, cut = true;
     while (!ctx.isInterrupted() && stream.readMessage(m, 1u << 20))
-        if (!self.Follow(gen, m)) { ended = false; break; }
+    {
+        if (m == "end") { ended = true; cut = false; break; }
+        if (!self.Follow(gen, m)) { cut = false; break; }
+    }
     etcs_trace_depart(self, pgen, owner);
     if (ended) self.Ended(gen);
+    else if (cut && !ctx.isInterrupted()) self.Lost(gen);
 }
 // mine.Emit() -> theirs.Take(): a mirror's seat, "<label> <nonce>" and then its lines.
 template <class Leaf, class Stream>
 inline void etcs_trace_emit(Leaf& self, Stream& stream, ETCS::SignalContext ctx)
 {
     const uint64_t gen = self.Generation();
+    self.Resit(gen);                       // opened again on a healed link: the seat first
     std::string line;
     bool stale = false;
     while (!ctx.isInterrupted() && !ctx.isTerminated() && !stream.readerGone())

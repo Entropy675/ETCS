@@ -85,6 +85,11 @@ ETCS_SUPERTYPE_BASE(Present)
         }
         tellHall(hall, "Advertise", line);
     }
+    void Reannounce() override
+    {
+        { std::lock_guard<std::mutex> g(m_present_mu); m_p_said.clear(); }
+        Announce();
+    }
 
 private:
     // A directory's verb by its own tag (a Lobby, or a surface of one).

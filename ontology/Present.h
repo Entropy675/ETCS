@@ -31,6 +31,9 @@
 //   Depart    that stream ended; ignored once the generation is another's
 //   Here      who is, one name a line
 //   Announce  the hall's line on the owner, said again if it changed
+//   Reannounce  the hall's line said again whether or not it changed: the
+//             link it came over was lost and has healed, and a hall
+//             withdraws what a lost link said (Lobby, EdgeWatch)
 class Present_ : virtual public ETCS::Entity
 {
 public:
@@ -40,6 +43,7 @@ public:
     virtual void        Depart(uint64_t gen, const std::string& who) = 0;
     virtual std::string Here() = 0;
     virtual void        Announce() = 0;
+    virtual void        Reannounce() = 0;
 };
 
 #endif // SUPERTYPE_PRESENT_H__

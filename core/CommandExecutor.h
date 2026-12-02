@@ -2898,11 +2898,19 @@ struct ReplNotice
 };
 inline ReplNotice& repl_notice() { static ReplNotice n; return n; }
 
-inline void repl_notice_publish(const ::std::string& text)
+// `heal` (with `epoch`, this runtime's) asks the page that serves it to load it
+// again from the site: a browser loader's heal (core/Trust.h, heal_page). It
+// names what asked, so the page knows a second ask for it from the same epoch
+// as the site having nothing newer.
+inline void repl_notice_publish(const ::std::string& text, const ::std::string& heal = ::std::string(),
+                                const ::std::string& epoch = ::std::string())
 {
     ReplNotice& n = repl_notice();
     ::std::lock_guard<::std::mutex> lock(n.mu);
-    n.json = "{\"serial\":" + ::std::to_string(++n.serial) + ",\"text\":\"" + repl_json_escape(text) + "\"}";
+    n.json = "{\"serial\":" + ::std::to_string(++n.serial) + ",\"text\":\"" + repl_json_escape(text) + "\""
+           + (heal.empty() ? ::std::string()
+                           : ",\"heal\":\"" + repl_json_escape(heal) + "\",\"epoch\":\"" + repl_json_escape(epoch) + "\"")
+           + "}";
 }
 
 inline ::std::string repl_notice_json()
@@ -4784,7 +4792,7 @@ inline bool heal_at_quiet_point(ETCS::SignalContext& sig)
 {
 #if !defined(ETCS_LOADER) || defined(__EMSCRIPTEN__) || defined(ETCS_UNTRUSTED)
     (void)sig;
-    return false;                                   // a page heals by its reload; an untrusted build checks nothing
+    return false;                                   // a page heals by its reload (asked when wanted: heal_page, Trust.h); an untrusted build checks nothing
 #else
     const ::std::string why = ETCS::trust::heal_reason();
     if (why.empty()) return false;
@@ -4899,6 +4907,17 @@ inline void trust_warn(const ::std::string& text)
 {
     repl_err() << (ETCS::color_enabled() ? "\033[1;31m" : "") << "etcs: " << text << COLOR_RESET << "\n";
 }
+
+#if defined(__EMSCRIPTEN__)
+// A browser loader's heal (core/Trust.h): said here, and asked of the page,
+// whose reload is the heal. A page that takes no notice leaves it said.
+inline void heal_page(const ::std::string& why, const ::std::string& cause)
+{
+    const ::std::string text = why + ": this runtime's body is its page's -- asking the page to load it again from the site";
+    repl_err() << COLOR_WARN << "etcs: " << text << COLOR_RESET << "\n";
+    repl_notice_publish(text, cause, hex(loader_epoch().data(), 32).substr(0, 12));
+}
+#endif
 } }
 #endif
 inline int drive_main_loop_then_exit(ETCS::SignalContext& ctx, int code,

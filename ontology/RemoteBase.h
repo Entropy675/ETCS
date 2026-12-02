@@ -12,6 +12,7 @@ ETCS_SUPERTYPE_BASE(Remote)
     ETCS_DISPATCH_METHOD(int,  RemoteStream,
         (const ETCS::Buffer&, action), (const ETCS::Buffer&, config), (bool, produces),
         (const ETCS::SignalContext&, ctx));
+    ETCS_DISPATCH_METHOD(bool, RemoteResume, (const ETCS::SignalContext&, ctx));
 };
 
 #endif // BASE_REMOTE_H__
