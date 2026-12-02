@@ -168,8 +168,8 @@ int main(int, char**)
     ETCS::Entity* host = battle[0];
     ETCS::Entity* g1 = battle[1];
     ETCS::Entity* g2 = battle[2];
-    check(verb(host, "KartBattle.Maps") == "bowl\npillars\ncrossroads\nhills\nskatepark\nlava\ntowers\nserpent\nrandom\n",
-          "the arena has its nine maps, in order");
+    check(verb(host, "KartBattle.Maps") == "bowl\npillars\ncrossroads\nhills\nskatepark\nlava\ntowers\nserpent\ndesert\nrandom\n",
+          "the arena has its ten maps, in order");
     {
         const std::string faults = verb(host, "KartBattle.Faults");
         if (faults != "none") std::printf("%s\n", faults.c_str());
@@ -240,6 +240,30 @@ int main(int, char**)
         check(faults.find("bends: arc 0 0: its inside edge too steep to climb") != std::string::npos
               && faults.find("bends: deck 40 0: no room to drive under it") != std::string::npos,
               "...and an arc too steep inside, or a turned deck over a ramp, is told so");
+    }
+    // A twelfth, the hole: Sierpinski's pyramid with its corner ones apart
+    // (GeometryProvider's, scale 0.4) and its top on their apexes -- a way
+    // through under the top, the host's lane straight up it (§8c). g1 and g2
+    // well out of it.
+    ETCS::Entity* holed = ETCS::spawn_entity("GeometryProvider", "Pyramid", env, loader);
+    check(holed && verb(holed, "Pyramid.Create", "64, 10, 4") == "ok" && verb(holed, "Pyramid.SetFractal", "1, 0.4") == "ok",
+          "a pyramid with a hole in it, made by another module");
+    for (ETCS::Entity* b : battle)
+    {
+        verb(b, "KartBattle.AddMap", "hole");
+        verb(b, "KartBattle.AddShape", std::to_string(holed ? holed->getRID() : 0) + " 0 0 45");
+        verb(b, "KartBattle.AddSpawn", "0, -45");
+        verb(b, "KartBattle.AddSpawn", "60, 60");
+        verb(b, "KartBattle.AddSpawn", "-60, 60");
+    }
+    // A thirteenth, the cross: open ground, the host in the middle and the
+    // two guests each 45 off on a line through it, facing it (§8d).
+    for (ETCS::Entity* b : battle)
+    {
+        verb(b, "KartBattle.AddMap", "cross");
+        verb(b, "KartBattle.AddSpawn", "0, 0");
+        verb(b, "KartBattle.AddSpawn", "0, -45");
+        verb(b, "KartBattle.AddSpawn", "-45, 0");
     }
 
     // A seat and a mirror per guest, wired as the page wires them -- with the
@@ -637,6 +661,26 @@ int main(int, char**)
     run(static_cast<uint32_t>(status(host).left) * 50 + 2);
     const Status s6 = status(g1);
     check(s6.phase == "results" && score(g1, "host").elims == 1, "the clock runs out into the results, the scores standing");
+    {
+        // THE CAREERS: the round over is each seat's record now; the one
+        // abandoned before it is nobody's. The host ahead of both: its win,
+        // their losses -- on every runtime, as the trace has it.
+        const std::string ch = verb(host, "KartBattle.Career", "host"), c1 = verb(host, "KartBattle.Career", "g1"), c2 = verb(host, "KartBattle.Career", "g2");
+        std::printf("        (careers: %s / %s / %s)\n", ch.c_str(), c1.c_str(), c2.c_str());
+        auto rec = [](const std::string& row, int& rounds, int& w, int& l, int& d, int& e, int& x) {
+            std::istringstream in(row); std::string label; in >> label >> rounds >> w >> l >> d >> e >> x; };
+        int r = 0, w = 0, l = 0, d = 0, e = 0, x = 0;
+        rec(ch, r, w, l, d, e, x);
+        const bool hostWon = r == 1 && w == 1 && l == 0 && d == 0 && e == 1;
+        rec(c1, r, w, l, d, e, x);
+        const bool g1Lost = r == 1 && w == 0 && l == 1 && x >= 1;
+        rec(c2, r, w, l, d, e, x);
+        const bool g2Lost = r == 1 && l == 1 && e == 0;
+        check(hostWon && g1Lost && g2Lost, "the round over counts in each seat's career: the host's win, the guests' losses -- the abandoned one not at all");
+        const std::string all = verb(host, "KartBattle.Careers", "0");
+        check(all == verb(g1, "KartBattle.Careers", "0") && all == verb(g2, "KartBattle.Careers", "0") && all.compare(0, 4, "3 3\n") == 0,
+              "...the same on every runtime: three careers, in one page");
+    }
     run(302);
     check(status(g2).phase == "lobby" && score(g2, "host").elims == 1,
           "...then the lobby, which keeps the round's scores (an abandoned one's it did not)");
@@ -1102,6 +1146,102 @@ int main(int, char**)
         check(where(host, "host").slip == 0, "...and not the kart that dropped it");
     }
 
+    // -- 8b. the desert: another module's shapes ------------------------------
+    // GeometryProvider's pyramids and heaps, put on the map by their facets
+    // (kart_map_desert.etcs). Its ground is nothing but them and the floor --
+    // no ramp, hill or deck -- so a kart that goes up anything goes up a
+    // shape; and §9 below is then a battle played on them.
+    std::cout << "\n-- 8b. the desert --\n";
+    verb(host, "KartBattle.Abandon");
+    run(2);
+    check(verb(host, "KartBattle.Configure", "desert 60") == "ok" && start() == "ok", "a round on the desert");
+    run(2);
+    {
+        const std::string lh = verb(host, "KartBattle.Layout"), l1 = verb(g1, "KartBattle.Layout"), l2 = verb(g2, "KartBattle.Layout");
+        std::printf("        (%s)\n", lh.c_str());
+        check(lh.compare(0, 7, "desert ") == 0 && lh == l1 && lh == l2, "...the same map on every runtime, its shapes to the bit");
+        const Kart k0 = where(host, "host");
+        float top = k0.y;
+        key(host, 'W', true);
+        for (int i = 0; i < 400; ++i) { run(1); top = std::max(top, where(host, "host").y); }
+        key(host, 'W', false);
+        run(100);
+        std::printf("        (the host from %.1f,%.1f at the middle: up from %.2f to %.2f)\n", k0.x, k0.z, k0.y, top);
+        check(top > k0.y + 1.0f, "the host driven at the middle goes up a shape: its top is the ground there");
+    }
+
+    // -- 8c. through the hole ----------------------------------------------
+    // A shape's room under an overhang is room (KartArena::ShapeUnder): the
+    // host, from the hole map's first spawn facing the middle, drives
+    // straight up the way through the pyramid -- on the floor, under its top
+    // -- and out the far side. §9 is then played there.
+    std::cout << "\n-- 8c. through the hole --\n";
+    verb(host, "KartBattle.Abandon");
+    run(2);
+    check(verb(host, "KartBattle.Configure", "hole 60") == "ok" && start() == "ok", "a round on the hole");
+    run(2);
+    {
+        const Kart a = where(host, "host");
+        float high = a.y, far = a.z;
+        key(host, 'W', true);
+        for (int i = 0; i < 900 && far < 30.0f; ++i) { run(1); const Kart k = where(host, "host"); high = std::max(high, k.y); far = std::max(far, k.z); }
+        key(host, 'W', false);
+        run(50);
+        const Kart b = where(host, "host");
+        std::printf("        (the host from %.1f,%.1f: as far as z %.1f, x %.2f, at most %.2f up)\n", a.x, a.z, far, b.x, high);
+        check(near(a.x, 0, 0.01f) && near(a.z, -45, 0.01f), "the host at the start of the way through, facing it");
+        check(far > 30.0f && high < a.y + 0.05f, "...drives in under the pyramid's top and out the far side, on the floor all the way");
+    }
+
+    // -- 8d. an assist -------------------------------------------------------
+    // The host in the middle of the cross; g2 hurts it with a rocket from the
+    // west, then g1 takes it out with a sniper from the south: g1's
+    // elimination, the host's death, and g2's assist -- an elimination it hurt
+    // toward in the ten seconds before. Left playing: §9 is then this round,
+    // and the guests leave it under way (the end of the test).
+    std::cout << "\n-- 8d. an assist --\n";
+    verb(host, "KartBattle.Abandon");
+    run(2);
+    check(verb(host, "KartBattle.Configure", "cross 60") == "ok" && start() == "ok", "a round on the cross");
+    run(2);
+    {
+        const Kart h = where(host, "host"), a = where(host, "g1"), c = where(host, "g2");
+        check(near(h.x, 0, 0.01f) && near(h.z, 0, 0.01f) && near(a.z, -45, 0.01f) && near(c.x, -45, 0.01f),
+              "the host in the middle, g1 south of it and g2 west, each facing it");
+        verb(host, "KartBattle.Give", "g2 rocket");
+        run(2);
+        proposed(g2, ' ', true); run(1); proposed(g2, ' ', false);
+        for (int i = 0; i < 200 && where(host, "host").hp == 100; ++i) run(1);
+        const int hurt = 100 - where(host, "host").hp;
+        verb(host, "KartBattle.Give", "g1 sniper");
+        run(2);
+        proposed(g1, ' ', true); run(1); proposed(g1, ' ', false);
+        run(3);
+        const std::string row = [&]() {
+            std::istringstream all(verb(g1, "KartBattle.Scores"));
+            std::string out, line;
+            while (std::getline(all, line)) out += line + " | ";
+            return out; }();
+        std::printf("        (g2's rocket did %d; then: %s)\n", hurt, row.c_str());
+        auto assists = [&](ETCS::Entity* b, const std::string& who) {
+            std::istringstream all(verb(b, "KartBattle.Scores"));
+            std::string line;
+            while (std::getline(all, line))
+            {
+                std::istringstream rs(line);
+                int slot = 0, el = 0, de = 0, hp = 0, ammo = 0, as = -1; std::string driver, weapon, state;
+                rs >> slot >> driver >> el >> de >> hp >> weapon >> ammo >> state >> as;
+                if (driver == who) return as;
+            }
+            return -1;
+        };
+        check(hurt > 0 && score(g1, "g1").elims == 1 && score(g1, "host").deaths == 1, "g2 hurts the host, then g1 takes it out");
+        check(assists(g1, "g2") == 1 && assists(g2, "g2") == 1 && assists(host, "g2") == 1 && assists(host, "g1") == 0,
+              "...and g2 has the assist, on every runtime; g1, the elimination, has none");
+        const std::string page0 = verb(host, "KartBattle.Scores", "0");
+        check(page0.compare(0, 4, "3 3\n") == 0, "the scores a page at a time: three drivers, all in the first");
+    }
+
     // -- 9. the same battle --------------------------------------------------
     std::cout << "\n-- 9. the same battle --\n";
     run(250 - status(host).tick % 250);
@@ -1113,6 +1253,9 @@ int main(int, char**)
           "...and checked itself where the host's trace said its hash");
     check(verb(g1, "KartBattle.Note").find("differs") == std::string::npos && verb(g2, "KartBattle.Note").find("differs") == std::string::npos,
           "...and never found itself out of step");
+    const std::string careersBefore = verb(host, "KartBattle.Careers", "0");
+    check(careersBefore == verb(g1, "KartBattle.Careers", "0") && careersBefore == verb(g2, "KartBattle.Careers", "0"),
+          "...the careers too: every runtime keeps the same, from the trace");
 
     // The streams wound up as a closing script winds up what it detached:
     // each told to stop, then joined.
@@ -1123,6 +1266,24 @@ int main(int, char**)
     detached.join_all();
     check(where(host, "g1").slot < 0 && where(host, "g2").slot < 0 && verb(host, "KartBattle.Here").empty(),
           "each seat's stream ending is its leave: both karts back in the pit, nobody here");
+    {
+        // They left the round under way: once it is over, each has a loss with
+        // what it did there (g1's elimination, g2's assist), and the host,
+        // still in it, the win.
+        auto rounds = [&](const std::string& who, int field) {
+            std::istringstream in(verb(host, "KartBattle.Career", who));
+            std::string label; int v[7] = { 0, 0, 0, 0, 0, 0, 0 };
+            in >> label >> v[0] >> v[1] >> v[2] >> v[3] >> v[4] >> v[5] >> v[6];
+            return v[field];   // rounds wins losses draws elims deaths assists
+        };
+        const int hw = rounds("host", 1), g1l = rounds("g1", 2), g2l = rounds("g2", 2), g1e = rounds("g1", 4), g2a = rounds("g2", 6);
+        run(static_cast<uint32_t>(status(host).left) * 50 + 2);
+        std::printf("        (after the round: %s / %s / %s)\n", verb(host, "KartBattle.Career", "host").c_str(),
+                    verb(host, "KartBattle.Career", "g1").c_str(), verb(host, "KartBattle.Career", "g2").c_str());
+        check(status(host).phase == "results" && rounds("host", 1) == hw + 1 && rounds("g1", 2) == g1l + 1 && rounds("g2", 2) == g2l + 1,
+              "a round left under way counts once it is over: the leavers' losses, the host's win");
+        check(rounds("g1", 4) == g1e + 1 && rounds("g2", 6) == g2a + 1, "...with what each did in it before it went");
+    }
     for (ETCS::Entity* b : battle) verb(b, "KartBattle.Delete");
     ETCS::PendingUnloadRegistry::getInstance().join_all();
     std::printf("\n%s (%d failure%s)\n", g_fail ? "FAILED" : "PASSED", g_fail, g_fail == 1 ? "" : "s");
