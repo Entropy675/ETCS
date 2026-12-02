@@ -474,6 +474,91 @@ void etcs_web_shell_write(const char* text)
 } // extern "C"
 #endif
 
+#if !defined(__EMSCRIPTEN__) && !defined(_WIN32)
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+/*
+ * etcs --attach <socket> [line...]  -- ONE OBSERVER MORE, without a terminal.
+ *
+ * The navigator's own `attach` is a terminal relay: it lends a running
+ * daemon this process's line editor, and refuses when there is no console.
+ * Anything that drives a daemon from a script, a hook or another program has
+ * no console to lend. This is the same connection, line-at-a-time: send each
+ * line (the arguments after the socket, joined as one line; or, with none,
+ * every line of stdin), print what the session answers, and exit. No module
+ * is loaded and no runtime starts here -- the daemon does the work, and this
+ * process only carries the lines to its door and the replies back.
+ *
+ * A reply has no end marker, so it is read until the session goes quiet:
+ * ETCS_ATTACH_QUIET_MS (default 1500) after the last byte, the line is
+ * taken as answered.
+ */
+static int attach_lines(int argc, char* argv[])
+{
+    if (argc < 2 || std::string_view(argv[1]) != "--attach") return -1;
+    // Stdout is the session's reply. This process's own log is not muted: it
+    // goes to its log file (logs/<binary>.log), where it is kept, so the
+    // reply is not mixed with it and nothing is lost.
+    ETCS::set_log_to_file(true);
+    if (argc < 3) { std::cerr << "etcs: --attach requires a socket path\n"; return 2; }
+
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    const std::string path = argv[2];
+    if (path.size() >= sizeof(addr.sun_path)) { std::cerr << "etcs: --attach: socket path too long\n"; return 2; }
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0 || ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0)
+    {
+        std::cerr << "etcs: --attach: cannot reach " << path << ": " << std::strerror(errno) << "\n";
+        if (fd >= 0) ::close(fd);
+        return 2;
+    }
+
+    int quiet_ms = 1500;
+    if (const char* q = std::getenv("ETCS_ATTACH_QUIET_MS"); q && *q) quiet_ms = std::max(50, std::atoi(q));
+
+    // Read until the session has said nothing for `idle` ms; print as it comes.
+    auto drain = [&](int idle, bool print)
+    {
+        char buf[65536];
+        for (;;)
+        {
+            pollfd p{ fd, POLLIN, 0 };
+            const int r = ::poll(&p, 1, idle);
+            if (r <= 0) return true;
+            const ssize_t n = ::read(fd, buf, sizeof(buf));
+            if (n <= 0) return false;                   // the session closed
+            if (print) std::cout.write(buf, n), std::cout.flush();
+        }
+    };
+
+    drain(800, false);                                  // the session's greeting: the menu, not an answer
+
+    std::vector<std::string> lines;
+    if (argc > 3)
+    {
+        std::string joined;
+        for (int i = 3; i < argc; ++i) { if (i > 3) joined += ' '; joined += argv[i]; }
+        lines.push_back(std::move(joined));
+    }
+    else
+        for (std::string l; std::getline(std::cin, l);) if (!l.empty()) lines.push_back(l);
+
+    for (const auto& l : lines)
+    {
+        const std::string out = l + "\n";
+        if (::write(fd, out.data(), out.size()) != static_cast<ssize_t>(out.size())) break;
+        if (!drain(quiet_ms, true)) break;
+    }
+    ::close(fd);
+    return 0;
+}
+#endif
+
 int main(int argc, char* argv[])
 {
 #if defined(__EMSCRIPTEN__)
@@ -489,7 +574,7 @@ int main(int argc, char* argv[])
     // where it was: the mark is the tab's, and taken once.
     if (MAIN_THREAD_EM_ASM_INT({
             try {
-                var r = sessionStorage.getItem('etcs-resume') === '1';
+                const r = sessionStorage.getItem('etcs-resume') === '1';
                 sessionStorage.removeItem('etcs-resume');
                 return r ? 1 : 0;
             } catch (x) { return 0; }
@@ -499,6 +584,7 @@ int main(int argc, char* argv[])
     // ace's questions for the loader that holds the key (core/Trust.h). Before
     // anything starts: they load no module and print one answer.
     if (const int rc = ETCS::trust::cli(argc, argv); rc >= 0) return rc;
+    if (const int rc = attach_lines(argc, argv); rc >= 0) return rc;   // a line carrier, not a runtime
     ETCS::trust::swap_at_start(argv);               // a staged epoch goes in place before anything loads
 #endif
     // -q before anything logs: the modules take it as they load
