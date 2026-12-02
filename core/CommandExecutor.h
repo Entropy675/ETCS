@@ -4239,8 +4239,105 @@ inline void repl_shell_tag_loop(const ::std::string& mod_name, ETCS::Root& nav_r
 // prompt is for.
 inline bool heal_at_quiet_point(ETCS::SignalContext& sig);
 
+#if defined(__EMSCRIPTEN__) && defined(ETCS_LOADER)
+#include <deque>
+/*
+ * WHERE A PAGE WAS IS WHAT IT RAN. A native loader healed winds back to its
+ * scene and the line of its script it stopped at (--resume --from). A page
+ * has no one script: it runs its boot, then each script it is handed as it
+ * is used -- a template filled in and pushed as a line (a hall, a host, a
+ * join). So the loader keeps those lines, and each script's text as it was
+ * run, in the store (<store>/page_journal, /persist: IndexedDB), and a page
+ * loaded again by its heal (heal_page) runs them again, in their order, once
+ * its boot is done -- the same lines, so the same history: a seat sits again
+ * by its key, and what is gone since fails as it would have, said.
+ *
+ * Kept for the page's session: a start that is not a heal's begins it again.
+ */
+inline ::std::atomic<bool>& page_resuming()     { static ::std::atomic<bool> f{ false }; return f; }
+inline ::std::atomic<bool>& page_boot_pending() { static ::std::atomic<bool> f{ false }; return f; }
+inline ::std::string page_journal_dir()         { return ETCS::etcs_store_dir() + "/page_journal"; }
+
+// A root script line, kept before it runs: the attempt is the history.
+inline void page_journal_record(const ::std::string& line)
+{
+    static uint64_t seq = 0;
+    ::std::istringstream iss(line);
+    ::std::string target, rest;
+    iss >> target;
+    ::std::getline(iss, rest);
+    if (target.size() < 5 || target.compare(target.size() - 5, 5, ".etcs") != 0) return;
+    ::std::error_code ec;
+    const fs::path abs = fs::absolute(target, ec);
+    ::std::ifstream src(abs);
+    if (!src)
+    {
+        repl_err() << COLOR_WARN << "etcs: " << abs.string() << " is not kept for this page's resume: it cannot be read"
+                   << COLOR_RESET << "\n";
+        return;
+    }
+    const ::std::string body((::std::istreambuf_iterator<char>(src)), ::std::istreambuf_iterator<char>());
+    const fs::path dir = page_journal_dir();
+    fs::create_directories(dir, ec);
+    char n[24];
+    ::std::snprintf(n, sizeof n, "%06llu", static_cast<unsigned long long>(seq++));
+    ::std::ofstream(dir / (::std::string(n) + ".etcs"), ::std::ios::binary) << body;
+    ::std::ofstream(dir / (::std::string(n) + ".line")) << abs.string() << rest << "\n";
+}
+
+// The lines kept, to run again if `replay` (each script's text put back where
+// it ran from, if it is not there); the journal is begun again either way.
+inline ::std::deque<::std::string> page_journal_take(bool replay)
+{
+    ::std::deque<::std::string> out;
+    ::std::error_code ec;
+    const fs::path dir = page_journal_dir();
+    if (!fs::exists(dir, ec)) return out;
+    if (replay)
+    {
+        ::std::vector<fs::path> lines;
+        for (const auto& e : fs::directory_iterator(dir, ec))
+            if (e.path().extension() == ".line") lines.push_back(e.path());
+        ::std::sort(lines.begin(), lines.end());
+        for (const fs::path& p : lines)
+        {
+            ::std::string line;
+            { ::std::ifstream f(p); ::std::getline(f, line); }
+            const ::std::string target = line.substr(0, line.find(' '));
+            if (target.empty()) continue;
+            if (!fs::exists(target, ec))
+            {
+                fs::path script = p;
+                script.replace_extension(".etcs");
+                ::std::ifstream b(script, ::std::ios::binary);
+                const ::std::string body((::std::istreambuf_iterator<char>(b)), ::std::istreambuf_iterator<char>());
+                fs::create_directories(fs::path(target).parent_path(), ec);
+                ::std::ofstream(target, ::std::ios::binary) << body;
+            }
+            out.push_back(line);
+        }
+    }
+    fs::remove_all(dir, ec);
+    return out;
+}
+#endif
+
 inline void repl_shell_loop_with(ETCS::SignalContext& sig, ReplLineSource& in)
 {
+#if defined(__EMSCRIPTEN__) && defined(ETCS_LOADER)
+    // A page loaded again by its heal: what it ran, run again once its boot is
+    // done (page_journal_take); any other start begins the journal again.
+    ::std::deque<::std::string> replay;
+    {
+        const bool resuming = page_resuming().load();
+        while (resuming && page_boot_pending().load() && !(sig.isInterrupted() || sig.isTerminated()))
+            ::std::this_thread::sleep_for(::std::chrono::milliseconds(50));
+        replay = page_journal_take(resuming);
+        if (resuming)
+            repl_err() << COLOR_WARN << "etcs: resuming this page where it was: " << replay.size()
+                       << " script(s) it ran, run again" << COLOR_RESET << "\n";
+    }
+#endif
     while (!(sig.isInterrupted() || sig.isTerminated()))
     {
         if (heal_at_quiet_point(sig)) break;            // between lines: the last one finished
@@ -4255,6 +4352,15 @@ inline void repl_shell_loop_with(ETCS::SignalContext& sig, ReplLineSource& in)
         repl_menu_publish("Root> ", fs::current_path().string(), menu);
 
         ::std::string mod_input;
+#if defined(__EMSCRIPTEN__) && defined(ETCS_LOADER)
+        if (!replay.empty())
+        {
+            mod_input = replay.front();
+            replay.pop_front();
+            ETCS_SHELL("Navigator", COLOR_DIR << "(resume) " << mod_input << COLOR_RESET);
+        }
+        else
+#endif
         if (!in("Root> ", mod_input)) break;
         if (mod_input == "exit" || mod_input == "quit") break;
         if (mod_input.empty()) continue;
@@ -4382,6 +4488,9 @@ inline void repl_shell_loop_with(ETCS::SignalContext& sig, ReplLineSource& in)
         // where invocations begin.
         if (mod_name.length() >= 5 && mod_name.substr(mod_name.length() - 5) == ".etcs")
         {
+#if defined(__EMSCRIPTEN__) && defined(ETCS_LOADER)
+            page_journal_record(mod_input);
+#endif
             // Fresh Root scoped to this script execution.
             ETCS::Root script_root(sig);
             ETCS::ExecutionContext script_ctx;
@@ -4909,13 +5018,59 @@ inline void trust_warn(const ::std::string& text)
 }
 
 #if defined(__EMSCRIPTEN__)
-// A browser loader's heal (core/Trust.h): said here, and asked of the page,
-// whose reload is the heal. A page that takes no notice leaves it said.
+/*
+ * A browser loader's heal (core/Trust.h): said here, and done by the page
+ * this loader runs in -- every page, so it is in the loader's own glue, not
+ * any one page's script. /persist is written to IndexedDB (the scene, the
+ * journal of what the page ran: page_journal_record), the page is marked to
+ * resume, and it loads again from the site, which serves the successor.
+ *
+ * ONCE PER CAUSE: what asked is kept for the tab with the epoch it asked in;
+ * asked again for it from that same epoch, the reload gave nothing newer --
+ * the site is where this page already is, the other side is the one behind --
+ * and that is said, not loaded again.
+ */
 inline void heal_page(const ::std::string& why, const ::std::string& cause)
 {
-    const ::std::string text = why + ": this runtime's body is its page's -- asking the page to load it again from the site";
+    const ::std::string epoch = hex(loader_epoch().data(), 32).substr(0, 12);
+    const ::std::string text = why + ": this runtime's body is its page's -- loading it again from the site, to resume where it was";
     repl_err() << COLOR_WARN << "etcs: " << text << COLOR_RESET << "\n";
-    repl_notice_publish(text, cause, hex(loader_epoch().data(), 32).substr(0, 12));
+    repl_notice_publish(text, cause, epoch);
+    // Read on the page's thread later: the strings outlive this call (a heal
+    // is asked once per cause, so these are few).
+    static ::std::mutex mu;
+    static ::std::deque<::std::string> held;
+    const char *c = nullptr, *e = nullptr;
+    {
+        ::std::lock_guard<::std::mutex> l(mu);
+        held.push_back(cause); c = held.back().c_str();
+        held.push_back(epoch); e = held.back().c_str();
+    }
+    MAIN_THREAD_ASYNC_EM_ASM({
+        var cause = UTF8ToString($0);
+        var epoch = UTF8ToString($1);
+        var say = function (s) { if (typeof Module !== 'undefined' && Module.printErr) Module.printErr(s); else console.warn(s); };
+        var key = 'etcs-heal:' + cause;
+        var was = '';
+        try { was = sessionStorage.getItem(key) || ''; } catch (x) {}
+        if (was === epoch) {
+            say('etcs: heal (' + cause + '): the site served nothing newer than epoch ' + epoch
+                + ' -- not loading again; the other side is the one behind');
+            return;
+        }
+        if (Module.__etcsHealing) return;
+        Module.__etcsHealing = true;
+        try { sessionStorage.setItem(key, epoch); sessionStorage.setItem('etcs-resume', '1'); } catch (x) {}
+        say('etcs: heal (' + cause + '): loading this page again from the site');
+        if (typeof window.etcsBeforeHeal === 'function') { try { window.etcsBeforeHeal(); } catch (x) {} }
+        var go = function () { window.location.reload(); };
+        try {
+            FS.syncfs(false, function (err) {
+                if (err) say('etcs: /persist was not written before the heal: ' + err);
+                go();
+            });
+        } catch (x) { say('etcs: /persist was not written before the heal: ' + x); go(); }
+    }, c, e);
 }
 #endif
 } }

@@ -489,6 +489,16 @@ int main(int argc, char* argv[])
      */
     static ShellOutBuf etcs_web_cout_buf;
     ::std::cout.rdbuf(&etcs_web_cout_buf);
+    // A page its heal loaded again (heal_page, CommandExecutor.h) resumes
+    // where it was: the mark is the tab's, and taken once.
+    if (MAIN_THREAD_EM_ASM_INT({
+            try {
+                var r = sessionStorage.getItem('etcs-resume') === '1';
+                sessionStorage.removeItem('etcs-resume');
+                return r ? 1 : 0;
+            } catch (x) { return 0; }
+        }))
+        page_resuming().store(true);
 #else
     // ace's questions for the loader that holds the key (core/Trust.h). Before
     // anything starts: they load no module and print one answer.
@@ -789,11 +799,18 @@ int main(int argc, char* argv[])
         static std::ifstream s_script_file(std::move(file));
         static ETCS::ExecutionContext s_script_ctx = script_ctx;
         ETCS_LOG("ETCS", "[trace] handing '" << s_script_path << "' to a worker");
+        // What the page ran after it is run again only once it is done
+        // (page_journal_take, CommandExecutor.h).
+        page_boot_pending().store(true);
         std::thread([]() {
             ETCS_LOG("ETCS", "[trace] web script thread: entered for '" << s_script_path << "'");
+            struct BootDone { ~BootDone() { page_boot_pending().store(false); } } boot_done;
             try
             {
-                if (resume_choice().exchange(-1) == 1) resume_last_scene(ctx);
+                // A heal's reload: the scene first, if one is kept, as --resume does.
+                const bool scene = resume_choice().exchange(-1) == 1
+                                || (page_resuming().load() && !resume_summary().empty());
+                if (scene) resume_last_scene(ctx);
                 ETCS::run_script(s_script_file, s_script_path, s_script_ctx);
                 ETCS_LOG("ETCS", "[trace] web script thread: '" << s_script_path << "' returned");
             }
