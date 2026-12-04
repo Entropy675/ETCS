@@ -7,14 +7,37 @@
 #
 # Runs the boot the browser page runs (KartProvider/scripts/www/boot_kart.etcs)
 # on the OS runtime, then what the page does once you are named: a battle of
-# your own. There is no copy of the boot here.
+# your own, and the hall.
 #
 # `battle` is made HERE and taken by the boot (`ensure` there), so it is this
 # script's global and answers at the prompt beside the window
-# (battle.Status(), battle.Scores()). Hosting and joining are the session
-# scripts the page fills in (NetworkProvider/scripts/session_host.etcs,
-# session_join.etcs), run from that prompt.
+# (battle.Status(), battle.Scores()).
+#
+# THE HALL IS WHICHEVER ANSWERS: `online` (NetworkProvider's Session) keeps
+# what a page fills its session scripts in with -- a name made up as a page
+# makes one, and the hub -- and tries its scopes nearest first: what
+# ETCS_HUBS names (a hub on the local network, e.g.
+# ETCS_HUBS="wss://192.168.1.20:8445/link insecure"), this machine's own sites
+# (run_website.etcs, run_tls_website.etcs, serve_kart.etcs), then
+# anticurrententropy.com -- whose hall links only loaders signed under ACE's
+# root; a local site takes this machine's own signatures. The first hall that
+# answers is the one: browsers on the same site battle in it with this window.
+# `hall0` is this runtime's copy of its listing (hall0.Find searches it, as
+# the page's search does; online.Hubs() says which scope it is). From the prompt:
+#
+#     KartProvider/scripts/kart_online_host.etcs     host, listed in the hall
+#     KartProvider/scripts/kart_online_join.etcs     join the emptiest battle with a place
+#
+# Offline, or with no hall anywhere, the copy is empty and the battle practises.
 
 spawn KartProvider::KartBattle battle
 run KartProvider/scripts/www/boot_kart.etcs
 battle.Practice(driver)
+
+spawn NetworkProvider::Session online
+online.SetName(auto)
+spawn NetworkProvider::Peer hallpeer
+spawn NetworkProvider::Lobby halllist
+spawn NetworkProvider::Lobby hall0
+battle.SetListing(public loc=auto)
+run NetworkProvider/scripts/session_online.etcs online=online peer=hallpeer far=halllist hall=hall0
