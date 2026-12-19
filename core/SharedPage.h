@@ -2,20 +2,16 @@
 #define SHAREDPAGE_H__
 #include "MemoryArena.h"
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <cassert>
 #include <cstring>
 
 namespace ETCS
 {
 
-struct SharedPage
+struct ProducerLiveness
 {
-    char*       buffer;
-    long long   capacity;
-    ::std::atomic<long long> written;
-    ::std::atomic<bool>      tombstoned;
-    uint64_t    reader_rid;
-
     /*
  * PRODUCER LIVENESS -- the one thing about a stream pair that neither
  * side could previously observe.
@@ -38,11 +34,51 @@ struct SharedPage
  * while the body runs in a module -- the one piece of memory both sides
  * hold by construction.
  *
+ * A base both page types share (SharedPage for Pipe/Socket, the LMAX ring),
+ * because DEFINE_STREAM_FUNC_PRODUCE enqueues the body for every strategy.
+ *
  * int, not bool: a fan-in pair may enqueue more than one produce body
  * against the same page, and `busy` is then the count, not the last
  * one to leave.
+ *
+ * The last body out wakes the pair's frame (producerLeft); the frame
+ * blocks in awaitProducers until then. No poll and no deadline. A body
+ * that ignores its interrupt is the watchdog's to end, and its guard's
+ * leave is what wakes the frame.
  */
-    ::std::atomic<int>       producers_live;
+    ::std::atomic<int>        producers_live{0};
+    ::std::mutex              producers_mu;
+    ::std::condition_variable producers_gone;
+
+    // Raise needs no lock: it always happens before the frame waits (the
+    // dispatch raise is taken before the consumer runs, and each body's
+    // raise before the dispatch one drops). Only the drop to zero has to
+    // be ordered against the waiter, so drops take the lock, and nothing
+    // here touches the page after the unlock: the waiter may tear it down
+    // the moment it sees zero.
+    void producerLeft()
+    {
+        ::std::lock_guard<::std::mutex> lock(producers_mu);
+        if (producers_live.fetch_sub(1, ::std::memory_order_acq_rel) == 1)
+            producers_gone.notify_all();
+    }
+
+    void awaitProducers()
+    {
+        ::std::unique_lock<::std::mutex> lock(producers_mu);
+        producers_gone.wait(lock, [this]
+            { return producers_live.load(::std::memory_order_acquire) <= 0; });
+    }
+
+};
+
+struct SharedPage : ProducerLiveness
+{
+    char*       buffer;
+    long long   capacity;
+    ::std::atomic<long long> written;
+    ::std::atomic<bool>      tombstoned;
+    uint64_t    reader_rid;
 
     static SharedPage* allocate(MemoryArena& arena, uint64_t reader_rid)
     {
@@ -69,16 +105,15 @@ struct SharedPage
  *
  * This was an assert, on the reasoning that a write after teardown is a
  * causal violation. It is -- but the process aborting is not what a caller
- * can do anything with, and the violation is reachable: the pair's frame
- * gives a producer two seconds to leave and then tears the transport down
- * anyway (Entity::call), which is exactly a live body meeting a dead page.
+ * can do anything with, and a live body meeting a dead page stays reachable
+ * wherever a pair is torn down without awaitProducers.
  *
  * Nullptr is the answer every caller above already handles -- stageAndFlush
  * returns false, writeRaw returns false, and the produce loop ends the way it
  * ends when a consumer hangs up. Same outcome, reported instead of signalled.
  *
- * The interesting case is why a body was still writing, and the pair's own
- * timeout log names it. This one is the landing, not the diagnosis.
+ * The interesting case is why a body was still writing. This one is the
+ * landing, not the diagnosis.
  */
     char* acquireWrite(long long size)
     {

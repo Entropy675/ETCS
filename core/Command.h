@@ -822,6 +822,12 @@ inline Command parse_line(const ::std::string& raw)
                 {
                     if (call.payload.empty())
                         return CmdError{"unflag: expected a flag name"};
+                    // Flags only. Entity::removeTag finds `tags` before flags_,
+                    // so an upper-case name here would remove an origin-affixed
+                    // tag a `requires` bracket tests (and delete its child).
+                    if (detail::is_uppercase_start(call.payload))
+                        return CmdError{"unflag: '" + call.payload + "' is a tag, not a flag -- "
+                                        "unflag removes lowercase flags only."};
                     return CmdUnflag{call.receiver, call.payload};
                 }
                 return CmdError{"'" + call.member + "' is not a runtime operation. "

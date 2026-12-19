@@ -77,8 +77,13 @@ enum class WireScope : uint8_t
 struct IWireWrapper
 {
     virtual ~IWireWrapper() = default;
-    virtual void Wrap(ETCS::MBuffer& io, ETCS::SignalContext ctx) = 0;
-    virtual void Unwrap(ETCS::MBuffer& io, ETCS::SignalContext ctx) = 0;
+    // A stage is one skin walked two ways, so each way can refuse. False from
+    // either REFUSES the frame: on the way out, a stage that will not let it
+    // leave; on the way in, a seal that does not match or a codec handed a
+    // corrupt frame. Whoever runs the chain stops there (MirrorBuffer ends the
+    // stream) rather than passing on what this stage would not vouch for.
+    virtual bool Wrap(ETCS::MBuffer& io, ETCS::SignalContext ctx) = 0;
+    virtual bool Unwrap(ETCS::MBuffer& io, ETCS::SignalContext ctx) = 0;
     virtual void Close(ETCS::MBuffer& io, ETCS::SignalContext ctx) { (void)io; (void)ctx; }
     virtual ETCS::WireScope Scope() const = 0;
 };
@@ -241,6 +246,22 @@ struct IWireThread
      * stop does not make you an authority over signals.
      */
     virtual SignalContext Signals() = 0;
+
+    /*
+     * A signal crossing into this thread: "interrupt", "terminate" or "user1".
+     *
+     * The thread's environment -- the thread that detached it -- pays one
+     * unit of ordered energy for the crossing, the frame line names the
+     * signal, and only a landed crossing raises the flag. False when the name
+     * is not a signal, the skin is closed (halted or released), or the payer
+     * is gone or has nothing ordered left.
+     *
+     * ON THE WIRE because core sends it: a closure winding up tells its
+     * members to stop, and a member that is a Thread reads its own flags, not
+     * the registry's. A Threaded that is not a Thread returns false, as Detach
+     * returns 0.
+     */
+    virtual bool Raise(const ETCS::Buffer& signal) = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -341,6 +362,40 @@ struct IWireObservable
     // Has this changed since `observer` last looked? Read-and-clear, and only
     // for that observer.
     virtual bool TakeObserved(uint64_t observer_rid) = 0;
+};
+
+// ---------------------------------------------------------------------------
+// IWireRemote — the call's slot, and the runtime's edge out of itself. CLAIMED
+// by the Remote family: an entity that stands, in this runtime, for a node in
+// ANOTHER one.
+//
+// Entity::call is what reaches it, which is why it is a wire. A verb on such
+// an entity is not this image's to run, and neither half of a stream pair
+// that names it is either -- but the CALLER still says both halves, exactly
+// as it does in-process (the produce/consume contract, ETCS_API.h). So the
+// runtime asks the entity for the far half and runs the near half itself:
+//
+//   RemoteWork   -- run `action` (bare, no tag) on the far node with this
+//                   Buffer; the answer comes back in it, as a local work
+//                   function's does. False: not delivered, nothing written.
+//   RemoteStream -- a connected socket whose far end is running `action` on
+//                   the far node, as the producer (`produces`) or consumer
+//                   of the pair, with this config. The near half is then an
+//                   ordinary pair on it. -1 if none opened.
+//   RemoteResume -- asked once the near half of a stream on this wire has
+//                   returned: true if the link it ran on was LOST, not ended
+//                   by the far side, and is back -- the caller then opens the
+//                   pair again on the healed link. It waits while the link is
+//                   healing and the caller is not interrupted (ctx); false
+//                   when there is nothing to resume.
+// ---------------------------------------------------------------------------
+struct IWireRemote
+{
+    virtual ~IWireRemote() = default;
+    virtual bool RemoteWork(const Buffer& action, Buffer& data, const SignalContext& ctx) = 0;
+    virtual int  RemoteStream(const Buffer& action, const Buffer& config, bool produces,
+                              const SignalContext& ctx) = 0;
+    virtual bool RemoteResume(const SignalContext& ctx) = 0;
 };
 
 } // namespace ETCS

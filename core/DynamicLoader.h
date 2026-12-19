@@ -205,8 +205,17 @@ using namespace ETCS;
  */
 struct PendingUnloadRegistry
 {
-    ::std::mutex               mutex_;
-    ::std::vector<::std::thread> threads_;
+    // A recheck's thread, and whether its body has returned. A finished one is
+    // joined at the next spawn rather than at exit: a joinable thread keeps its
+    // stack mapped until joined, and a process that spawns and deletes kept one
+    // stack per module emptied, for its whole life.
+    struct Tracked
+    {
+        ::std::thread                        thread;
+        ::std::shared_ptr<::std::atomic<bool>> done;   // null: track()ed, never reaped early
+    };
+    ::std::mutex                 mutex_;
+    ::std::vector<Tracked>       threads_;
     /*
  * Set by join_all(): the join barrier has been crossed and no further
  * recheck may be started. Without this the registry has a second hole
@@ -239,41 +248,79 @@ struct PendingUnloadRegistry
  */
     bool spawn(::std::function<void()> body)
     {
-        ::std::lock_guard<::std::mutex> lock(mutex_);
-        if (closed_) return false;
-        threads_.emplace_back(::std::move(body));
+        ::std::vector<Tracked> finished;
+        {
+            ::std::lock_guard<::std::mutex> lock(mutex_);
+            if (closed_) return false;
+            reapLocked(finished);
+            auto done = ::std::make_shared<::std::atomic<bool>>(false);
+            threads_.push_back(Tracked{ ::std::thread([body = ::std::move(body), done]() {
+                struct Mark { ::std::atomic<bool>& d; ~Mark() { d.store(true, ::std::memory_order_release); } } mark{ *done };
+                body();
+            }), done });
+        }
+        for (auto& t : finished) t.thread.join();   // outside the lock, as drain does
         return true;
     }
     void track(::std::thread t)
     {
         ::std::lock_guard<::std::mutex> lock(mutex_);
-        threads_.push_back(::std::move(t));
-    }
-    void join_all()
-    {
-        ::std::lock_guard<::std::mutex> lock(mutex_);
-        for (auto& t : threads_)
-            if (t.joinable()) t.join();
-        threads_.clear();
-        closed_ = true;
+        threads_.push_back(Tracked{ ::std::move(t), nullptr });
     }
     /*
- * Belt and braces. With spawn()'s guard nothing can be added after
- * join_all(), so this loop is empty in every ordering the guard covers
- * -- it exists so that a future call site reaching for track() directly
- * still cannot end a run by destroying a joinable thread.
+ * JOINED WITH THE LOCK RELEASED. A recheck finishes only when the loader's
+ * ordering thread handles its event, and that thread takes this lock itself
+ * whenever an initial RequestUnload reaches it (spawn). Joining under the
+ * lock was a three-way deadlock: main holding the lock and joining a
+ * recheck, the recheck spinning on an event queued behind the ordering
+ * thread, the ordering thread waiting for the lock. Reproduced at the end
+ * of PaintRouterKeysTesterLoader, rarely: DatabaseProvider's initial fire
+ * still in flight when main reached here, RenderProvider's recheck pending.
+ *
+ * So each round takes the threads out under the lock and joins them
+ * outside it. A recheck spawned meanwhile is accepted (the barrier is not
+ * closed yet) and joined on the next round; the barrier closes, under the
+ * lock, only when a round finds nothing left -- so spawn's refusal still
+ * means exactly "nobody is left to join this".
  */
-    ~PendingUnloadRegistry()
-    {
-        ::std::lock_guard<::std::mutex> lock(mutex_);
-        for (auto& t : threads_)
-            if (t.joinable()) t.join();
-        threads_.clear();
-    }
+    void join_all() { drain(true); }
+    /*
+ * Belt and braces. With spawn()'s guard nothing can be added after
+ * join_all(), so this is empty in every ordering the guard covers -- it
+ * exists so that a future call site reaching for track() directly still
+ * cannot end a run by destroying a joinable thread.
+ */
+    ~PendingUnloadRegistry() { drain(false); }
     static PendingUnloadRegistry& getInstance()
     {
         static PendingUnloadRegistry instance;
         return instance;
+    }
+private:
+    void reapLocked(::std::vector<Tracked>& out)
+    {
+        for (size_t i = 0; i < threads_.size();)
+            if (threads_[i].done && threads_[i].done->load(::std::memory_order_acquire))
+            {
+                out.push_back(::std::move(threads_[i]));
+                threads_[i] = ::std::move(threads_.back());
+                threads_.pop_back();
+            }
+            else ++i;
+    }
+    void drain(bool close)
+    {
+        for (;;)
+        {
+            ::std::vector<Tracked> round;
+            {
+                ::std::lock_guard<::std::mutex> lock(mutex_);
+                if (threads_.empty()) { if (close) closed_ = true; return; }
+                round.swap(threads_);
+            }
+            for (auto& t : round)
+                if (t.thread.joinable()) t.thread.join();
+        }
     }
 };
 /*
@@ -397,12 +444,14 @@ bool ETCS::Module::registerLoader(EventNode& st)
  * never-wired root - inert (no local, no parent authority) rather
  * than fighting the loader over ::std::signal() registration.
  */
-    using RegisterSignalsFunc = void (*)(ETCS::SignalContext*);
+    // The crossing word rides the same export: a module's raises have to
+    // bump the word the loader's watchdog waits on (SignalContext.h).
+    using RegisterSignalsFunc = void (*)(ETCS::SignalContext*, ETCS::CrossingWord*);
     void* sigFuncPtr = getTagFunction("RegisterRootSignalContext");
     if (sigFuncPtr)
     {
         RegisterSignalsFunc regSig = reinterpret_cast<RegisterSignalsFunc>(sigFuncPtr);
-        regSig(&ETCS::RootSignalContext());
+        regSig(&ETCS::RootSignalContext(), &ETCS::Crossings());
         ETCS_LOG("DynamicLoader:Module", "Transferred root SignalContext authority to module: " << name);
     }
     else
@@ -750,13 +799,13 @@ void ETCS::MirrorBuffer::buildWrapManifest(ETCS::Entity* owner)
     }
     /*
  * LMAX-strategy responsibility, additionally: allocate the scratch
- * pool exactly once here, alongside the manifest walk that just
- * decided whether any wrapper actually applies to THIS pair. See
+ * pool exactly once here. Every LMAX pair needs it, wrapped or not: the
+ * ring carries a pointer into it, never into the writer's own Buffer. See
  * wrap_scratch_pool_'s own comment (MirrorBuffer.h) for why sizing
  * it to lmax_page_->slot_count_ specifically is what makes slot
  * reuse safe with no separate synchronization.
  */
-    if (active_ == ActiveStrategy::LMAX && wrap_manifest_len_ > 0)
+    if (active_ == ActiveStrategy::LMAX)
     {
         assert(lmax_page_ &&
             "buildWrapManifest: LMAX strategy with no ring allocated yet -- "
@@ -996,6 +1045,14 @@ bool ETCS::WorkBundle::operator()(ETCS_RID_SIZE rid, const ETCS::Buffer& conjuga
             << " -- would have crashed on the call below.");
         return false;
     }
+    // workFunc is type-erased; isStream says which signature it really has.
+    // A stream body called as a work function reads a Buffer as an MBuffer.
+    if (isStream)
+    {
+        ETCS_LOG("WorkBundle::operator()", module_tag << "." << work_tag
+            << " is a stream function -- refusing a plain (Buffer) dispatch.");
+        return false;
+    }
 #ifdef ETCS_LOG_FUNCTION_EVOCATION_PATH
     ETCS_LOG("WorkBundle::operator()", "[" << module_tag << "." << this->work_tag
         << "::" << this->hash << "] Entity " << child->myTag()
@@ -1055,12 +1112,63 @@ bool ETCS::WorkBundle::operator()(ETCS_RID_SIZE rid, const ETCS::Buffer& conjuga
             << "." << work_tag << " -- would have crashed on the call below.");
         return false;
     }
+    // The converse of the Buffer overload's check: a plain work function named
+    // as a stream half (`a.Foo -> b.Bar` with Foo not a stream) would be called
+    // through a StreamFunc pointer with an MBuffer where it expects a Buffer.
+    if (!isStream)
+    {
+        ETCS_LOG("WorkBundle::operator()", module_tag << "." << work_tag
+            << " is not a stream function -- refusing a stream (MBuffer) dispatch.");
+        return false;
+    }
     reinterpret_cast<ETCS::StreamFunc>(const_cast<void*>(workFunc))(child, tagbuff, ctx);
 #ifdef ETCS_LOG_FUNCTION_EVOCATION_PATH
     ETCS_LOG("WorkBundle::operator()", "EXIT -- streamFunc(...) returned normally for "
         << module_tag << "." << work_tag);
 #endif
     return true;
+}
+/*
+ * AN ACTION THAT WAS ASKED FOR AND NEVER REACHED ONE.
+ *
+ * The one site that holds both halves: a call was attempted, and it did not
+ * arrive. Downstream they are already indistinguishable -- a work function that
+ * ran and wrote nothing leaves exactly the buffer a missing one does, and the
+ * trampoline that would have recorded the call is the thing that never ran. So
+ * this is also where an attempt gets recorded when attempts become entries.
+ *
+ * IT NAMES WHAT THE TAG DOES PROVIDE, because that list is in hand right here
+ * and it separates the three causes without a second run: a typo reads as a
+ * near miss in an otherwise right list; an action with a DEFINE_WORK_FUNC but
+ * no entry in its ETCS_TAG_BLOCK reads as an absence from a list that is
+ * otherwise complete -- the one direction the build cannot catch, since the
+ * trampoline is defined, has external linkage and is simply never referenced;
+ * and a call aimed at the wrong type reads as somebody else's surface entirely.
+ * The old line named only what was asked for, which answers none of the three.
+ *
+ * ONE FUNCTION FOR BOTH DISPATCH PATHS, so a second recording site cannot drift
+ * from the first.
+ */
+inline void etcs_report_unreached_action(const ETCS::Buffer& tag,
+                                         const ETCS::Buffer& work,
+                                         const ETCS::FlatMap<ETCS::Buffer, ETCS::WorkBundle>& actions,
+                                         ETCS_RID_SIZE rid, bool stream)
+{
+    ::std::string provided;
+    for (uint32_t i = 0; i < actions.size; ++i)
+    {
+        if (!provided.empty()) provided += ", ";
+        provided += actions.data[i].first.toString();
+        if (actions.data[i].second.isStream) provided += " (stream)";
+    }
+    if (provided.empty())
+        provided = "nothing -- its catalog is empty, so no tag block reached discoverActions";
+
+    ETCS_LOG("ModuleBundle::operator()", "Tag: " << tag << " does not provide requested "
+             << (stream ? "stream action" : "action") << ": " << work << "  (RID:" << rid << ")"
+             << "\n    " << tag << " provides: " << provided
+             << "\n    If " << tag << "::" << work << " has a DEFINE_WORK_FUNC, it is missing "
+                "from that tag's ETCS_TAG_BLOCK -- which compiles, links, and fails only here.");
 }
 /*
  * bool, not void: false means the action was not found in this tag's table, or
@@ -1075,12 +1183,12 @@ bool ETCS::ModuleBundle::operator()(ETCS_RID_SIZE rid, const ETCS::Buffer& conju
 {
 #ifdef ETCS_LOG_FUNCTION_EVOCATION_PATH
     ETCS_LOG("ModuleBundle::operator()", "ENTER tag=" << this->tag << " work=" << work
-        << " child=" << (void*)child);
+        << " rid=" << rid);
 #endif
     auto it = actions.find(work);
 #ifdef ETCS_LOG_FUNCTION_EVOCATION_PATH
-    ETCS_LOG("ModuleBundle::operator()", "[" << this->tag << "::" << this->hash << "] Entity "
-        << child->myTag() << " (RID: " << child->getRID() << ")"
+    ETCS_LOG("ModuleBundle::operator()", "[" << this->tag << "::" << this->hash << "] RID: "
+        << rid << " (" << conjugate_key << ")"
         << " [" << this->tag << "] attempting action: " << work
         << " -- found=" << (it != actions.end()));
 #endif
@@ -1096,8 +1204,7 @@ bool ETCS::ModuleBundle::operator()(ETCS_RID_SIZE rid, const ETCS::Buffer& conju
 #endif
     }
     else
-        ETCS_LOG("ModuleBundle::operator()", "Tag: " << this->tag
-            << " does not provide requested action: " << work);
+        etcs_report_unreached_action(this->tag, work, actions, rid, false);
     return pass;
 }
 bool ETCS::ModuleBundle::operator()(ETCS_RID_SIZE rid, const ETCS::Buffer& conjugate_key,
@@ -1107,9 +1214,59 @@ bool ETCS::ModuleBundle::operator()(ETCS_RID_SIZE rid, const ETCS::Buffer& conju
     auto it = actions.find(work);
     bool pass = false;
     if (it != actions.end()) pass = it->second(rid, conjugate_key, data, ctx);
-    else ETCS_LOG("ModuleBundle::operator()", "Tag: " << this->tag
-             << " does not provide requested action (stream): " << work);
+    else etcs_report_unreached_action(this->tag, work, actions, rid, true);
     return pass;
+}
+/*
+ * THE TARGET OF A FLAG CHANGE, FOUND AGAIN WHERE THE CHANGE IS APPLIED.
+ *
+ * The emitter names the entity -- its RID and the key its type's list is
+ * published under -- and the ordering thread resolves that name here, at the
+ * moment the change lands. The resolution IS the liveness check, as it is for a
+ * work function (WorkBundle::operator()): an entity retired while the event sat
+ * in the ring is simply not found, and the change is refused rather than written
+ * into memory the arena may already have handed to somebody else.
+ *
+ * Keyed on TYPE, as every ordinary RID lookup is -- per-provider-type is the
+ * uniqueness the generator guarantees (Entity.h, resolve_in_family).
+ *
+ * Both handlers call this -- the loader's and a module's -- so there is one
+ * place that decides what "still there" means for a flag.
+ */
+/*
+ * WHETHER A TYPE CAN BE ASKED ABOUT AT ALL: some list, in the loader's own map
+ * or mirrored from a module, published under this key. A type with none -- a
+ * test's local leaf, an internal type added without a tag block -- is outside
+ * the registry, and "not found" would say nothing about whether it is alive.
+ */
+inline bool etcs_type_published(const ETCS::Buffer& key)
+{
+    if (key.written == 0) return false;
+    ETCS::EventNode* owner = ETCS::etcs_loader_event_node();
+    if (!owner) return false;
+    const ETCS::Buffer bare = ETCS::etcs_bare_family_key(key);
+    if (owner->ridMap.find(bare) != owner->ridMap.end()) return true;
+    auto m = owner->ridMirror.find(bare);
+    return m != owner->ridMirror.end() && !m->second.empty();
+}
+
+inline ETCS::Entity* etcs_tagmodify_resolve(const ETCS::DLInEvent& evt, const ETCS::Buffer& type,
+                                            ETCS::RID rid, ETCS::Entity* given)
+{
+    // Unlisted: nothing to check against, so the emitter's word stands.
+    if (!etcs_type_published(type)) return given;
+
+    ETCS::Entity* live = ETCS::etcs_resolve_by_key(type, rid);
+    if (!live)
+        ETCS_LOG("TagModify", "'" << evt.conjugate_key << "' "
+                 << (evt.tagmodify_is_remove ? "off" : "on") << " " << type
+                 << " RID:" << rid << " -- refused: its type's list no longer "
+                    "holds it, so it was retired while the change was queued.");
+    return live;
+}
+inline ETCS::Entity* etcs_tagmodify_target(const ETCS::DLInEvent& evt)
+{
+    return etcs_tagmodify_resolve(evt, evt.tagmodify_type, evt.tagmodify_rid, evt.tagmodify_target);
 }
 /*
  * -- LoaderStream method bodies ------------------------------------------------
@@ -1199,6 +1356,14 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
         OrderingThreadGuard()  { EventNode::on_ordering_thread = true; }
         ~OrderingThreadGuard() { EventNode::on_ordering_thread = false; }
     } _ordering_thread_guard;
+    /*
+ * EVERY EVENT THE LOADER ORDERS IS A CROSSING. This is the one ordering
+ * thread every loader-worthy event reaches (a module's own ordering thread
+ * only forwards those here), so counting here counts each exactly once, in
+ * the one order the runtime has. The watchdog measures a body that ignores
+ * its signal by these, not by a clock (ThreadPool.h).
+ */
+    ETCS::Cross();
     /*
  * NO HANDLER BELOW RELEASES ITS CALLER. Every completion store moved to
  * on_emit (EventNode.h), called when this event's slot commits -- because
@@ -1330,8 +1495,10 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
  * for the very reason the discipline existed -- a caller cannot pop
  * its frame while spinning on a flag nobody has set.
  */
-            evt.release_value = evt.tagmodify_impl(evt.tagmodify_target, evt.conjugate_key,
-                                                  evt.tagmodify_is_remove) ? 1 : 0;
+            // Re-resolved by RID: an entity retired while this sat in the ring is refused.
+            ETCS::Entity* const live = etcs_tagmodify_target(evt);
+            evt.release_value = (live && evt.tagmodify_impl(live, evt.conjugate_key,
+                                                            evt.tagmodify_is_remove)) ? 1 : 0;
             return {ETCS::DispatchKind::Inline, &evt};
         }
         case DLInEvent::Kind::PairMask:
@@ -1438,7 +1605,7 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
                     #if defined(__EMSCRIPTEN__)
     etcs_emscripten_spin([&]{ return done.load(::std::memory_order_acquire); });
 #else
-    while (!done.load(::std::memory_order_acquire));
+    while (!done.load(::std::memory_order_acquire)) ETCS_CPU_RELAX();
 #endif
                 });
                 if (!recheck_started)
@@ -1523,6 +1690,74 @@ void ETCS::EventNode::LoaderStream::registerTypeOwnership(
         type_owner_index[tag_str] = module_name;
     }
 }
+/*
+ * claimLifetime - the election, for any module root attaching to a loaded
+ * module: a global-scope entity or Root (attachModule), or a child made
+ * under another module's entity (addTagImpl) -- which is a root of its own
+ * module's arena and so holds its module exactly as a global one would.
+ */
+void ETCS::EventNode::LoaderStream::claimLifetime(ETCS::Module* global_mod, ETCS::LifetimeOwner entity)
+{
+    /*
+ * Claim the lifetime-owner slot iff it's currently vacant -- either
+ * this is the very first entity/Root ever to touch this module
+ * (right after its bootstrap), or the previous owner's own
+ * ~Module() already vacated it (a RequestUnloadEvent either already
+ * fired or about to be) and this attach is what saves it from
+ * actually unloading: RequestUnloadEvent's own delayed recheck will
+ * see lifetime_owner non-vacant again and do nothing.
+ */
+    if (!global_mod->lifetime_owner)
+    {
+        entity.module().is_lifetime_owner = true;
+        global_mod->lifetime_owner        = entity;
+        ETCS_LOG("DynamicLoader", "Module '" << global_mod->name
+                 << "' lifetime_owner claimed by entity RID:" << entity.getRID());
+    }
+    else if (global_mod->lifetime_owner.kind == LifetimeOwner::Kind::Root
+             && entity.kind == LifetimeOwner::Kind::Entity)
+    {
+        /*
+ * Explicit hand-off, not a search result: the current owner
+ * being Root-kind means it was never spawned through the
+ * ontology dispatch system at all -- i.e. it's a bootstrap
+ * entity, not a real, dispatchable type. This is the direct,
+ * structural version of a check that used to be inferred from a
+ * side-channel string field (whether the current owner's own
+ * source tag was empty) -- now that Root and Entity are
+ * genuinely distinct types rather than one polymorphically
+ * masquerading as the other, "is the current owner a bootstrap
+ * Root" is something LifetimeOwner::kind can just say directly,
+ * with no heuristic involved.
+ *
+ * Root always lives either on the stack or wherever its own
+ * caller constructed it (never in any module's own arena), while
+ * every real entity spawned from this module lives in the
+ * MODULE's own arena -- two entirely disjoint homes. That means
+ * a bootstrap Root owner can NEVER be discovered as a sibling by
+ * the arena-level search in MemoryArena's own run_entity_delete
+ * callback, and, symmetrically, nothing in the module's own
+ * arena could ever be found from root_registry's side either.
+ * Leaving the token with the Root until its own destruction
+ * would mean promoteOrVacate has nothing to search and no
+ * sibling to find, vacating the module while THIS entity (which
+ * genuinely was spawned/dispatched) is still alive and depending
+ * on it. So the transfer happens here instead, unconditionally,
+ * the moment any real, dispatched entity ever attaches while a
+ * Root still holds the token -- this only ever fires once,
+ * since after the first real entity takes over, lifetime_owner's
+ * own kind is no longer Root and this branch can never match
+ * again.
+ */
+        global_mod->lifetime_owner.module().is_lifetime_owner = false;
+        entity.module().is_lifetime_owner = true;
+        global_mod->lifetime_owner        = entity;
+        ETCS_LOG("DynamicLoader", "Module '" << global_mod->name
+                 << "' lifetime_owner handed off from bootstrap Root to entity RID:"
+                 << entity.getRID());
+    }
+}
+
 /*
  * attachModule - THE single entry point for giving any entity or Root a
  * Module reference for module_name. Current design:
@@ -1771,65 +2006,8 @@ bool ETCS::EventNode::LoaderStream::attachModule(
     if (entity.kind == LifetimeOwner::Kind::Root)
         registerRoot(module_name, &entity.asRoot());
  
-    /*
- * Claim the lifetime-owner slot iff it's currently vacant -- either
- * this is the very first entity/Root ever to touch this module
- * (right after the bootstrap above), or the previous owner's own
- * ~Module() already vacated it (a RequestUnloadEvent either already
- * fired or about to be) and this attach is what saves it from
- * actually unloading: RequestUnloadEvent's own delayed recheck will
- * see lifetime_owner non-vacant again and do nothing.
- */
-    if (!global_mod->lifetime_owner)
-    {
-        entity.module().is_lifetime_owner = true;
-        global_mod->lifetime_owner        = entity;
-        ETCS_LOG("DynamicLoader", "Module '" << module_name
-                 << "' lifetime_owner claimed by entity RID:" << entity.getRID());
-    }
-    else if (global_mod->lifetime_owner.kind == LifetimeOwner::Kind::Root
-             && entity.kind == LifetimeOwner::Kind::Entity)
-    {
-        /*
- * Explicit hand-off, not a search result: the current owner
- * being Root-kind means it was never spawned through the
- * ontology dispatch system at all -- i.e. it's a bootstrap
- * entity, not a real, dispatchable type. This is the direct,
- * structural version of a check that used to be inferred from a
- * side-channel string field (whether the current owner's own
- * source tag was empty) -- now that Root and Entity are
- * genuinely distinct types rather than one polymorphically
- * masquerading as the other, "is the current owner a bootstrap
- * Root" is something LifetimeOwner::kind can just say directly,
- * with no heuristic involved.
- *
- * Root always lives either on the stack or wherever its own
- * caller constructed it (never in any module's own arena), while
- * every real entity spawned from this module lives in the
- * MODULE's own arena -- two entirely disjoint homes. That means
- * a bootstrap Root owner can NEVER be discovered as a sibling by
- * the arena-level search in MemoryArena's own run_entity_delete
- * callback, and, symmetrically, nothing in the module's own
- * arena could ever be found from root_registry's side either.
- * Leaving the token with the Root until its own destruction
- * would mean promoteOrVacate has nothing to search and no
- * sibling to find, vacating the module while THIS entity (which
- * genuinely was spawned/dispatched) is still alive and depending
- * on it. So the transfer happens here instead, unconditionally,
- * the moment any real, dispatched entity ever attaches while a
- * Root still holds the token -- this only ever fires once,
- * since after the first real entity takes over, lifetime_owner's
- * own kind is no longer Root and this branch can never match
- * again.
- */
-        global_mod->lifetime_owner.module().is_lifetime_owner = false;
-        entity.module().is_lifetime_owner = true;
-        global_mod->lifetime_owner        = entity;
-        ETCS_LOG("DynamicLoader", "Module '" << module_name
-                 << "' lifetime_owner handed off from bootstrap Root to entity RID:"
-                 << entity.getRID());
-    }
- 
+    claimLifetime(global_mod, entity);
+
     if (!spawn_tag.empty())
     {
         /*
@@ -1964,9 +2142,7 @@ void ETCS::EventNode::LoaderStream::changeModuleImpl(
  * now (via its own run_entity_delete callback -- see registerDtor<T>'s
  * own comment, MemoryArena.h). No root-vs-child branching needed here
  * anymore: deleteEntity's own callback handles both cases internally
- * (global-scope election-and-evoke, or non-global reparent-and-evoke),
- * keyed off target->getParent() itself, which is exactly what determines
- * which arena is "correct" here too. Always a genuine Entity* -- Root
+ * (module-root election-and-evoke, or child reparent-and-evoke). Always a genuine Entity* -- Root
  * never reaches this at all (see EntityUnloadEvent's own comment,
  * EventNode.h).
  *
@@ -1979,10 +2155,9 @@ void ETCS::EventNode::LoaderStream::changeModuleImpl(
  *   actually lives in -- the same cross-DSO hazard this session traced
  *   and fixed elsewhere for event routing.
  *
- *   CHILD (parent_ != nullptr): target's own parent arena is simply
- *   target->getParent()->getArena() -- no module involvement needed at
- *   all, since only root-level entities are ever module-lifetime-
- *   relevant.
+ *   CHILD (parent_ != nullptr): the arena its record is in -- its
+ *   parent's, or for a module root (a child made under another module's
+ *   entity) its own module's root arena. getOwningArena() is both.
  */
 void ETCS::EventNode::LoaderStream::entityUnloadImpl(ETCS::Entity* target, bool delete_children)
 {
@@ -2302,17 +2477,12 @@ bool ETCS::EventNode::LoaderStream::destroyImpl(const ::std::string& conjugate_k
  * The last thing between the removals and the free: whatever was already
  * walking this entity when the gate closed.
  *
- * Bounded, and a timeout degrades to the OLD behaviour rather than to a
- * hang -- free anyway and say so, naming the entity. A walk still holding
- * after two seconds has broken the one rule a held region carries (see
- * ETCS_ASSERT_NO_LIFETIME_HOLD), and this is where that becomes a line in
- * the log instead of a parked ordering thread.
+ * Woken by the last releaseHold(), no deadline. A walk still holding here
+ * has broken the one rule a held region carries (see
+ * ETCS_ASSERT_NO_LIFETIME_HOLD); freeing under it would be a use-after-free,
+ * so the wait stands and the watchdog sees it.
  */
-        if (!target->awaitQuiesced(2000))
-            ETCS_LOG("DynamicLoader", "destroyImpl: RID " << rid << " (" << conjugate_key
-                     << ") still has " << target->lifetimeHolds() << " lifetime hold(s) 2s "
-                     "after retiring -- freeing anyway. Something is holding a resolve "
-                     "across a wait.");
+        target->awaitQuiesced();
 
         MemoryArena* parentArena = target->getParent()
             ? &target->getOwningArena()
@@ -2390,19 +2560,14 @@ ETCS::RID ETCS::EventNode::LoaderStream::addTagImpl(
         if (mod == nullptr)
         {
             /*
- * Vacant: bootstrap the module against parent's own ultimate
- * ancestor first (spawn_tag "" skips dispatch wiring - that
- * ancestor isn't of this type). No separate "root" concept
- * needed: whatever getRootAncestor() reaches becomes the
- * global instance's first lifetime_owner claimant, exactly
- * like any other first attach. child itself then gets its
- * own module_ populated as an ordinary proxy via the second
- * attachModule call below - a typed child is never itself
- * eligible to claim lifetime_owner (see attachModule's own
- * comment on why only root-level entities are election-
- * visible at all).
+ * Vacant: bootstrap the module. A module root (a child made under another
+ * module's entity -- Entity::crossesModule) bootstraps it itself and claims
+ * the token, as any first attach does. A same-module child's module is its
+ * parent's and already loaded, so reaching here without one means the
+ * parent chain was never attached: bootstrap against its ultimate ancestor
+ * first, which then holds the token.
  */
-            attachModule(mod_name, parent->getRootAncestor(), "");
+            if (!child->isModuleRoot()) attachModule(mod_name, parent->getRootAncestor(), "");
             attachModule(mod_name, child, child_type_tag);
         }
         else
@@ -2414,20 +2579,18 @@ ETCS::RID ETCS::EventNode::LoaderStream::addTagImpl(
                 child->setModuleSource(ETCS::Buffer(child_type_tag.c_str()), ETCS::Buffer(mod_name.c_str()));
                 child->addTag(cat_it->second);
                 /*
- * Populate child's own module_ as an ordinary proxy onto
- * the already-loaded global instance -- a plain pointer
- * assignment, deliberately NOT the full attachModule()
- * (which also runs lifetime_owner claim logic with no
- * way to suppress it for a typed child specifically). A
- * typed/addTag<T> child must never become lifetime_owner:
- * registerDtor<T>'s own non-global branch (MemoryArena.h)
- * reparents-or-cascades a child on destruction and NEVER
- * calls promoteOrVacate -- if a child ever held
- * lifetime_owner, destroying it would leave
- * global_mod->lifetime_owner permanently dangling, with
- * nothing left to ever clear it.
+ * Populate child's own module_ as a proxy onto the already-loaded global
+ * instance -- a plain pointer assignment, not the full attachModule().
+ *
+ * A MODULE ROOT then stands for the token like any global-scope entity: it
+ * is a root of its own module's arena (Entity::module_root_), and dying it
+ * hands the token to a sibling there or gives it up (registerDtor<T>'s
+ * module-root branch, MemoryArena.h). An ordinary child never claims: its
+ * module is held by the root above it, and its own death reparents or
+ * cascades without an election.
  */
                 child->module_.parent = mod;
+                if (child->isModuleRoot()) claimLifetime(mod, child);
             }
             else
                 ETCS_LOG("DynamicLoader", "addTagImpl: '" << child_type_tag
@@ -2435,10 +2598,23 @@ ETCS::RID ETCS::EventNode::LoaderStream::addTagImpl(
                          << "' but missing from its type_catalog.");
         }
     }
-    else
+    else if (child->myTagMask().any())
     {
-        ETCS_LOG("DynamicLoader", "addTagImpl: no loaded module provides type '"
-                 << child_type_tag << "' -- child will have no callable actions.");
+        /*
+ * A TAG BLOCK WITH NO OWNER. TAG_MASK is set only by ETCS_TAG_DECLARE, so
+ * this type declares actions, and the binary that built it has its tag
+ * block -- yet no loaded module's catalog answers to its contract name. That
+ * is drift between CONTRACT_TAG and the catalog (a renamed contract, a
+ * typedef pointed elsewhere), and every call on this child will fail.
+ *
+ * A type with NO tag block lands in neither branch and says nothing: a
+ * loader-local or module-internal leaf (an ad-hoc addTag<T>, see
+ * module_registry_key_ in Entity.h) has no actions by design, and the
+ * test loaders build tens of thousands of them.
+ */
+        ETCS_LOG("DynamicLoader", "addTagImpl: '" << child_type_tag
+                 << "' has a tag block, but no loaded module provides it -- "
+                 "contract name and catalog disagree; its actions are unreachable.");
     }
  
     /*
@@ -2512,8 +2688,10 @@ ETCS::DispatchResult ETCS::EventNode::ModuleProxy::on_event(
  * EventNode::getInstance() resolves to THIS ModuleProxy -- which is
  * what lets a stream pair's tag mask reach a buffer that can read it.
  */
-        evt.release_value = evt.tagmodify_impl(evt.tagmodify_target, evt.conjugate_key,
-                                              evt.tagmodify_is_remove) ? 1 : 0;
+        // Re-resolved by RID: an entity retired while this sat in the ring is refused.
+        ETCS::Entity* const live = etcs_tagmodify_target(evt);
+        evt.release_value = (live && evt.tagmodify_impl(live, evt.conjugate_key,
+                                                        evt.tagmodify_is_remove)) ? 1 : 0;
         return {ETCS::DispatchKind::Inline, &evt};
     }
  
@@ -2797,12 +2975,16 @@ extern "C" ETCS_API ETCS::EventNode* RegisterDynamicLoader(void* ptr)
 /*
  * Module-scope only - loader-side counterpart lives in Module::registerLoader()
  * above. Adopts the loader's real, OS-signal-backed root as this module's own
- * RootSignalContext(), unifying global authority across the dlopen boundary.
+ * RootSignalContext(), unifying global authority across the dlopen boundary,
+ * and the loader's crossing word, so a raise inside the module is a crossing
+ * the loader's watchdog sees.
  */
 #ifndef ETCS_LOADER
-extern "C" ETCS_API void RegisterRootSignalContext(ETCS::SignalContext* loader_root)
+extern "C" ETCS_API void RegisterRootSignalContext(ETCS::SignalContext* loader_root,
+                                                   ETCS::CrossingWord* loader_crossings)
 {
     ETCS::AdoptRootSignalContext(loader_root);
+    ETCS::AdoptCrossingWord(loader_crossings);
 }
 #endif
  
@@ -2827,18 +3009,9 @@ bool ETCS::drainEntityScopes(ETCS::Entity* target, const char* who)
         return true;
     }
     target->interruptAllScopes();
-    int retries = 0;
-    while (ETCS::ScopeTag::anyActive(target))
-    {
-        ::std::this_thread::sleep_for(::std::chrono::milliseconds(10));
-        if (++retries > 500) // 5s
-        {
-            ETCS_LOG(who, "ERROR: RID:" << target->getRID()
-                     << " still has active scopes after 5s -- REFUSING to destroy. "
-                        "A scope is ignoring its own SignalContext.");
-            return false;
-        }
-    }
+    // Woken by the last ~ScopeTag. No deadline: a scope that ignores its own
+    // SignalContext is the watchdog's to see, and causal exhaustion's to fail.
+    target->awaitScopesDrained();
     /*
  * Deliberately no ctx.isInterrupted() escape in that loop: an interrupt
  * arriving mid-teardown is not a reason to return early and free memory
@@ -2893,7 +3066,7 @@ inline ETCS::Entity* ETCS::LoadEvent::operator()()
         return e != nullptr;
     });
 #else
-    while (!(e = result.load(::std::memory_order_acquire)));
+    while (!(e = result.load(::std::memory_order_acquire))) ETCS_CPU_RELAX();
 #endif
     return e == reinterpret_cast<ETCS::Entity*>(UINTPTR_MAX) ? nullptr : e;
 }
@@ -2920,7 +3093,7 @@ inline bool ETCS::ResolveEvent::operator()()
         return r >= 0;
     });
 #else
-    while ((r = ok.load(::std::memory_order_acquire)) < 0);
+    while ((r = ok.load(::std::memory_order_acquire)) < 0) ETCS_CPU_RELAX();
 #endif
     return r != 0;
 }
@@ -2954,7 +3127,7 @@ inline bool ETCS::DestroyEvent::operator()()
         return r >= 0;
     });
 #else
-    while ((r = result.load(::std::memory_order_acquire)) < 0);
+    while ((r = result.load(::std::memory_order_acquire)) < 0) ETCS_CPU_RELAX();
 #endif
     return r != 0;
 }
@@ -2989,7 +3162,7 @@ inline ETCS::RID ETCS::AddTagEvent::operator()()
 #if defined(__EMSCRIPTEN__)
     etcs_emscripten_spin([&]{ return ready.load(::std::memory_order_acquire); });
 #else
-    while (!ready.load(::std::memory_order_acquire));
+    while (!ready.load(::std::memory_order_acquire)) ETCS_CPU_RELAX();
 #endif
     return result.load(::std::memory_order_relaxed);
 }
@@ -3001,7 +3174,7 @@ inline ETCS::RID ETCS::AddTagEvent::operator()()
  * ~Entity() no longer triggers anything itself (see entityUnloadImpl's
  * own comment for why). By the time this returns, entityUnloadImpl has
  * determined target's correct parent arena and MemoryArena::deleteEntity
- * has fully run: election-and-evoke (global scope) or reparent-and-evoke
+ * has fully run: election-and-evoke (module root) or reparent-and-evoke
  * (child), all decided synchronously, before target's own destructor
  * even starts, on the loader's own ordering thread.
  *
@@ -3052,7 +3225,7 @@ inline void ETCS::EntityUnloadEvent::operator()()
 #if defined(__EMSCRIPTEN__)
     etcs_emscripten_spin([&]{ return done.load(::std::memory_order_acquire); });
 #else
-    while (!done.load(::std::memory_order_acquire));
+    while (!done.load(::std::memory_order_acquire)) ETCS_CPU_RELAX();
 #endif
 }
  
@@ -3101,7 +3274,7 @@ inline void ETCS::ChangeModuleEvent::operator()()
 #if defined(__EMSCRIPTEN__)
     etcs_emscripten_spin([&]{ return done.load(::std::memory_order_acquire); });
 #else
-    while (!done.load(::std::memory_order_acquire));
+    while (!done.load(::std::memory_order_acquire)) ETCS_CPU_RELAX();
 #endif
 }
  
@@ -3118,6 +3291,8 @@ inline bool ETCS::TagModifyEvent::operator()()
     DLInEvent evt{};
     evt.kind                = DLInEvent::Kind::TagModify;
     evt.conjugate_key       = conjugate_key;
+    evt.tagmodify_rid       = target->getRID();
+    evt.tagmodify_type      = target->myConjugateKey();
     evt.tagmodify_target    = target;
     evt.tagmodify_is_remove = is_remove;
     evt.tagmodify_impl      = impl;
@@ -3161,7 +3336,7 @@ inline bool ETCS::TagModifyEvent::operator()()
     etcs_emscripten_spin(ETCS::EventNode::getInstance(),
                          [&]{ return done.load(::std::memory_order_acquire); });
 #else
-    while (!done.load(::std::memory_order_acquire));
+    while (!done.load(::std::memory_order_acquire)) ETCS_CPU_RELAX();
 #endif
     return changed.load(::std::memory_order_acquire);
 }
@@ -3197,7 +3372,7 @@ inline void ETCS::PairMaskEvent::operator()()
 #if defined(__EMSCRIPTEN__)
     etcs_emscripten_spin([&]{ return done.load(::std::memory_order_acquire); });
 #else
-    while (!done.load(::std::memory_order_acquire));
+    while (!done.load(::std::memory_order_acquire)) ETCS_CPU_RELAX();
 #endif
 }
  
@@ -3228,7 +3403,7 @@ inline ETCS::Entity* ETCS::CreateEvent::operator()()
         return e != nullptr;
     });
 #else
-    while (!(e = result.load(::std::memory_order_acquire)));
+    while (!(e = result.load(::std::memory_order_acquire))) ETCS_CPU_RELAX();
 #endif
     return e == reinterpret_cast<ETCS::Entity*>(UINTPTR_MAX) ? nullptr : e;
 }

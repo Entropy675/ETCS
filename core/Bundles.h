@@ -99,6 +99,19 @@ static_assert(::std::is_trivially_copyable_v<TagMask>,
 } // namespace ETCS
 #include <atomic>
 #include "MirrorBuffer.h"
+// A MODULE'S FILE NAME: <Name>.so beside the loader; on Android lib<Name>.so, the only names an APK unpacks
+// into the app's native folder.
+#if defined(__ANDROID__)
+#define ETCS_DL_PREFIX "lib"
+#else
+#define ETCS_DL_PREFIX ""
+#endif
+// <cxxabi.h> at FILE scope [2026-12-04]: included inside namespace ETCS it opened ETCS::std wherever
+// the standard library had not already pulled it in [libc++, the Android NDK], and every plain std:: in
+// ETCS then resolved to that empty namespace. libstdc++ always had it included earlier, which hid this.
+#if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
+#include <cxxabi.h>
+#endif
 namespace ETCS
 {
 class Entity;
@@ -114,7 +127,6 @@ struct ModuleBundle;
 // conflicts with libc++'s exception_ptr declaration of
 // __cxa_init_primary_exception (void* vs __cxa_exception* return types).
 #if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
-#include <cxxabi.h>
 inline ::std::string demangle(const char* name) {
     int status = -1;
     char* demangled = abi::__cxa_demangle(name, NULL, NULL, &status);
@@ -970,7 +982,7 @@ public:
     Module(const ::std::string& modName, Entity& owner)
         : name(modName)
         , library_handle(nullptr)
-        , filename(getBinDir() + name + DL_EXTENSION)
+        , filename(getBinDir() + ETCS_DL_PREFIX + name + DL_EXTENSION)
         , hosting_entity(&owner)
     {}
     // Root-hosted counterpart. Root no longer derives from Entity, so ordinary
@@ -978,7 +990,7 @@ public:
     Module(const ::std::string& modName, Root& owner)
         : name(modName)
         , library_handle(nullptr)
-        , filename(getBinDir() + name + DL_EXTENSION)
+        , filename(getBinDir() + ETCS_DL_PREFIX + name + DL_EXTENSION)
         , hosting_entity(&owner)
     {}
     // For the ONE permanent global instance per module name (loader-arena
@@ -987,7 +999,7 @@ public:
     explicit Module(const ::std::string& modName)
         : name(modName)
         , library_handle(nullptr)
-        , filename(getBinDir() + name + DL_EXTENSION)
+        , filename(getBinDir() + ETCS_DL_PREFIX + name + DL_EXTENSION)
         , hosting_entity(nullptr)
     {}
     // Defined in DynamicLoader.h. Body is now just dlclose/cleanupModule,
@@ -1008,7 +1020,7 @@ public:
     void setIdentity(const ::std::string& modName)
     {
         name     = modName;
-        filename = getBinDir() + name + DL_EXTENSION;
+        filename = getBinDir() + ETCS_DL_PREFIX + name + DL_EXTENSION;
     }
     const ::std::vector<ETCS::Buffer>& getTags()
     {
@@ -1036,7 +1048,7 @@ public:
 #ifdef ETCS_LOADER
         if (!library_handle) return nullptr;
 #ifdef _WIN32
-        return GetProcAddress(library_handle, tag.c_str());
+        return reinterpret_cast<void*>(GetProcAddress(library_handle, tag.c_str()));
 #else
         return dlsym(library_handle, tag.c_str());
 #endif

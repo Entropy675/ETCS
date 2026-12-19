@@ -43,6 +43,33 @@ struct has_ordered_pointee<P, ::std::void_t<decltype(
     : ::std::true_type {};
 template <typename P>
 inline constexpr bool has_ordered_pointee_v = has_ordered_pointee<P>::value;
+
+/*
+ * A STABLE MERGE SORT WITH EVERY INDEX CHECKED. std::stable_sort's insertion
+ * pass walks left without a bound once it has asked the relation once, trusting
+ * it to answer the same way again. The relation here reads members' live state,
+ * which can commit mid-sort; a relation that contradicts itself then yields SOME
+ * permutation of the input, never a read out of range. Left wins ties.
+ */
+template <typename Vec, typename Less>
+inline void guarded_stable_sort(Vec& v, Vec& tmp, Less less)
+{
+    const size_t n = v.size();
+    if (n < 2) return;
+    tmp.resize(n);
+    for (size_t w = 1; w < n; w *= 2)
+    {
+        for (size_t lo = 0; lo < n; lo += 2 * w)
+        {
+            const size_t mid = ::std::min(lo + w, n), hi = ::std::min(lo + 2 * w, n);
+            size_t i = lo, j = mid, k = lo;
+            while (i < mid && j < hi) tmp[k++] = less(v[j], v[i]) ? v[j++] : v[i++];
+            while (i < mid) tmp[k++] = v[i++];
+            while (j < hi)  tmp[k++] = v[j++];
+        }
+        ::std::copy(tmp.begin(), tmp.begin() + n, v.begin());
+    }
+}
 } // namespace detail
 // ── RIDListHandle ─────────────────────────────────────────────────────────────
 struct RIDListHandle {
@@ -203,18 +230,21 @@ struct RIDList {
  */
     using OrderVec = ::std::vector<RID, ArenaAllocator<RID>>;
     mutable OrderVec ordered_;
+    mutable OrderVec scratch_;      // the merge's other half, kept like ordered_
     mutable bool     ordered_stale_ = true;
 
     // Initialize the map with the singleton arena
     RIDList()
         : entities(ArenaAllocator<::std::pair<const RID, T>>(&MemoryArena::getInstance()))
-        , ordered_(ArenaAllocator<RID>(&MemoryArena::getInstance())) {}
+        , ordered_(ArenaAllocator<RID>(&MemoryArena::getInstance()))
+        , scratch_(ArenaAllocator<RID>(&MemoryArena::getInstance())) {}
     // Entity-local variant — used by Entity::addTag<T> so typed children are
     // allocated out of the owning entity's local arena instead of the global
     // singleton, and get torn down with it.
     explicit RIDList(MemoryArena& arena)
         : entities(ArenaAllocator<::std::pair<const RID, T>>(&arena))
-        , ordered_(ArenaAllocator<RID>(&arena)) {}
+        , ordered_(ArenaAllocator<RID>(&arena))
+        , scratch_(ArenaAllocator<RID>(&arena)) {}
     void insert(RID rid, T entity) {
         entities[rid] = entity;
         ordered_stale_ = true;
@@ -231,12 +261,14 @@ struct RIDList {
     /*
  * Ordered enumeration. The relation is the pointee's own operator<, so a
  * list of BoxNode* orders by what BoxNode means by less-than, and a list
- * whose pointee declares nothing gets its entries in whatever order the
- * map has -- honestly reported rather than refused, since "no defined
- * order" is the normal state for most lists here.
+ * whose pointee declares nothing gets its entries in RID order.
  *
- * stable_sort, so entries the relation calls equivalent keep the order
- * they already had instead of permuting between rebuilds for no reason.
+ * EVERY ENUMERATION STARTS FROM RID ORDER, never the map's: a hash map's
+ * walk order is the standard library's business, and libstdc++ and libc++
+ * disagree, so a native build and a browser would see siblings in different
+ * orders for the same script. RIDs are deterministic, so RID order is the
+ * program's own. The relation's sort is stable from there, so entries it
+ * calls equivalent fall in RID order too (guarded_stable_sort).
  *
  * A null stored pointer sorts first rather than being dereferenced. It
  * should not be there at all, but a comparison is the wrong place to
@@ -248,7 +280,8 @@ struct RIDList {
                 ordered_.clear();
                 ordered_.reserve(entities.size());
                 for (auto const& kv : entities) ordered_.push_back(kv.first);
-                ::std::stable_sort(ordered_.begin(), ordered_.end(),
+                ::std::sort(ordered_.begin(), ordered_.end());
+                detail::guarded_stable_sort(ordered_, scratch_,
                     [this](RID a, RID b) {
                         T ea = get_typed(a);
                         T eb = get_typed(b);
@@ -259,8 +292,15 @@ struct RIDList {
             }
             out.insert(out.end(), ordered_.begin(), ordered_.end());
         } else {
-            for (auto const& kv : entities) out.push_back(kv.first);
+            collect_by_rid(out);
         }
+    }
+    // The members in RID order (see collect_ordered): what a list with no
+    // relation, and every plain enumeration, reports.
+    void collect_by_rid(::std::vector<RID>& out) const {
+        const size_t from = out.size();
+        for (auto const& kv : entities) out.push_back(kv.first);
+        ::std::sort(out.begin() + from, out.end());
     }
     /*
  * EQUAL RANGE, NOT A FIND, and that is forced by what the relation means.
@@ -370,10 +410,7 @@ struct RIDList {
                 return static_cast<RIDList<T>*>(self)->get(r);
             };
             h.collect_rids = [](void* self, ::std::vector<RID>& out) {
-                auto* list = static_cast<RIDList<T>*>(self);
-                for (auto const& [rid, entity] : list->entities) {
-                    out.push_back(rid);
-                }
+                static_cast<RIDList<T>*>(self)->collect_by_rid(out);
             };
             h.collect_rids_ordered = [](void* self, ::std::vector<RID>& out) {
                 static_cast<RIDList<T>*>(self)->collect_ordered(out);

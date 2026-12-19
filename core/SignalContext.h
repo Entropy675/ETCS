@@ -4,7 +4,7 @@
 #include <csignal>
 #include <atomic>
 
-// Signal flags. ::std::atomic, not volatile: volatile gives no cross-thread
+// Signal flags. Atomic, not volatile: volatile gives no cross-thread
 // ordering at all, so the old form worked on x86 only by TSO accident (and
 // by the optimizer choosing not to hoist ordinary loads across the volatile
 // read, which it was always free to do). Costs nothing on x86-64 -- acquire
@@ -20,9 +20,144 @@
 // intentional and inert -- AdoptRootSignalContext repoints a module's slot
 // at the loader's instance, so a module's own copies are never read.
 
-namespace ETCS { using SignalFlag = ::std::atomic<sig_atomic_t>; }
+#include <cstdint>
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/threading.h>
+#include <cmath>
+#include <climits>
+#elif defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <climits>
+#elif defined(_WIN32)
+#include <climits>
+// WaitOnAddress / WakeByAddressAll live in Synchronization.lib (MinGW:
+// -lsynchronization), Windows 8 and later.
+#ifdef _MSC_VER
+#pragma comment(lib, "Synchronization.lib")
+#endif
+#endif
+
+namespace ETCS
+{
+/*
+ * THE CROSSING WORD. One process-wide counter: every raise bumps it, and so
+ * does every event the loader's ordering thread handles. Anything that wants
+ * to sleep until the causal state may have moved waits on it -- the watchdog
+ * first. Nothing here reads a clock; a wait ends only because the word moved.
+ *
+ * Loader-owned. A module image has its own copy of anything inline, so a
+ * module's raises would bump a word nobody waits on; RegisterCrossingWord
+ * (DynamicLoader.h) repoints the module's slot at the loader's word, the same
+ * way AdoptRootSignalContext repoints the root context.
+ *
+ * 32 bits because that is what a futex (and WaitOnAddress, as used here)
+ * waits on. Readers compare by difference, so wrap-around is harmless.
+ */
+using CrossingWord = ::std::atomic<uint32_t>;
+static_assert(CrossingWord::is_always_lock_free,
+              "the crossing word is bumped from a signal handler");
+
+inline CrossingWord*& CrossingWordSlot()
+{
+    static CrossingWord* slot = nullptr;
+    return slot;
+}
+
+inline CrossingWord& Crossings()
+{
+    CrossingWord*& slot = CrossingWordSlot();
+    if (!slot)
+    {
+        static CrossingWord instance{0};
+        slot = &instance;
+    }
+    return *slot;
+}
+
+inline void AdoptCrossingWord(CrossingWord* loader_word) { CrossingWordSlot() = loader_word; }
+
+// Wake every waiter. Async-signal-safe on Linux (one syscall); Windows calls
+// it from the console-control thread, never from a signal handler.
+inline void WakeCrossings(CrossingWord& w)
+{
+#if defined(__EMSCRIPTEN__)
+    emscripten_futex_wake(&w, INT_MAX);
+#elif defined(__linux__)
+    ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&w), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+#elif defined(_WIN32)
+    WakeByAddressAll(&w);
+#endif
+}
+
+// One crossing: bump, then wake. Release so a waiter that sees the new value
+// also sees what the bumping thread did before it (the raised flag above all).
+inline void Cross()
+{
+    CrossingWord& w = Crossings();
+    w.fetch_add(1, ::std::memory_order_release);
+    WakeCrossings(w);
+}
+
+// Block until the word differs from `seen`. No timeout: returns only when it
+// moved (or spuriously, which the caller's re-read covers). Never call from a
+// signal handler.
+inline void WaitCrossing(uint32_t seen)
+{
+    CrossingWord& w = Crossings();
+    while (w.load(::std::memory_order_acquire) == seen)
+    {
+#if defined(__EMSCRIPTEN__)
+        emscripten_futex_wait(&w, seen, INFINITY);
+#elif defined(__linux__)
+        ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&w), FUTEX_WAIT_PRIVATE, seen, nullptr, nullptr, 0);
+#elif defined(_WIN32)
+        WaitOnAddress(&w, &seen, sizeof seen, INFINITE);
+#else
+#error "WaitCrossing: no address wait on this platform"
+#endif
+    }
+}
+
+/*
+ * A SIGNAL FLAG. The atomic it always was, plus one rule: a store that RAISES
+ * (nonzero) is a crossing. Same size and layout as the bare atomic it
+ * replaces, and the same load / store / = every raise and read site already
+ * uses, so no call site changes -- including the handler's and the testers'.
+ *
+ * A clear (store of 0) is not a crossing: nothing that was waiting for a
+ * raise has anything new to see.
+ *
+ * Lock-free atomics are permitted in signal handlers ([support.signal]);
+ * the static_asserts make that precondition checked rather than assumed.
+ */
+struct SignalFlag
+{
+    ::std::atomic<sig_atomic_t> v;
+
+    constexpr SignalFlag(sig_atomic_t init = 0) noexcept : v(init) {}
+    SignalFlag(const SignalFlag&) = delete;
+    SignalFlag& operator=(const SignalFlag&) = delete;
+
+    static constexpr bool is_always_lock_free = ::std::atomic<sig_atomic_t>::is_always_lock_free;
+
+    sig_atomic_t load(::std::memory_order o = ::std::memory_order_seq_cst) const noexcept { return v.load(o); }
+
+    void store(sig_atomic_t x, ::std::memory_order o = ::std::memory_order_seq_cst) noexcept
+    {
+        v.store(x, o);
+        if (x != 0) Cross();
+    }
+
+    sig_atomic_t operator=(sig_atomic_t x) noexcept { store(x); return x; }
+    operator sig_atomic_t() const noexcept { return load(); }
+};
+}
 static_assert(ETCS::SignalFlag::is_always_lock_free,
               "signal flags must be lock-free to be async-signal-safe");
+static_assert(sizeof(ETCS::SignalFlag) == sizeof(::std::atomic<sig_atomic_t>),
+              "SignalFlag crosses the DSO boundary by pointer; keep its layout");
 
 extern "C" void global_signal_handler(int sig);
 
@@ -35,9 +170,24 @@ extern "C" inline void global_signal_handler(int sig)
     switch(sig) {
         case SIGINT:  g_sig_int .store(1, ::std::memory_order_release); break;
         case SIGTERM: g_sig_term.store(1, ::std::memory_order_release); break;
+#ifndef _WIN32
         case SIGUSR1: g_sig_usr1.store(1, ::std::memory_order_release); break;
+#endif
     }
 }
+
+#ifdef _WIN32
+// Windows has no sigaction and no SIGUSR1. What a console sends is a control
+// event, delivered on a thread of its own: Ctrl-C interrupts, and the
+// console closing (or Ctrl-Break, logoff, shutdown) terminates. Handled, so
+// the default -- ExitProcess -- does not run under the scopes.
+inline BOOL WINAPI global_console_handler(DWORD event)
+{
+    if (event == CTRL_C_EVENT) g_sig_int.store(1, ::std::memory_order_release);
+    else                       g_sig_term.store(1, ::std::memory_order_release);
+    return TRUE;
+}
+#endif
 
 // Loader scope ONLY, once, in _core_init. Modules get authority via
 // AdoptRootSignalContext instead -- see below.
@@ -60,6 +210,16 @@ extern "C" inline void global_signal_handler(int sig)
 // fixed by polling (lsh::get_char, modules/ShellProvider/Linux/LinuxTerminal.h)
 // and does not
 // need global syscall restart.
+#ifdef _WIN32
+#define WIRE_ROOT_SIGNAL_CONTEXT()                              \
+    do {                                                        \
+        ETCS::SignalContext& root = ETCS::RootSignalContext();  \
+        root.interrupt = &g_sig_int;                            \
+        root.terminate = &g_sig_term;                           \
+        root.user1     = &g_sig_usr1;                           \
+        SetConsoleCtrlHandler(global_console_handler, TRUE);    \
+    } while (0)
+#else
 #define WIRE_ROOT_SIGNAL_CONTEXT()                              \
     do {                                                        \
         ETCS::SignalContext& root = ETCS::RootSignalContext();  \
@@ -75,6 +235,7 @@ extern "C" inline void global_signal_handler(int sig)
         sigaction(SIGTERM, &sa, nullptr);                       \
         sigaction(SIGUSR1, &sa, nullptr);                       \
     } while (0)
+#endif
 
 
 namespace ETCS 

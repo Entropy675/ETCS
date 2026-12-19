@@ -56,6 +56,13 @@ struct DLInEvent
     // it just calls whatever Entity::addTag/removeTag captured here,
     // mirroring the same reasoning addTagTrampoline<T> already uses for
     // crossing that same boundary.
+    // The target BY NAME -- its RID and the conjugate key its type's list is
+    // published under -- which the handler re-resolves (etcs_tagmodify_target,
+    // DynamicLoader.h), because a RID resolution is the liveness check. The
+    // address is used directly only for a type that publishes no list: there
+    // is nothing to ask about it, so the emitter's pointer is all that is known.
+    ETCS::RID          tagmodify_rid = 0;
+    ETCS::Buffer       tagmodify_type;
     ETCS::Entity*      tagmodify_target = nullptr;
     bool               tagmodify_is_remove = false;
     // Returns whether the surface actually moved -- see Entity::tagModifyImpl.
@@ -1066,6 +1073,10 @@ public:
         bool          attachModule(const ::std::string& module_name,
                                     ETCS::LifetimeOwner entity,
                                     const ::std::string& spawn_tag);
+        // The lifetime-token election for a module root attaching to a
+        // loaded module -- attachModule's, and addTagImpl's for a child made
+        // under another module's entity. Ordering-thread only.
+        void          claimLifetime(ETCS::Module* global_mod, ETCS::LifetimeOwner entity);
         // THE Kind::RequestUnload delayed-recheck handler -- called after
         // the delay (see DLInEvent::request_unload_recheck).
         // Re-verifies lifetime_owner is still nullptr before

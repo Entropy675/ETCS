@@ -61,6 +61,7 @@
 #include <mutex>
 #include <chrono>
 #include <thread>
+#include <condition_variable>
 #include <iomanip>
 #include <cstdio>
 #include <algorithm>
@@ -82,6 +83,7 @@
 
 #include "ETCS_API.h"
 #include "Command.h"
+#include "SandboxGuard.h"   // the handles command reads its registry [2026-12-08]; core_defs includes it after Entity.h, too late for here
 
 namespace ETCS {
 
@@ -503,6 +505,11 @@ inline ::std::optional<NameBinding> lookup_live(ExecutionContext& ctx,
     return live_global(name);
 }
 
+// Defined below, beside get_ace_root and the #IMPORT machinery it was written
+// for. Declared here because substitute_name_tokens now answers the same
+// question for an ordinary statement -- see its ACE_ROOT block.
+inline ::std::string resolve_ace_root_placeholder(const ::std::string& raw_target);
+
 // substitute_name_tokens — @name becomes its RID; everything else is
 // byte-identical. The sigil is required because payloads carry paths and free
 // text that could collide with a name. An unresolved @name is left as written.
@@ -537,6 +544,47 @@ inline ::std::string substitute_name_tokens(const ::std::string& payload,
         }
         if (ch == '\'' && !in_double) { in_single = !in_single; out += ch; ++i; continue; }
         if (ch == '"'  && !in_single) { in_double = !in_double; out += ch; ++i; continue; }
+
+        /*
+ * ACE_ROOT IN AN ORDINARY STATEMENT, not only in an #IMPORT directive.
+ *
+ * A path in an argument used to be resolved by the process's WORKING
+ * DIRECTORY, which is not a property of the script and not one the script can
+ * see. `tree.MountFile(x ../../RenderProvider/scripts/x.etcs)` is correct from
+ * one directory and silently wrong from every other -- and silently is the
+ * word: MountFile refuses cleanly, the page still answers 200 from whatever
+ * else is at that URL, and the failure surfaces as a script thread dying with
+ * nothing pointing back here. `run` and `detach` never had this problem
+ * because resolve_script_path already resolves them against the SCRIPT, which
+ * is the same fix one layer down.
+ *
+ * ANCHORED AT A TOKEN START, and that is what keeps it from eating prose.
+ * Only an ACE_ROOT that begins an argument -- start of payload, or straight
+ * after a separator -- and is followed by '/' or ends the token is a path;
+ * 'my ACE_ROOT notes' and ACE_ROOTED are left exactly as written. Quoted spans
+ * are skipped like every other substitution here. There is no sigil because
+ * this one is a word rather than a name, and a word in a path position that
+ * happens to be spelled ACE_ROOT is a path.
+ *
+ * Unresolvable ('ace' not on PATH) is left verbatim rather than blanked: the
+ * callee then reports a path it cannot open, which names the problem, where an
+ * empty string would name nothing.
+ */
+        if (ch == 'A' && !in_single && !in_double
+            && payload.compare(i, 8, "ACE_ROOT") == 0
+            && (i == 0 || payload[i - 1] == ' ' || payload[i - 1] == '\t'
+                || payload[i - 1] == '(' || payload[i - 1] == ',')
+            && (i + 8 == payload.size() || payload[i + 8] == '/'))
+        {
+            size_t end = payload.find_first_of(" \t,)", i);
+            if (end == ::std::string::npos) end = payload.size();
+            const ::std::string token = payload.substr(i, end - i);
+            const ::std::string abs = resolve_ace_root_placeholder(token);
+            out += abs.empty() ? token : abs;
+            i = end;
+            continue;
+        }
+
         if (ch != '@' || in_single || in_double) { out += ch; ++i; continue; }
 
         size_t start = i + 1;
@@ -596,14 +644,42 @@ inline ::std::string peek_import_directive(const ::std::string& script_path)
     return rest.substr(s, e - s + 1);
 }
 
-// Cached for the process's lifetime -- ACE_ROOT-relative directives would
-// otherwise spawn a subprocess on every single run/detach resolution.
+/*
+ * WHERE THE TREE IS -- TOLD, THEN ASKED, AND ONLY THEN GUESSED.
+ *
+ * ETCS_ACE_ROOT is baked in at build time by the thing that actually knows:
+ * ACE generates every Makefile in the tree and is already standing in it
+ * (dev_tools/ace/ace_manifest.py, ACE_ROOT_DEFINE). That is the answer, and it
+ * costs nothing to read.
+ *
+ * THIS USED TO BE A popen("ace root") AND THAT WAS THE WRONG SHAPE. A running
+ * server would spawn a python CLI to ask the build system a question the build
+ * system had already answered at compile time -- and it answered NOTHING
+ * wherever `ace` was not on that process's PATH, which is every environment a
+ * server actually runs in: a unit file, a stripped shell, a container. The
+ * failure was silent, because an unresolvable root leaves the token verbatim
+ * and the path it lands in fails to open for what reads as an unrelated reason.
+ *
+ * The env var sits between them for the one case a build-time constant cannot
+ * cover: a tree that was MOVED after it was built, where the compiled-in path
+ * is confidently wrong. Overriding is deliberate, and stating it is the only
+ * way to do it. The subprocess stays last, for a binary built before this
+ * define existed; when it goes, this reduces to two reads.
+ *
+ * Cached for the process's lifetime -- every run/detach resolution asks.
+ */
 inline ::std::string get_ace_root()
 {
     static ::std::string cached;
     static ::std::once_flag once;
     ::std::call_once(once, []()
     {
+        if (const char* env = ::std::getenv("ACE_ROOT"); env && *env)
+        { cached = env; return; }
+#ifdef ETCS_ACE_ROOT
+        cached = ETCS_ACE_ROOT;
+        if (!cached.empty()) return;
+#endif
         FILE* pipe = popen("ace root 2>/dev/null", "r");
         if (!pipe) return;
         char buf[4096];
@@ -1071,11 +1147,23 @@ struct DetachedExecutor
     SignalFlag      local_user1{0};
     ::std::thread     thread;
     ::std::atomic<bool> finished{false};
+    // WHO STARTED IT [2026-12-08]: the detached executor whose thread created this one, or null when the main
+    // script did. A closure's MEMBERS are the executors that descend from it; a socket session is a detached
+    // executor too, so "everything in the registry" is every session in the daemon, not this script's members.
+    const DetachedExecutor* creator = nullptr;
+    ::std::atomic<bool> is_session{false};   // a control-socket session: never a member of the main script's closure
+    // The child Thread this job runs as, when its launcher was one [IWireThread::Detach]; 0 on the transitional
+    // Root path. Such a job reads the Thread's own flags, so a stop has to reach it there, by Raise.
+    ::std::atomic<uint64_t> thread_rid{0};
 
     DetachedExecutor()                                   = default;
     DetachedExecutor(const DetachedExecutor&)            = delete;
     DetachedExecutor& operator=(const DetachedExecutor&) = delete;
 };
+
+// The detached executor this thread is running, or null on the main thread [set first thing in every detached
+// thread: a `detach` job and a control-socket session].
+inline thread_local DetachedExecutor* tl_detached_self = nullptr;
 
 struct DetachedRegistry
 {
@@ -1083,16 +1171,20 @@ struct DetachedRegistry
     ::std::vector<::std::unique_ptr<DetachedExecutor>> executors_;
     ::std::atomic<uint64_t>                          next_id_{1};
 
-    DetachedExecutor* create(const ::std::string& script, SignalContext* parent_sig)
+    // `session`: a control-socket session, marked under the lock that adds it,
+    // so no closure ever counts it as one of its members, even for a moment.
+    DetachedExecutor* create(const ::std::string& script, SignalContext* parent_sig, bool session = false)
     {
         ::std::lock_guard<::std::mutex> lock(mutex_);
         auto exec = ::std::make_unique<DetachedExecutor>();
         exec->id     = next_id_.fetch_add(1, ::std::memory_order_relaxed);
         exec->script = script;
+        exec->is_session.store(session, ::std::memory_order_relaxed);
         exec->local_sig.tag       = ETCS::Buffer(("detach:" + script).c_str());
         exec->local_sig.interrupt = &exec->local_interrupt;
         exec->local_sig.terminate = &exec->local_terminate;
         exec->local_sig.user1     = &exec->local_user1;
+        exec->creator             = tl_detached_self;
 
         /*
  * ACTIVE edge: the nearest CLOSURE ROOT, or the process root when there is
@@ -1176,6 +1268,160 @@ struct DetachedRegistry
         for (auto& e : executors_)
             if (!e->finished.load(::std::memory_order_acquire)) return false;
         return true;
+    }
+
+    /*
+ * A MEMBER ENDING IS A WAKE. Every detached thread says so here as its last
+ * act, and a closure waiting on its members wakes on that and nothing else:
+ * no deadline, no sleep. A member that never ends is one that ignores its
+ * interrupt; the watchdog and causal exhaustion are what answer that, never
+ * a timer here.
+ */
+    ::std::condition_variable done_cv_;
+    void finish(DetachedExecutor* e)
+    {
+        {
+            ::std::lock_guard<::std::mutex> lock(mutex_);
+            e->finished.store(true, ::std::memory_order_release);
+        }
+        done_cv_.notify_all();
+    }
+
+    // The main script's detached members: those whose chain of creators starts
+    // on the main thread. A control session and what it detached are its own
+    // closure, not the main script's. Caller holds mutex_.
+    static bool main_member(const DetachedExecutor* e)
+    {
+        const DetachedExecutor* top = e;
+        while (top->creator) top = top->creator;
+        return !top->is_session.load(::std::memory_order_acquire);
+    }
+    bool main_members_finished_locked()
+    {
+        for (auto& e : executors_)
+            if (main_member(e.get()) && !e->finished.load(::std::memory_order_acquire)) return false;
+        return true;
+    }
+    bool main_members_finished()
+    {
+        ::std::lock_guard<::std::mutex> lock(mutex_);
+        return main_members_finished_locked();
+    }
+    void await_main_members()
+    {
+        ::std::unique_lock<::std::mutex> lock(mutex_);
+        done_cv_.wait(lock, [&] { return main_members_finished_locked(); });
+    }
+    void join_main_members()
+    {
+        ::std::vector<::std::unique_ptr<DetachedExecutor>> taken;
+        {
+            ::std::lock_guard<::std::mutex> lock(mutex_);
+            for (auto it = executors_.begin(); it != executors_.end();)
+                if (main_member(it->get())) { taken.push_back(::std::move(*it)); it = executors_.erase(it); }
+                else ++it;
+        }
+        for (auto& e : taken) if (e->thread.joinable()) e->thread.join();
+    }
+
+    /*
+ * A CLOSURE'S OWN MEMBERS [2026-12-08]. A script running in a detached thread -- a `detach` job or a control-
+ * socket session -- owns only what it detached, and what those detached in turn. Winding its closure up with the
+ * whole-registry calls above reached every OTHER session and, through the process root, the control listener:
+ * one `x.Delete()` over Lugh's socket closed and unlinked it while the daemon lived on, deaf. These ask and act
+ * on the descendants of `root` only. Caller holds no lock; joins happen outside it, since a member being joined
+ * may itself be creating.
+ */
+    static bool descends(const DetachedExecutor* e, const DetachedExecutor* root)
+    {
+        for (const DetachedExecutor* c = e->creator; c; c = c->creator) if (c == root) return true;
+        return false;
+    }
+    bool members_finished_locked(const DetachedExecutor* root)
+    {
+        for (auto& e : executors_)
+            if (descends(e.get(), root) && !e->finished.load(::std::memory_order_acquire)) return false;
+        return true;
+    }
+    bool members_finished(const DetachedExecutor* root)
+    {
+        ::std::lock_guard<::std::mutex> lock(mutex_);
+        return members_finished_locked(root);
+    }
+    void await_members(const DetachedExecutor* root)
+    {
+        ::std::unique_lock<::std::mutex> lock(mutex_);
+        done_cv_.wait(lock, [&] { return members_finished_locked(root); });
+    }
+    /*
+     * A MEMBER THAT IS A THREAD IS TOLD AS ONE. Its body reads the Thread's own flags [detach hands it
+     * Signals()], so setting local_interrupt here never reached it. It is told by Raise, which its environment
+     * pays for. A refused raise is reported, not papered over with the registry flag the body does not read:
+     * a member whose payer is gone, or has nothing ordered, is not told. Members on the transitional Root path
+     * keep the local flag, which is what they read.
+     */
+    size_t interrupt_members(const DetachedExecutor* root)
+    {
+        ::std::lock_guard<::std::mutex> lock(mutex_);
+        size_t n = 0;
+        for (auto& e : executors_)
+        {
+            if (!descends(e.get(), root)) continue;
+            const uint64_t rid = e->thread_rid.load(::std::memory_order_acquire);
+            if (!rid) { e->local_interrupt = 1; ++n; continue; }
+            ETCS::Entity* t = ETCS::resolve_entity_anywhere(rid);
+            void* tp = t ? t->getInterfacePointer(ETCS::Buffer("Threaded")) : nullptr;
+            if (tp && static_cast<ETCS::IWireThread*>(tp)->Raise(ETCS::Buffer("interrupt"))) { ++n; continue; }
+            ETCS_LOG("CommandExecutor", "detached member RID:" << rid << " ('" << e->script
+                     << "') was not told to stop: " << (tp ? "its raise was refused (skin closed, payer gone, "
+                                                             "or nothing ordered to pay with)."
+                                                           : "it no longer resolves as a thread."));
+        }
+        return n;
+    }
+    void join_members(const DetachedExecutor* root)
+    {
+        // Every member's own members are members too, so the set taken out is closed under `creator`: nothing
+        // left behind points at an executor freed here.
+        ::std::vector<::std::unique_ptr<DetachedExecutor>> taken;
+        {
+            ::std::lock_guard<::std::mutex> lock(mutex_);
+            for (auto it = executors_.begin(); it != executors_.end();)
+                if (descends(it->get(), root)) { taken.push_back(::std::move(*it)); it = executors_.erase(it); }
+                else ++it;
+        }
+        for (auto& e : taken) if (e->thread.joinable()) e->thread.join();
+    }
+
+    /*
+ * FINISHED SESSIONS ARE JOINED AND FREED [2026-12-09, measured by Lugh]. Every attach is a
+ * session with its own thread; once it returned, nothing joined it until shutdown, so each kept its stack: threads
+ * and fds stayed flat, but 60 sessions added 495 MB of address space and 2.2 MB resident [~8 MB reserved, ~36 kB
+ * touched each], and root Lugh stood at 3.8 GB VmSize after 105. The listener reaps them as it loops.
+ *
+ * JOINED, NOT ERASED [his review, Lugh]. The cost is the thread's stack, and join() alone frees
+ * it. The executor stays: a SignalContext is copied by value everywhere and is a bundle of pointers into the
+ * executor's own flags (local_interrupt/terminate/user1), so an entity, a stream pair or an edge a session started
+ * may hold them long after it returned -- erasing it would leave them pointing at freed memory. A kept executor
+ * is a few hundred bytes; the flags stay valid for the life of the process, as before.
+ *
+ * Guards: only a FINISHED session, and only one whose thread was handed over (set_thread, under this same lock --
+ * a session that finishes before set_thread runs is not taken). A taken thread is no longer joinable, so it is
+ * never taken twice. Joins happen outside the lock, as in join_members.
+ */
+    size_t reap_finished_sessions()
+    {
+        ::std::vector<::std::thread> taken;
+        {
+            ::std::lock_guard<::std::mutex> lock(mutex_);
+            for (auto& e : executors_)
+                if (e->is_session.load(::std::memory_order_acquire)
+                    && e->finished.load(::std::memory_order_acquire)
+                    && e->thread.joinable())
+                    taken.push_back(::std::move(e->thread));
+        }
+        for (auto& t : taken) t.join();
+        return taken.size();
     }
 
     static DetachedRegistry& getInstance()
@@ -1631,16 +1877,20 @@ inline ExecuteResult execute_command(const Command& cmd,
                         "producer sends."};
 
                 ETCS::Buffer prod_buf, cons_buf, config;
-                prod_buf.write((r->binding.tag + "." + c.action).c_str());
-                cons_buf.write((cons->binding.tag + "." + c.consumer_action).c_str());
-
                 ::std::string payload = ETCS::substitute_name_tokens(c.payload, ctx);
-                if (!payload.empty()) config.write(payload.c_str());
+                // Buffer::write refuses an oversize string and leaves the buffer
+                // as it was -- empty here -- so an unchecked write ran the
+                // producer with NO config rather than the one written.
+                if (!prod_buf.write((r->binding.tag + "." + c.action).c_str())
+                    || !cons_buf.write((cons->binding.tag + "." + c.consumer_action).c_str())
+                    || (!payload.empty() && !config.write(payload.c_str())))
+                    return {ExecuteStatus::Error, "stream: '" + c.receiver + "." + c.action
+                        + "' payload or action name exceeds a work buffer ("
+                        + ::std::to_string(MAX_TAG_BUFFER_SIZE - 1) + " bytes) -- refused, not truncated."};
 
                 ETCS_LOG("CommandExecutor", c.receiver << "." << c.action
                          << " -> " << c.consumer_receiver << "." << c.consumer_action
                          << (payload.empty() ? "" : " [" + payload + "]"));
-
                 try { cons->entity->call(r->entity, prod_buf, cons_buf, config, *ctx.sig); }
                 catch (const ::std::exception& ex)
                 {
@@ -1658,7 +1908,9 @@ inline ExecuteResult execute_command(const Command& cmd,
 
             // ---- ordinary action -----------------------------------------
             ETCS::Buffer act_buf;
-            act_buf.write((r->binding.tag + "." + c.action).c_str());
+            if (!act_buf.write((r->binding.tag + "." + c.action).c_str()))
+                return {ExecuteStatus::Error, "action name '" + r->binding.tag + "." + c.action
+                    + "' exceeds a work buffer -- refused."};
 
             try
             {
@@ -1668,12 +1920,16 @@ inline ExecuteResult execute_command(const Command& cmd,
                 ::std::string payload = ETCS::substitute_name_tokens(c.payload, ctx);
 
                 ETCS::Buffer payload_buf;
-                if (!payload.empty()) payload_buf.write(payload.c_str());
+                // As the stream case: an oversize payload used to arrive EMPTY,
+                // and the action ran with no arguments instead of failing.
+                if (!payload.empty() && !payload_buf.write(payload.c_str()))
+                    return {ExecuteStatus::Error, "action '" + c.action + "' on " + c.receiver
+                        + ": payload is " + ::std::to_string(payload.size()) + " bytes, a work buffer holds "
+                        + ::std::to_string(MAX_TAG_BUFFER_SIZE - 1) + " -- refused, not truncated."};
 
                 ETCS_LOG("CommandExecutor", c.receiver << "." << c.action
                          << "(" << payload << ")  [" << r->binding.module
                          << "::" << r->binding.tag << " RID:" << r->binding.rid << "]");
-
                 r->entity->call(act_buf, payload_buf, *ctx.sig);
                 ETCS_LOG("CommandExecutor", "[workFunc]: " << payload_buf);
             }
@@ -1752,6 +2008,7 @@ inline ExecuteResult execute_command(const Command& cmd,
             }
 
             DetachedExecutor* exec = DetachedRegistry::getInstance().create(c.script, ctx.sig);
+            if (child_entity) exec->thread_rid.store(child_entity->getRID(), ::std::memory_order_release);
             uint64_t exec_id = exec->id;
             ETCS_LOG("CommandExecutor", "detach: launching " << script_path
                      << " [id:" << exec_id << "]");
@@ -1793,6 +2050,48 @@ inline ExecuteResult execute_command(const Command& cmd,
                               ::std::istreambuf_iterator<char>());
             }
 
+            /*
+ * AND IT PARSES HERE TOO, for the same reason it READS here.
+ *
+ * The child would find this by itself a moment later and refuse correctly --
+ * onto a thread nobody is waiting on, which is the failure the paragraph above
+ * already rejected for "could not open". The launching script carries on as
+ * though the detach took, and what it goes on to do usually depends on it: a
+ * page whose frame pump is a detached script gets a BLACK CANVAS and a runtime
+ * that is otherwise working perfectly, with nothing at the call site connecting
+ * the two.
+ *
+ * The source is already in hand on this thread. Parsing it costs one pass over
+ * text that is about to be parsed anyway, and turns a silent thread death into
+ * the ordinary refusal any other bad statement gets.
+ *
+ * ONLY SYNTAX. Whether the script's `requires` are satisfiable is the CHILD's
+ * question -- it depends on what exists when the child runs, not on what
+ * exists now, and answering it here would refuse a detach that would have
+ * worked. A line that is not a line is true whenever it is asked.
+ */
+            {
+                ::std::istringstream probe(source);
+                ::std::vector<ScriptLine> plines;
+                read_script(probe, plines);
+                ::std::string bad;
+                size_t n = 0;
+                for (const auto& sl : plines)
+                    if (::std::holds_alternative<CmdError>(sl.cmd))
+                    {
+                        if (++n <= 3)
+                            bad += "\n  line " + ::std::to_string(sl.number) + ": "
+                                 + ::std::get<CmdError>(sl.cmd).message;
+                    }
+                if (n)
+                    return {ExecuteStatus::Error,
+                            "detach: '" + script_path + "' is not a script -- "
+                            + ::std::to_string(n) + " line(s) did not parse."
+                            + bad + (n > 3 ? "\n  ..." : "")
+                            + "\n  Nothing was launched. If this path is served rather "
+                              "than local, what arrived is probably not the file."};
+            }
+
             // Deliberately NOT capturing ctx.root_entity for the child. The
             // old version handed the parent's Root straight to the child --
             // meaning every detached script sharing one parent fought over
@@ -1802,10 +2101,30 @@ inline ExecuteResult execute_command(const Command& cmd,
             // shared root and the others got nothing. Each detached thread
             // now constructs its OWN fresh Root, and binds "root" to THAT
             // Root's RID.
-            ::std::thread child_thread([script_path, child_names, exec,
+            /*
+ * THE ONE PLACE A FAILED DETACH CAN STILL BE ANSWERED TO THE CALLER.
+ *
+ * ::std::thread throws when the platform refuses, and this was unguarded -- so
+ * a detach that could not get a thread unwound out of the executor instead of
+ * failing the statement. The launching script then has no result to read and
+ * carries on as though the job were running, which for a frame pump means a
+ * black page and a runtime that is otherwise working perfectly.
+ *
+ * WHAT THIS CANNOT CATCH, said here so the next reader does not trust it too
+ * far: under emscripten the thread is a Worker, and a Worker that dies while
+ * re-instantiating the open dynamic libraries does so ASYNCHRONOUSLY -- this
+ * constructor has already returned by then. That failure surfaces in the page
+ * as `worker sent an error!` and cannot be reached from C++ at all. What is
+ * caught here is the synchronous refusal: no thread was created.
+ */
+            ::std::thread child_thread;
+            try
+            {
+            child_thread = ::std::thread([script_path, child_names, exec,
                                       child_entity, child_sig,
                                       source = ::std::move(source)]() mutable
             {
+                tl_detached_self = exec;
                 ::std::istringstream in(::std::move(source));
                 // The child Thread entity is this job's root when there is
                 // one: everything the script spawns is then owned by the job
@@ -1838,9 +2157,27 @@ inline ExecuteResult execute_command(const Command& cmd,
                     if (ETCS::resolve_bound_entity(b)) child_ctx.own(b.rid);
  
                 run_script(in, script_path, child_ctx);
-                exec->finished.store(true, ::std::memory_order_release);
+                DetachedRegistry::getInstance().finish(exec);
             });
- 
+            }
+            catch (const ::std::exception& e)
+            {
+                // Marked finished so nothing waits on a job that never began --
+                // wait_for_environment_drain counts these, and a registry entry
+                // with no thread behind it would hold the runtime open forever.
+                DetachedRegistry::getInstance().finish(exec);
+                return {ExecuteStatus::Error,
+                        "detach: no thread for '" + script_path + "' -- "
+                        + e.what() + ". Nothing was launched, so whatever this "
+                        "script was going to do is not happening: a frame pump "
+                        "detached this way is the difference between a drawn page "
+                        "and a black one. Under emscripten a thread is a Worker "
+                        "and each one re-instantiates every open dynamic library, "
+                        "so this is usually browser memory rather than the wasm "
+                        "heap -- see ThreadPool::start_workers on which numbers "
+                        "move it."};
+            }
+
             DetachedRegistry::getInstance().set_thread(exec, ::std::move(child_thread));
 #endif
             return {ExecuteStatus::Ok, ""};
@@ -2155,13 +2492,19 @@ inline bool run_script(::std::istream& in,
  * protecting.
  *
  * Winding up is likewise conditional on there being members to wind up, and
- * bounded when there are -- a timeout is a warning rather than a hang: a
- * detached member that ignores its interrupt is a bug in that member, and
- * turning it into a deadlock here would hide it behind the wrong symptom.
+ * waits on each member's end as a wake (DetachedRegistry::finish), with no
+ * deadline: a detached member that ignores its interrupt is a bug in that
+ * member, answered by the watchdog and by causal exhaustion, never by a timer
+ * here that would let this script delete what the member still holds.
  */
         if (ctx.is_root && !closure_ended)
         {
-            const bool detached = !DetachedRegistry::getInstance().all_finished();
+            // Inside a detached thread [a socket session, a `detach` job] the closure is THIS thread's: only what it
+            // detached counts, and only that is wound up [2026-12-08: the whole registry included every other
+            // session, and the root interrupt reached the control listener].
+            DetachedExecutor* const self_exec = tl_detached_self;
+            DetachedRegistry& reg = DetachedRegistry::getInstance();
+            const bool detached = self_exec ? !reg.members_finished(self_exec) : !reg.main_members_finished();
 
             const char* why = nullptr;
             bool signalled = false;
@@ -2186,25 +2529,25 @@ inline bool run_script(::std::istream& in,
                 // A dissolved closure has not signalled anyone yet -- say so
                 // through the same authority a signalled one used, so the
                 // members stop for the same reason and by the same means.
-                if (detached)
+                if (detached && self_exec)
+                {
+                    // Tell this closure's members directly, by their own flags: never the root, which every
+                    // other session and the listener answer to. A signalled session already reaches its members
+                    // through their own parent chains.
+                    if (dissolved) reg.interrupt_members(self_exec);
+                    reg.await_members(self_exec);
+                    reg.join_members(self_exec);
+                }
+                else if (detached)
                 {
                     if (dissolved && ctx.sig && !ctx.sig->raiseClosureInterrupt())
                         exec_warn(src, "closure has no interrupt authority on its active chain -- "
                                        "its detached members cannot be told to stop.");
 
-                    const auto deadline = ::std::chrono::steady_clock::now() + ::std::chrono::seconds(5);
-                    while (!DetachedRegistry::getInstance().all_finished())
-                    {
-                        if (::std::chrono::steady_clock::now() > deadline)
-                        {
-                            exec_warn(src, "closure drain timed out after 5s -- a detached member is "
-                                           "not observing its interrupt. Continuing, but anything this "
-                                           "script deletes below may still be referenced by it.");
-                            break;
-                        }
-                        ::std::this_thread::sleep_for(::std::chrono::milliseconds(2));
-                    }
-                    DetachedRegistry::getInstance().join_all();
+                    // The main script's own members only: a control session is
+                    // never one, so a live session cannot hold this wait open.
+                    reg.await_main_members();
+                    reg.join_main_members();
                 }
 
                 /*
@@ -2326,7 +2669,7 @@ inline void run_control_session(int fd, SignalContext& session_ctx)
     if (!g_session_navigator)
     {
         const char* msg = "No navigator in this build -- closing.\n";
-        ::send(fd, msg, ::std::strlen(msg), 0);
+        ::send(fd, msg, ::std::strlen(msg), MSG_NOSIGNAL);
         ::close(fd);
         return;
     }
@@ -2395,24 +2738,41 @@ inline void run_control_listener(const ::std::string& path, SignalContext& sig)
     uint64_t session_no = 0;
     while (!(sig.isInterrupted() || sig.isTerminated()))
     {
+        // finished sessions are joined here, once per pass [reap_finished_sessions says why]
+        DetachedRegistry::getInstance().reap_finished_sessions();
+        // Read before accept(), so a handle released between a failed accept
+        // and the wait below still wakes it.
+        const uint64_t released_seen = ETCS::SandboxRegistry::get().releases();
         int cfd = ::accept(lfd, nullptr, nullptr);
         if (cfd < 0)
         {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+            // OUT OF DESCRIPTORS IS A STATE, NOT AN END [2026-12-08: Lugh hit EMFILE, broke here, and closed and
+            // unlinked its control socket while the daemon lived on -- unreachable]. Keep the socket and wait for
+            // a handle to come back: the next close anywhere in the process wakes this (SandboxRegistry), a
+            // session's own close among them. Said once per run of failures.
+            if (errno == EMFILE || errno == ENFILE)
+            {
+                ::std::cerr << "[CommandExecutor] control listener: accept() failed: " << ::std::strerror(errno)
+                          << " -- holding the socket, waiting for a handle to be released\n";
+                ETCS::SandboxRegistry::get().await_release_after(released_seen);
+                continue;
+            }
             ::std::cerr << "[CommandExecutor] control listener: accept() failed: "
                       << ::std::strerror(errno) << "\n";
             break;
         }
  
         const ::std::string label = "socket:" + path + "#" + ::std::to_string(++session_no);
-        DetachedExecutor* exec = DetachedRegistry::getInstance().create(label, &sig);
+        DetachedExecutor* exec = DetachedRegistry::getInstance().create(label, &sig, /*session=*/true);
         ETCS_LOG("CommandExecutor", "control listener: session opened ["
                  << exec->id << "] " << label);
  
         ::std::thread session_thread([cfd, exec]()
         {
+            tl_detached_self = exec;
             run_control_session(cfd, exec->local_sig);
-            exec->finished.store(true, ::std::memory_order_release);
+            DetachedRegistry::getInstance().finish(exec);
         });
         DetachedRegistry::getInstance().set_thread(exec, ::std::move(session_thread));
     }
@@ -2561,6 +2921,121 @@ inline bool& color_enabled()
 // prompt in, line out. Returns false when the source is finished (peer
 // closed, signal raised, stdin gone) -- every loop treats that as "leave".
 using ReplLineSource = ::std::function<bool(const ::std::string& prompt, ::std::string& out)>;
+
+/*
+ * ═══ THE MENU, AS DATA ═══════════════════════════════════════════════════
+ *
+ * Every prompt the navigator puts up is a choice from a list it just printed:
+ * modules, tags, instances, actions, and a few words (back, spawn, kill). The
+ * text is for a terminal; a page with a finger on it wants the same choice as
+ * buttons, and a button has to know what to send. So each loop publishes what
+ * it printed, once, as the menu it is about to take an answer to -- the line
+ * each entry stands for, what kind of thing it is, and whether it wants more
+ * words after it (a payload, a name) -- and the page reads it
+ * (etcs_web_shell_menu, loaders/etcs.cc) and draws it however it likes.
+ *
+ * DATA BESIDE THE TEXT, NOT INSTEAD OF IT. The transcript is unchanged; a page
+ * that never asks sees exactly what it saw. And the answer goes back down the
+ * one line path there is (etcs_web_shell_push_line), so a button and a typed
+ * line are the same thing to every loop below -- nothing here knows which.
+ *
+ * The serial moves on every publish, so a page can tell "a new menu" from
+ * "the same menu, read again" without comparing text.
+ */
+struct ReplMenuItem
+{
+    ::std::string send;    // the line this entry stands for, as the prompt would take it
+    ::std::string label;   // what to show
+    ::std::string kind;    // module dir script tag instance action child scope command
+    bool          args = false;   // wants words after `send`: a payload, a name
+    ::std::string hint;    // what those words are, when it does
+};
+
+struct ReplMenu
+{
+    ::std::mutex  mu;
+    uint64_t      serial = 0;
+    ::std::string json;
+};
+inline ReplMenu& repl_menu() { static ReplMenu m; return m; }
+
+inline ::std::string repl_json_escape(const ::std::string& s)
+{
+    ::std::string o;
+    o.reserve(s.size() + 8);
+    for (unsigned char c : s)
+    {
+        switch (c)
+        {
+        case '"':  o += "\\\""; break;
+        case '\\': o += "\\\\"; break;
+        case '\n': o += "\\n"; break;
+        case '\r': o += "\\r"; break;
+        case '\t': o += "\\t"; break;
+        default:
+            if (c < 0x20) { char b[8]; ::std::snprintf(b, sizeof(b), "\\u%04x", c); o += b; }
+            else o += static_cast<char>(c);
+        }
+    }
+    return o;
+}
+
+inline void repl_menu_publish(const ::std::string& prompt, const ::std::string& title,
+                              const ::std::vector<ReplMenuItem>& items)
+{
+    ReplMenu& m = repl_menu();
+    ::std::lock_guard<::std::mutex> lock(m.mu);
+    ::std::string j = "{\"serial\":" + ::std::to_string(++m.serial)
+                    + ",\"prompt\":\"" + repl_json_escape(prompt) + "\""
+                    + ",\"title\":\"" + repl_json_escape(title) + "\"";
+    j += ",\"items\":[";
+    for (size_t i = 0; i < items.size(); ++i)
+    {
+        const ReplMenuItem& it = items[i];
+        if (i) j += ",";
+        j += "{\"send\":\"" + repl_json_escape(it.send) + "\",\"label\":\"" + repl_json_escape(it.label)
+           + "\",\"kind\":\"" + repl_json_escape(it.kind) + "\",\"args\":" + (it.args ? "true" : "false")
+           + ",\"hint\":\"" + repl_json_escape(it.hint) + "\"}";
+    }
+    j += "]}";
+    m.json.swap(j);
+}
+
+// The current menu, copied out: what a page polls. Empty until the first prompt.
+inline ::std::string repl_menu_json()
+{
+    ReplMenu& m = repl_menu();
+    ::std::lock_guard<::std::mutex> lock(m.mu);
+    return m.json;
+}
+
+/*
+ * A NOTICE, for a page that has somewhere to show one: above the ETCS loading
+ * mark while it is up (the pages' boot throbber). The same text always goes to
+ * the terminal, in colour; this is the second channel, polled like the menu
+ * (etcs_web_notice), and a page with no mark up shows nothing more.
+ */
+struct ReplNotice
+{
+    ::std::mutex  mu;
+    uint64_t      serial = 0;
+    ::std::string json;
+};
+inline ReplNotice& repl_notice() { static ReplNotice n; return n; }
+
+inline void repl_notice_publish(const ::std::string& text)
+{
+    ReplNotice& n = repl_notice();
+    ::std::lock_guard<::std::mutex> lock(n.mu);
+    n.json = "{\"serial\":" + ::std::to_string(++n.serial) + ",\"text\":\"" + repl_json_escape(text) + "\"}";
+}
+
+inline ::std::string repl_notice_json()
+{
+    ReplNotice& n = repl_notice();
+    ::std::lock_guard<::std::mutex> lock(n.mu);
+    return n.json;
+}
 
 // Output helpers. ETCS_LOG already follows ETCS::log_sink; these are for the
 // handful of places that wrote to cout/cerr directly, which under a session
@@ -2991,7 +3466,8 @@ inline ETCS::ExecutionContext repl_nav_context(const ::std::string& mod_name,
     return ctx;
 }
 
-inline void repl_shell_print_dir(::std::vector<::std::string>& mods)
+inline void repl_shell_print_dir(::std::vector<::std::string>& mods,
+                                 ::std::vector<ReplMenuItem>* menu = nullptr)
 {
     mods.clear();
     ETCS_SHELL("Navigator", "\n" << COLOR_DIR << "[ " << fs::current_path().string()
@@ -3002,17 +3478,23 @@ inline void repl_shell_print_dir(::std::vector<::std::string>& mods)
         {
             ETCS_SHELL("Navigator", COLOR_DIR << "  [DIR] "
                      << entry.path().filename().string() << COLOR_RESET);
+            if (menu) menu->push_back({"cd " + entry.path().filename().string(),
+                                       entry.path().filename().string() + "/", "dir", false, ""});
         }
         else if (repl_is_module(entry))
         {
             ETCS_SHELL("Navigator", COLOR_LIB << "  [" << mods.size() << "] "
                      << entry.path().stem().string() << COLOR_RESET);
+            if (menu) menu->push_back({::std::to_string(mods.size()), entry.path().stem().string(),
+                                       "module", false, ""});
             mods.push_back(entry.path().stem().string());
         }
         else if (entry.path().extension() == ".etcs")
         {
             ETCS_SHELL("Navigator", COLOR_EXEC << "  [ETCS] "
                      << entry.path().filename().string() << COLOR_RESET);
+            if (menu) menu->push_back({entry.path().filename().string(),
+                                       entry.path().filename().string(), "script", false, ""});
         }
         else
         {
@@ -3032,7 +3514,8 @@ inline void repl_shell_print_dir(::std::vector<::std::string>& mods)
 //
 // Appends onto the same all_mods vector repl_shell_print_dir filled, so
 // numeric selection keeps working unchanged.
-inline void repl_shell_print_live_modules(::std::vector<::std::string>& all_mods)
+inline void repl_shell_print_live_modules(::std::vector<::std::string>& all_mods,
+                                          ::std::vector<ReplMenuItem>* menu = nullptr)
 {
     ::std::unordered_set<::std::string> already(all_mods.begin(), all_mods.end());
     ::std::vector<::std::string> live_only;
@@ -3053,8 +3536,25 @@ inline void repl_shell_print_live_modules(::std::vector<::std::string>& all_mods
     {
         ETCS_SHELL("Navigator", COLOR_LIB << "  [" << all_mods.size() + i << "] "
                  << live_only[i] << COLOR_RESET);
+        if (menu) menu->push_back({::std::to_string(all_mods.size() + i), live_only[i] + " (live)",
+                                   "module", false, ""});
     }
     for (auto& m : live_only) all_mods.push_back(::std::move(m));
+}
+
+// `cd` in the navigator, for hands that type it in every other terminal.
+// Below Root, `cd ..` (or `cd..`) is `back`, and `cd <name>` is choosing
+// <name>, exactly as typing it bare does; `back` itself still works. Root's
+// own `cd` moves the working directory and is handled where Root reads.
+inline void repl_nav_cd(::std::string& input)
+{
+    if (input == "cd .." || input == "cd..") { input = "back"; return; }
+    if (input.rfind("cd ", 0) == 0)
+    {
+        size_t a = input.find_first_not_of(" \t", 3);
+        size_t b = input.find_last_not_of(" \t");
+        if (a != ::std::string::npos) input = input.substr(a, b - a + 1);
+    }
 }
 
 // ── Action loop ─────────────────────────────────────────────────────────────
@@ -3339,8 +3839,33 @@ inline void repl_shell_action_loop(ETCS::Entity* e, ETCS::Root& nav_root,
                 "  [s<n>] Interrupt by position   [kill <label> [index]] Interrupt directly");
         }
 
+        {
+            ::std::vector<ReplMenuItem> menu;
+            for (size_t i = 0; i < action_list.size(); ++i)
+            {
+                const auto& [action_name, work] = action_list[i];
+                // A payload is optional, so the page asks for one and takes
+                // none: every action here is a work function, and which ones
+                // read their data is not written anywhere a menu could read.
+                menu.push_back({::std::to_string(i), action_name.toString() + (work.isStream ? "  [stream]" : ""),
+                                "action", true, "payload"});
+            }
+            if (parent_rid)
+                menu.push_back({"up", "up: " + parent_mod + "::" + parent_tag, "command", false, ""});
+            for (size_t i = 0; i < children.size(); ++i)
+                menu.push_back({"c" + ::std::to_string(i), children[i].first.toString()
+                                + " RID:" + ::std::to_string(children[i].second), "child", false, ""});
+            for (size_t i = 0; i < scopes.size(); ++i)
+                menu.push_back({"s" + ::std::to_string(i), "stop " + scopes[i].label + " "
+                                + ::std::to_string(scopes[i].index), "scope", false, ""});
+            menu.push_back({"kill", "kill", "command", true, "label [index]"});
+            menu.push_back({"back", "back", "command", false, ""});
+            repl_menu_publish(tag_name + " Act> ", tag_name + " RID:" + ::std::to_string(target_rid), menu);
+        }
+
         ::std::string a_in;
         if (!in(tag_name + " Act> ", a_in)) break;
+        repl_nav_cd(a_in);
         if (a_in == "back")                   { break; }
         if (a_in == "exit" || a_in == "quit") { return; }
         if (sig.isInterrupted() || sig.isTerminated()) break;
@@ -3609,9 +4134,25 @@ inline void repl_shell_instance_loop(const ::std::string& mod_name, const ::std:
         ETCS_SHELL("Navigator",
             "  [n] Select   [spawn <name>] Create and name   [log file|term] This module"
             "   [back] Return");
+        {
+            ::std::vector<ReplMenuItem> menu;
+            auto named_here = repl_live_globals_for_module(mod_name);
+            for (size_t i = 0; i < live_rids.size(); ++i)
+            {
+                ::std::string label = "RID:" + ::std::to_string(live_rids[i]);
+                for (auto& [name, b] : named_here)
+                    if (b.tag == tag_name && b.rid == live_rids[i]) { label = name + "  " + label; break; }
+                menu.push_back({::std::to_string(i), label, "instance", false, ""});
+            }
+            menu.push_back({"spawn", "spawn", "command", true, "name"});
+            menu.push_back({"log", "log", "command", true, "file | term"});
+            menu.push_back({"back", "back", "command", false, ""});
+            repl_menu_publish(tag_name + " Inst> ", "Live " + tag_name + " in " + mod_name, menu);
+        }
 
         ::std::string i_in;
         if (!in(tag_name + " Inst> ", i_in)) break;
+        repl_nav_cd(i_in);
         if (i_in == "back")                   { break; }
         if (i_in == "exit" || i_in == "quit") { return; }
 
@@ -3762,9 +4303,20 @@ inline void repl_shell_tag_loop(const ::std::string& mod_name, ETCS::Root& nav_r
 
         ETCS_SHELL("Navigator",
             "  [back] Return   [detach] Detach   [log file|term] This module   [exit] Quit");
+        {
+            ::std::vector<ReplMenuItem> menu;
+            for (size_t i = 0; i < tags.size(); ++i)
+                menu.push_back({::std::to_string(i), tags[i].toString(), "tag", false, ""});
+            menu.push_back({"back", "back", "command", false, ""});
+            menu.push_back({"detach", "detach", "command", false, ""});
+            menu.push_back({"log", "log", "command", true, "file | term"});
+            menu.push_back({"exit", "exit", "command", false, ""});
+            repl_menu_publish(mod_name + " Tag> ", "Tags in " + mod_name, menu);
+        }
 
         ::std::string t_in;
         if (!in(mod_name + " Tag> ", t_in)) break;
+        repl_nav_cd(t_in);
         if (t_in.empty()) continue;
 
         // Standing in a module, `log file` means THIS module -- which is the
@@ -3819,15 +4371,29 @@ inline void repl_shell_loop_with(ETCS::SignalContext& sig, ReplLineSource& in)
     while (!(sig.isInterrupted() || sig.isTerminated()))
     {
         ::std::vector<::std::string> available_mods;
-        repl_shell_print_dir(available_mods);
-        repl_shell_print_live_modules(available_mods);
+        ::std::vector<ReplMenuItem> menu;
+        repl_shell_print_dir(available_mods, &menu);
+        repl_shell_print_live_modules(available_mods, &menu);
         ETCS_SHELL("Navigator", "--------------------------------------------------------");
+        menu.push_back({"jobs", "jobs", "command", false, ""});
+        menu.push_back({"handles", "handles", "command", false, ""});
+        menu.push_back({"cd", "cd", "command", true, "path"});
+        menu.push_back({"exit", "exit", "command", false, ""});
+        repl_menu_publish("Root> ", fs::current_path().string(), menu);
 
         ::std::string mod_input;
         if (!in("Root> ", mod_input)) break;
         if (mod_input == "exit" || mod_input == "quit") break;
         if (mod_input.empty()) continue;
 
+        // Bare `cd` and `cd ~` go home; `cd ~/x` is under it, as in a shell.
+        if (mod_input == "cd" || mod_input == "cd ~" || mod_input.rfind("cd ~/", 0) == 0)
+        {
+            const char* home = ::std::getenv("HOME");
+            ::std::string dest = home ? home : "/";
+            if (mod_input.size() > 5) dest += mod_input.substr(4);
+            mod_input = "cd " + dest;
+        }
         if (mod_input.substr(0, 3) == "cd ")
         {
             try { fs::current_path(mod_input.substr(3)); }
@@ -3837,6 +4403,22 @@ inline void repl_shell_loop_with(ETCS::SignalContext& sig, ReplLineSource& in)
         }
 
         if (repl_handle_log(mod_input, "")) continue;
+
+        // handles: the runtime's own open handles, grouped by kind and origin [2026-12-08: Lugh ran out of
+        // descriptors and nothing could say which]. A control operation, like jobs -- not a script line.
+        if (mod_input == "handles")
+        {
+            const ::std::string snap = ETCS::SandboxRegistry::get().snapshot();
+            ETCS_SHELL("Navigator", COLOR_DIR << "--- Open handles ---" << COLOR_RESET);
+            size_t a = 0;
+            while (a < snap.size())
+            {
+                size_t b = snap.find('\n', a); if (b == ::std::string::npos) b = snap.size();
+                ETCS_SHELL("Navigator", snap.substr(a, b - a));
+                a = b + 1;
+            }
+            continue;
+        }
 
         if (mod_input == "jobs")
         {
@@ -4189,18 +4771,11 @@ inline void repl_session_navigator(int fd, ETCS::SignalContext& sig)
 inline void shell_startup()
 {
 #ifdef __linux__
-    // A write to a socket whose peer has gone must be an ERROR, not a death.
-    // Default SIGPIPE disposition terminates the process, which for a server
-    // means any client hanging up mid-write takes the runtime with it -- a
-    // debug session closed at the wrong instant, a dropped connection, a pane
-    // killed. Every send_all in this codebase already ends with
-    // `if (n <= 0) return false;`, written to unwind exactly this case; the
-    // signal was killing us before that line could run.
-    //
-    // Process-wide rather than per-socket because it is process-wide policy:
-    // there is no write in a network runtime for which "peer vanished" should
-    // mean "abort". io_uring sends already report -EPIPE rather than raising.
-    ::signal(SIGPIPE, SIG_IGN);
+    // No process-wide SIGPIPE policy. A write to a peer that has gone is an
+    // ERROR at the write itself, never a death: every MirrorBuffer pair writes
+    // through fdio::write (SIGPIPE blocked for that write only), the control
+    // session and the ThreadPool sends use MSG_NOSIGNAL, and io_uring sends
+    // report -EPIPE. The host keeps whatever disposition it set.
 
     // Installed here rather than at static-init: main() calls this before
     // anything can accept a session, and an explicit assignment beats ordering
@@ -4325,7 +4900,15 @@ inline int drive_main_loop_then_exit(ETCS::SignalContext& ctx, int code,
              << (void*)shell);
 
 #ifdef ETCS_REPL_SHELL
+    // ONE LOADER, BOTH FLAGS [batch item 10, 2026-12-10; failure mode 20: the interactive build ignored
+    // --listen, so a prompt-and-socket loader did not exist and testers could not run as deployed]. With a socket,
+    // the control listener serves on its own thread beside the prompt, as the daemon build serves it alone.
+  #ifdef __linux__
+    if (!control_socket.empty())
+        ::std::thread([path = control_socket, &ctx]() { ETCS::run_control_listener(path, ctx); }).detach();
+  #else
     (void)control_socket;
+  #endif
     if (shell)
     {
         ETCS::Buffer none;

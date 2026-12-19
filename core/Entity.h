@@ -23,6 +23,8 @@
 #include <iostream>
 #include <vector>
 #include <mutex>   // resolvePairModuleMask's cache
+#include <condition_variable>   // awaitQuiesced: woken by the last releaseHold
+#include <shared_mutex>   // the remote wire: calls through it vs. clearing it
 #include <thread>  // the loader stream pair waits out its producer body
 #include <chrono>
 #include <string>
@@ -215,6 +217,13 @@ private:
     // why neither alone is enough.
     ::std::atomic<int>                    lifetime_holds_{ 0 };
     ::std::atomic<bool>                   retiring_{ false };
+    // The pair for the two waits a teardown makes on this entity: its last
+    // lifetime hold (awaitQuiesced) and its last live scope
+    // (awaitScopesDrained). On the entity, not a function-local static: with
+    // -fvisibility=hidden each module .so would get its own static, and a
+    // hold released in a module would wake a gate the loader isn't on.
+    ::std::mutex                          gate_mu_;
+    ::std::condition_variable             gate_cv_;
     /*
  * ---------------------------------------------------------------------
  * owning_arena_ - the arena this entity's OWN outer object and its
@@ -261,8 +270,10 @@ private:
  * inside its parent's arena, so evoking the parent's arena tree
  * reaches everything in one place.
  *
- * It is ALSO independently resettable at any time via getArena().reset(),
- * which only touches this entity's own chunks.
+ * It is NOT resettable on its own: tags, flags_, interface_pointers_ and
+ * typed_children_ all allocate from it, so a reset would free this
+ * entity's own maps under it. The constructor marks it owned and
+ * MemoryArena::reset refuses an owned arena; it ends with the entity.
  *
  * Must be declared before tags/flags_/typed_children_ below - member
  * init order follows declaration order, and all three allocate out of
@@ -379,6 +390,11 @@ private:
  */
     ETCS::Buffer source_module_;
     ETCS::Buffer source_tag;
+    // See setRemoteWire. A call through the wire holds remote_mu_ shared;
+    // clearing the wire takes it exclusive, so it returns only once every
+    // call already through has finished. Mutable: a const read may call through.
+    ::std::atomic<ETCS::IWireRemote*> remote_wire_{nullptr};
+    mutable ::std::shared_mutex       remote_mu_;
     /*
  * Set true as the FIRST action inside ~Entity(). A no-op operator
  * delete (the child case, below) means the object's own bytes are
@@ -437,6 +453,10 @@ private:
  */
     Entity* parent_     = nullptr;
     RID     parent_rid_ = 0;
+    // A root of its own module's arena though it has a parent: made by
+    // addTag<T> under another module's entity (crossesModule). Election-
+    // visible for that module's lifetime token, as a global-scope entity is.
+    bool    module_root_ = false;
     /*
  * Set by addTagTrampoline<T>() (via AddTagEvent, on the loader's
  * ordering thread) iff T's type-provider module registered a
@@ -537,7 +557,7 @@ public:
         , flags_(ArenaAllocator<::std::pair<const ETCS::Buffer, bool>>(local_arena_))
         , interface_pointers_(ArenaAllocator<::std::pair<const ETCS::Buffer, void*>>(local_arena_))
         , typed_children_(ArenaAllocator<::std::pair<const ETCS::Buffer, RIDListHandle>>(local_arena_))
-    {}
+    { local_arena_->markOwned(); }
     /*
  * -----------------------------------------------------------------------
  * ~Entity() - pure, ordinary cleanup now. Both the child-reparenting
@@ -600,6 +620,32 @@ public:
         {
             ::std::lock_guard<::std::mutex> lock(m_tagMutex);
             scope_.interruptAll();
+            /*
+ * A CHILD THAT OUTLIVES ITS PARENT LETS GO OF IT HERE. A cascade has
+ * already destroyed this entity's children, and a reparent has already
+ * moved the ones it could, so whatever is still listed outlives this
+ * entity: a module root made under it from another module (its record
+ * is in its own module's arena), or a child reparentChildrenTo could not
+ * migrate (no make_in). Both kept parent_ and their provider pointing
+ * into this shell, which reclaimEntity is about to zero and hand to the
+ * next allocation of this type -- and their own ~Entity would call
+ * parent_->removeTypedChild on it. parent_ is the one strong pointer in
+ * the tree (a RID is weak and re-resolves); this is where it is cut.
+ * See SignalContext::provider: every path that reclaims an entity must
+ * repoint its children's providers first.
+ */
+            for (auto& [tag, handle] : typed_children_)
+            {
+                ::std::vector<ETCS::RID> rids;
+                handle.invoke_collect_rids(rids);
+                for (ETCS::RID r : rids)
+                    if (Entity* child = handle.invoke_get(r); child && child->parent_ == this)
+                    {
+                        child->parent_     = nullptr;
+                        child->parent_rid_ = 0;
+                        child->ctx_.setProvider(nullptr);
+                    }
+            }
         }
         destructed_ = true;
         /*
@@ -682,8 +728,55 @@ public:
  * informational.
  */
     bool isDestructed() const { return destructed_; }
+    // Election-visible for its module's lifetime token: global scope, or a
+    // module root under another module's entity (module_root_).
+    bool isModuleRoot() const { return parent_ == nullptr || module_root_; }
+    // Would a child this binary makes under this entity cross into another
+    // module? Only a module knows its own name; the loader makes no types.
+    bool crossesModule() const
+    {
+#if defined(ETCS_LOADER)
+        return false;
+#else
+        return source_module_.written && !(source_module_ == ETCS::Buffer(ETCS_MODULE_NAME));
+#endif
+    }
     const ETCS::Buffer& getSourceModule() const { return source_module_; }
     const ETCS::Buffer& getSourceTag()    const { return source_tag; }
+    /*
+ * A SURFACE OF A REMOTE: this entity is a local instance of a type whose real
+ * node lives in another runtime, and its Remote child is the wire to it. Set
+ * and cleared only by that child. While set, every verb addressed to this
+ * entity's own tag runs on the far node instead (call()).
+ *
+ * Clearing blocks on remote_mu_ until the calls already through the wire have
+ * returned, so a verb in flight never lands on a child that is gone. No wait
+ * loop: the last call out releases the lock the clear is waiting on.
+ */
+    void setRemoteWire(ETCS::IWireRemote* w)
+    {
+        ::std::unique_lock<::std::shared_mutex> lock(remote_mu_);
+        remote_wire_.store(w, ::std::memory_order_release);
+    }
+    ETCS::IWireRemote* remoteWire() const { return remote_wire_.load(::std::memory_order_acquire); }
+    // The source-region hash of "Tag.Action" as this entity's bundle has it --
+    // what a link compares before running a verb for the far side. 0 when
+    // unknown, which never agrees.
+    HASH_TYPE actionHash(const ETCS::Buffer& conjugateAction) const
+    {
+        auto [tag_type, action] = parseConjugateActionKey(conjugateAction);
+        auto it = tags.find(tag_type);
+        if (it == tags.end() || !it->second.bundle) return 0;
+        auto a = it->second.bundle->actions.find(action);
+        return a == it->second.bundle->actions.end() ? 0 : a->second.hash;
+    }
+    // The tag's own hash, composed over all its actions: equal on two sides
+    // means every verb of the type is the same code on both.
+    HASH_TYPE tagHash(const ETCS::Buffer& tag_type) const
+    {
+        auto it = tags.find(tag_type);
+        return (it == tags.end() || !it->second.bundle) ? 0 : it->second.bundle->hash;
+    }
     /*
  * The single fact everything outside this class needs to branch on:
  * is this entity a root (nullptr) or a child. A plain getter - no
@@ -836,10 +929,18 @@ public:
     {
         static_assert(::std::is_base_of<Entity, T>::value,
                       "addTag<T>: T must derive from Entity");
+        // A child of another module's entity is a root of its OWN module:
+        // its whole footprint goes in that module's root arena (the one
+        // MemoryArena::getInstance() names in the binary compiling this),
+        // which lives exactly as long as the module does -- not in the
+        // parent's, which the module owning the parent tears down.
+        const bool   boundary = crossesModule();
+        MemoryArena& home     = boundary ? MemoryArena::getInstance() : getArena();
         MemoryArena* saved = s_pending_parent_arena_;
-        s_pending_parent_arena_ = &getArena();
-        T* child = getArena().allocate<T>(::std::forward<Args>(args)...);
+        s_pending_parent_arena_ = &home;
+        T* child = home.allocate<T>(::std::forward<Args>(args)...);
         s_pending_parent_arena_ = saved;
+        child->module_root_ = boundary;
         child->getArena().setScopeTag(T::CONTRACT_TAG);   /*
  * CONTRACT_TAG -- not getSourceTag(), still empty here (setModuleSource
  * runs later, inside addTagImpl, as part of this same blocking call),
@@ -1105,8 +1206,25 @@ public:
     }
     Scope::Removal unregisterScope(uint64_t scope_id)
     {
-        ::std::lock_guard<::std::mutex> lock(m_tagMutex);
-        return scope_.unregisterContext(scope_id);
+        // The gate is held across the removal so the waiter cannot see the
+        // set empty, return and free this entity while we still touch it:
+        // the waiter only reads the set under the gate, and the unlock is our
+        // last touch. Order is gate, then tag mutex, same as the waiter.
+        ::std::lock_guard<::std::mutex> gate(gate_mu_);
+        Scope::Removal r;
+        {
+            ::std::lock_guard<::std::mutex> lock(m_tagMutex);
+            r = scope_.unregisterContext(scope_id);
+            if (r.found && scope_.empty()) gate_cv_.notify_all();
+        }
+        return r;
+    }
+    // Returns once no scope is live on this entity. Woken by the
+    // unregisterScope that empties it; no deadline, same as awaitQuiesced.
+    void awaitScopesDrained()
+    {
+        ::std::unique_lock<::std::mutex> lk(gate_mu_);
+        gate_cv_.wait(lk, [this] { return !anyScopeActive(); });
     }
     bool anyScopeActive() const
     {
@@ -1162,10 +1280,20 @@ public:
  * parent's list by a concurrent getTypedChildren()/getTypedChild()
  * on some other thread.
  */
+        /*
+ * Walked in typed_child_order_, not the hash map's order: that order is
+ * state (computeNodeHash composes children by it), so a migration must
+ * append to newParent in program order, the same on every runtime.
+ */
+        bool moved = false;
+        {
         ::std::lock_guard<::std::mutex> self_lock(m_tagMutex);
         ::std::lock_guard<::std::mutex> dest_lock(newParent->m_tagMutex);
-        for (auto& [tag, handle] : typed_children_)
+        for (const auto& tag : typed_child_order_)
         {
+            auto sit = typed_children_.find(tag);
+            if (sit == typed_children_.end()) continue;
+            RIDListHandle& handle = sit->second;
             /*
  * Snapshot first. invoke_remove below erases from the very map
  * a live iterator would be walking, so the RIDs have to be
@@ -1254,8 +1382,16 @@ public:
  * allocation -- see SignalContext::provider's own comment.
  */
                 child->ctx_.setProvider(&newParent->ctx_);
+                moved = true;
             }
         }
+        }
+        /*
+ * Migrated children arrive without an AddTagEvent, so nothing else bumps
+ * newParent's state or tells its observers. Outside both locks:
+ * markStateChange takes its own as it climbs.
+ */
+        if (moved) markStateChange(newParent, newParent->getRID());
     }
 #ifdef ETCS_LOADER
     /*
@@ -1467,29 +1603,41 @@ public:
         // "I got a hold" and "I saw nobody holding" cannot both be true.
         if (retiring_.load(::std::memory_order_seq_cst))
         {
-            lifetime_holds_.fetch_sub(1, ::std::memory_order_seq_cst);
+            releaseHold();
             return false;
         }
         return true;
     }
-    void releaseHold() { lifetime_holds_.fetch_sub(1, ::std::memory_order_seq_cst); }
+    // The hold that takes the count to zero is the event awaitQuiesced waits
+    // for, so it is the one that wakes it, and it does so under the gate: the
+    // waiter reads the count only under the gate, so it cannot see zero,
+    // return and free this entity before our unlock, which is our last touch.
+    // Holds above the last leave without the gate.
+    void releaseHold()
+    {
+        int c = lifetime_holds_.load(::std::memory_order_seq_cst);
+        while (c > 1)
+            if (lifetime_holds_.compare_exchange_weak(c, c - 1, ::std::memory_order_seq_cst))
+                return;
+        ::std::lock_guard<::std::mutex> lk(gate_mu_);
+        if (lifetime_holds_.fetch_sub(1, ::std::memory_order_seq_cst) == 1)
+            gate_cv_.notify_all();
+    }
 
     // Callable from anywhere: has the gate closed on this entity? A false is
     // only a snapshot -- take a hold if you are about to USE it.
     bool isRetiring() const { return retiring_.load(::std::memory_order_seq_cst); }
     void beginRetire()      { retiring_.store(true, ::std::memory_order_seq_cst); }
 
-    // True once nothing is inside. The deadline is so that a walk which breaks
-    // the no-event rule degrades to the old behaviour with a line naming it,
-    // rather than parking the ordering thread forever.
-    bool awaitQuiesced(int budget_ms)
+    // Returns once nothing is inside. Call after beginRetire(): from then on
+    // the last releaseHold() wakes this, so there is nothing to poll. No
+    // deadline -- a walk that holds across an emit breaks the rule
+    // ETCS_ASSERT_NO_LIFETIME_HOLD checks, and a wait that never ends is the
+    // watchdog's to see, not a reason to free memory someone is reading.
+    void awaitQuiesced()
     {
-        for (int waited = 0; waited < budget_ms; ++waited)
-        {
-            if (lifetime_holds_.load(::std::memory_order_seq_cst) == 0) return true;
-            ::std::this_thread::sleep_for(::std::chrono::milliseconds(1));
-        }
-        return lifetime_holds_.load(::std::memory_order_seq_cst) == 0;
+        ::std::unique_lock<::std::mutex> lk(gate_mu_);
+        gate_cv_.wait(lk, [this] { return lifetime_holds_.load(::std::memory_order_seq_cst) == 0; });
     }
     int lifetimeHolds() const { return lifetime_holds_.load(::std::memory_order_seq_cst); }
 
@@ -1502,6 +1650,7 @@ public:
     {
         for (auto const& [tag_name, entry] : tags)
         {
+            if (!entry.bundle) continue;   // a bare type-tag marker: no actions yet
             for (auto const& [action_name, work_bundle] : entry.bundle->actions)
             {
                 ETCS::Buffer conjugate;
@@ -1522,6 +1671,17 @@ public:
 #ifdef ETCS_LOG_FUNCTION_EVOCATION_PATH
         ETCS_LOG("Entity::call", "parsed tag_type=" << tag_type << " action=" << action);
 #endif
+        // A surface of a remote: its own verbs are the far node's, run there
+        // and answered in `data` like any work function (setRemoteWire).
+        if (remoteWire() && tag_type == getSourceTag())
+        {
+            ::std::shared_lock<::std::shared_mutex> through(remote_mu_);
+            if (ETCS::IWireRemote* far = remoteWire())
+            {
+                far->RemoteWork(action, data, ctx);
+                return;
+            }
+        }
         if (!hasTag(tag_type))
         {
             ETCS_LOG("Entity::call", "Could not find tag " << tag_type << " within tag list, failed action: " << action);
@@ -1619,19 +1779,18 @@ public:
  * these type of calls cannot return to the data value, that return value is lost in this stack frame
  * acceptable as const char second param indicates return value is not needed.
  */
+    // Forwards only. The Buffer& overload makes every check (tag present,
+    // bundle non-null, not a stream) in order; the old pre-checks here used
+    // tags[tag_type] (operator[] inserts on a miss) and dereferenced a bundle
+    // that is null for a bare type-tag marker.
     void call(const char* conjugateAction, const char* data = "", SignalContext ctx = {})
     {
-        auto [tag_type, action] = parseConjugateActionKey(ETCS::Buffer(conjugateAction));
-        if (!hasTag(tag_type))
+        // Buffer's ctor leaves an oversize string EMPTY; dispatching that would
+        // run the action with no arguments instead of the ones given.
+        if (data && ::std::strlen(data) >= MAX_TAG_BUFFER_SIZE)
         {
-            ETCS_LOG("Could not find tag " << tag_type << " within tag list, failed action: " << action);
-            return;
-        }
- 
-        if(tags[tag_type].bundle->isActionStream(action))
-        {
-            ETCS_LOG("Attempted to call stream tag " << tag_type << " within default call buffer, failed action: "
-                << action << "\n" << "Malformed function call? This should not be called like this, call via MirrorBuffer.");
+            ETCS_LOG("Entity::call", conjugateAction << ": data is " << ::std::strlen(data)
+                     << " bytes, a work buffer holds " << (MAX_TAG_BUFFER_SIZE - 1) << " -- refused.");
             return;
         }
         ETCS::Buffer dataBuff(data);
@@ -1645,6 +1804,12 @@ public:
     // 2. Action is a Buffer, but Data is a string (aka data return value is dropped in this stack frame)
     void call(const ETCS::Buffer& conjugateAction, const char* data, SignalContext ctx = {})
     {
+        if (data && ::std::strlen(data) >= MAX_TAG_BUFFER_SIZE)   // as above
+        {
+            ETCS_LOG("Entity::call", conjugateAction << ": data is " << ::std::strlen(data)
+                     << " bytes, a work buffer holds " << (MAX_TAG_BUFFER_SIZE - 1) << " -- refused.");
+            return;
+        }
         ETCS::Buffer dataBuff(data);
         call(conjugateAction, dataBuff, ctx);
     }
@@ -1672,6 +1837,236 @@ public:
               SignalContext        ctx = {})
     {
         call(this, conjugateAction, conjugateActionRcv, config, ctx);
+    }
+    /*
+ * THE STREAM PAIR WITH ONE HALF IN ANOTHER RUNTIME (StrategySocket).
+ *
+ * An entity with a remote wire stands for a node in another runtime
+ * (setRemoteWire). When one end of a stream pair is such an entity, the half
+ * that names it is not this runtime's to run: the wire's RemoteStream opens a
+ * connected fd whose far end will run it, and this runtime runs the other
+ * half on that fd -- one MirrorBuffer, not a pair (makeRemoteHalf). The
+ * produce/consume contract holds on this side exactly as in-process:
+ *
+ *   far half PRODUCES  -- the near consumer runs inline on this frame and owns
+ *                         it; when it returns, the fd closes and the far
+ *                         producer's next write fails.
+ *   far half CONSUMES  -- the near producer is queued to the pool as on Pipe;
+ *                         this frame blocks until the far consumer has
+ *                         returned (its runtime closes the fd), then waits out
+ *                         the produce body, then tears down.
+ *
+ * Before any stream frame the far half is OFFERED (MirrorBuffer::offerRemote):
+ * "Tag.action", that tag's hash as this runtime has it, and the edge. The far
+ * runtime refuses a tag it does not have or hashes differently, and both
+ * sides log why -- a mismatch ends the connection, it never streams.
+ *
+ * Returns false only when neither end has a wire (the pair is local); every
+ * other outcome, refusal included, is handled here and returns true.
+ * Both ends remote is refused: no half would run here, so this runtime has
+ * no frame to own. After the near half returns, RemoteResume asks whether a
+ * lost link has healed; if so the pair is opened again on it.
+ */
+private:
+    bool callRemote(ETCS::Entity*        producer_entity,
+                    const ETCS::Buffer&  conjugateAction,
+                    const ETCS::Buffer&  conjugateActionRcv,
+                    const ETCS::Buffer&  config,
+                    SignalContext        ctx,
+                    const ETCS::TagMask& tag_mask)
+    {
+        const bool far_produces = producer_entity->remoteWire() != nullptr;
+        const bool far_consumes = remoteWire() != nullptr;
+        if (!far_produces && !far_consumes) return false;
+        if (far_produces && far_consumes)
+        {
+            ETCS_LOG("[CALL]", "Stream call refused -- both " << conjugateAction
+                     << " and " << conjugateActionRcv << " are on remote nodes; "
+                     "neither half would run in this runtime.");
+            return true;
+        }
+        ETCS::Entity*       far_proxy = far_produces ? producer_entity : this;
+        ETCS::Entity*       near      = far_produces ? this : producer_entity;
+        const ETCS::Buffer& far_key   = far_produces ? conjugateAction : conjugateActionRcv;
+        const ETCS::Buffer& near_key  = far_produces ? conjugateActionRcv : conjugateAction;
+        auto [far_tag, far_action_b]   = parseConjugateActionKey(far_key);
+        auto [near_tag_b, near_act_b]  = parseConjugateActionKey(near_key);
+        (void)far_action_b;
+        const ETCS::Buffer near_tag    = near_tag_b;   // named locals: captured below (C++17)
+        const ETCS::Buffer near_action = near_act_b;
+        const HASH_TYPE    far_hash    = far_proxy->tagHash(far_tag);
+        if (!far_hash)
+        {
+            ETCS_LOG("[CALL]", "Stream call refused -- " << far_key << " has no loaded bundle "
+                     "here to hash, so its far code cannot be checked against this side's.");
+            return true;
+        }
+        while (true)
+        {
+            int fd = -1;
+            {
+                ::std::shared_lock<::std::shared_mutex> through(far_proxy->remote_mu_);
+                if (ETCS::IWireRemote* wire = far_proxy->remoteWire())
+                    fd = wire->RemoteStream(far_key, config, far_produces, ctx);
+            }
+            if (fd < 0)
+            {
+                ETCS_LOG("[CALL]", "Stream call failed -- the remote wire for " << far_key
+                         << " opened no connection.");
+                return true;
+            }
+            ETCS::SharedPage* page = ETCS::SharedPage::allocate(getArena(), getRID());
+            ETCS::MirrorBuffer half(config, ctx);
+            ETCS::MirrorBuffer::makeRemoteHalf(half, !far_produces, page, fd,
+                producer_entity->getRID(), getRID(), near);
+            half.setPairMasks(tag_mask, ETCS::resolvePairModuleMask(near_tag, near_tag));
+            ::std::string why;
+            if (!half.offerRemote(far_key, far_hash, why))
+            {
+                ETCS_LOG("[CALL]", "Stream call " << conjugateAction << " -> " << conjugateActionRcv
+                         << " ended before streaming: " << why);
+                ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
+                return true;
+            }
+            ETCS::MBuffer transport;
+            if (far_produces)
+            {
+                half.packConsumer(transport);
+                try
+                {
+                    if (ModuleBundle* b = near->safeBundleFor(near_tag, "consumer"))
+                        (*b)(near->getRID(), near->myConjugateKey(), near_action, transport, ctx);
+                }
+                catch (const ::std::exception& e)
+                {
+                    ETCS_LOG("[CALL]", "Consumer failed: " << e.what());
+                    ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
+                    throw;
+                }
+                ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
+            }
+            else
+            {
+                half.packProducer(transport);
+                // Dispatch token: the same window the Pipe pair closes (see
+                // the untyped call below) -- raised before the enqueue.
+                ETCS::ProducerLiveness* dispatch_token = half.producerEnter();
+                near->getThreadPool().enqueue(
+                    ETCS::Priority::High, ctx,
+                    [near, near_tag, near_action, transport, ctx, dispatch_token]() mutable
+                {
+                    ETCS::ProducerLiveGuard _dispatch_live(dispatch_token);
+                    try
+                    {
+                        if (ModuleBundle* b = near->safeBundleFor(near_tag, "producer"))
+                            (*b)(near->getRID(), near->myConjugateKey(),
+                                 near_action, transport, ctx);
+                    }
+                    catch (const ::std::exception& e)
+                    {
+                        ETCS_LOG("[CALL]", "Producer failed: " << e.what());
+                    }
+                });
+                // The far consumer owns the pair's lifetime from its side:
+                // its runtime closes the fd when its body returns. Then shut
+                // this side too, so a body still writing gets EPIPE rather
+                // than waiting on a reader that is gone, and wait it out.
+                ETCS::MirrorBuffer::awaitFarClose(fd, ctx);
+                ETCS::fdio::shut(fd, true);
+                ETCS::fdio::shut(fd, false);
+                half.awaitProducers();
+                ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
+            }
+            bool resumed = false;
+            {
+                ::std::shared_lock<::std::shared_mutex> through(far_proxy->remote_mu_);
+                if (ETCS::IWireRemote* wire = far_proxy->remoteWire())
+                    resumed = wire->RemoteResume(ctx);
+            }
+            if (!resumed) return true;
+        }
+    }
+public:
+    /*
+ * The serving side of callRemote: a broker that accepted a connection hands
+ * its fd to the entity that serves it, on a thread the broker owns. Reads the
+ * offer, checks it against this runtime (the tag is here, its bundle is
+ * loaded, and its hash equals the asking side's), answers, then runs the
+ * offered work function on its own half under the same contract as an
+ * in-process pair: a consumer inline, a producer through its trampoline and
+ * waited out. The fd is this call's from the moment it is handed over --
+ * closed on every path, refusal included.
+ *
+ * Returns true if the offered work function ran.
+ */
+    bool serveRemoteStream(int fd, SignalContext ctx = {})
+    {
+        ETCS::MirrorBuffer half;
+        half.bindContext(ctx);
+        ::std::string key;
+        HASH_TYPE     offered_hash = 0;
+        bool          produces     = false;
+        if (!half.takeOffer(fd, key, offered_hash, produces, ctx))
+        {
+            ETCS_LOG("[SERVE]", "No whole stream offer arrived -- closing the connection.");
+            ETCS::fdio::close(fd);
+            return false;
+        }
+        auto refuse = [&](const ::std::string& why)
+        {
+            ETCS_LOG("[SERVE]", "Stream offer for " << key << " refused: " << why);
+            half.answerOffer(fd, why, ctx);
+            ETCS::fdio::close(fd);
+            return false;
+        };
+        ETCS::Buffer tag, action;
+        try
+        {
+            ETCS::Buffer k(key.c_str());
+            auto [t, a] = parseConjugateActionKey(k);
+            tag = t; action = a;
+        }
+        catch (const ::std::exception&) { return refuse("'" + key + "' is not Tag.action"); }
+        if (!hasTag(tag))
+            return refuse("this node has no tag " + ::std::string(tag.c_str()));
+        ModuleBundle* b = safeBundleFor(tag, produces ? "producer" : "consumer");
+        if (!b)
+            return refuse("tag " + ::std::string(tag.c_str()) + " has no loaded bundle here");
+        if (b->hash != offered_hash)
+            return refuse("tag " + ::std::string(tag.c_str()) + " hashes differently here ("
+                          + ::std::to_string(b->hash) + " vs offered "
+                          + ::std::to_string(offered_hash) + ") -- not the same code");
+        // This runtime's own end of the edge is its own RID; the far end
+        // keeps the RID the far runtime sent (an identity there, not here).
+        const uint64_t from = produces ? getRID() : half.producerRid();
+        const uint64_t to   = produces ? half.consumerRid() : getRID();
+        ETCS::SharedPage* page = ETCS::SharedPage::allocate(getArena(), getRID());
+        ETCS::MirrorBuffer::makeRemoteHalf(half, produces, page, fd, from, to, this);
+        half.setPairMasks(ETCS::TagMask{}, ETCS::resolvePairModuleMask(tag, tag));
+        if (!half.answerOffer(fd, "", ctx))
+        {
+            ETCS_LOG("[SERVE]", "The asking side left before the answer to " << key << ".");
+            ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
+            return false;
+        }
+        ETCS::MBuffer transport;
+        if (produces) half.packProducer(transport);
+        else          half.packConsumer(transport);
+        try
+        {
+            // A produce trampoline queues its body and returns; a consume
+            // trampoline runs inline. Either way the body is waited out
+            // below before the fd closes under it.
+            (*b)(getRID(), myConjugateKey(), action, transport, ctx);
+        }
+        catch (const ::std::exception& e)
+        {
+            ETCS_LOG("[SERVE]", key << " failed: " << e.what());
+        }
+        if (!produces) half.closeRead();
+        half.awaitProducers();
+        ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
+        return true;
     }
     /*
  * Producer action on producer_entity, consumer action on this. Loader
@@ -1706,6 +2101,10 @@ public:
                      << hasTag(tag_type_r));
             return;
         }
+        // One end stands for a node in another runtime: that half runs there.
+        if (callRemote(producer_entity, conjugateAction, conjugateActionRcv,
+                       config, ctx, ETCS::TagMask{}))
+            return;
         ETCS::SharedPage* page = ETCS::SharedPage::allocate(getArena(), getRID());
         ETCS::MirrorBuffer producer(config, ctx);
         ETCS::MirrorBuffer consumer(config, ctx);
@@ -1742,7 +2141,7 @@ public:
  * in between and the pair's frame sees one continuous "busy" from enqueue
  * to the last line of the produce body.
  */
-        ETCS::SharedPage* dispatch_token = producer.producerEnter();
+        ETCS::ProducerLiveness* dispatch_token = producer.producerEnter();
         producer_entity->getThreadPool().enqueue(
             ETCS::Priority::High, ctx,
             [producer_entity, tag_type, action, transportProducer, ctx, dispatch_token]() mutable
@@ -1783,11 +2182,10 @@ public:
  * ctx.isInterrupted()/isTerminated() -- and the closure raise that ends a
  * script edge is exactly that signal.
  *
- * Bounded, and a timeout degrades to the OLD behavior rather than to a
- * hang: tear down anyway and say so, naming the action. A produce body
- * that ignores its interrupt is a bug in that body, and this is where it
- * becomes visible instead of becoming a segfault three lines later in
- * someone's script.
+ * Woken, not polled: the last body to leave wakes this frame
+ * (SharedPage::producerLeft). There is no deadline. A produce body that
+ * ignores its interrupt is ended by the ThreadPool watchdog, and its
+ * ProducerLiveGuard's leave on the way out is what wakes this frame.
  */
         auto wait_for_producer = [&]()
         {
@@ -1804,25 +2202,10 @@ public:
  *
  * closeRead makes the reader's departure a fact on the transport, so
  * the next write fails EPIPE and the body leaves through its own
- * error path. The deadline stays for bodies that ignore an interrupt
- * they CAN see; it stops being the ordinary case.
+ * error path.
  */
             consumer.closeRead();
-
-            using namespace ::std::chrono;
-            const auto deadline = steady_clock::now() + seconds(2);
-            while (producer.producerBusy())
-            {
-                if (steady_clock::now() > deadline)
-                {
-                    ETCS_LOG("[CALL]", "producer " << tag_type << "." << action
-                             << " is still running 2s after its consumer returned -- tearing "
-                                "the pair down with the body live. It is not observing its "
-                                "interrupt.");
-                    break;
-                }
-                ::std::this_thread::sleep_for(milliseconds(1));
-            }
+            producer.awaitProducers();
         };
         try
         {
@@ -1898,6 +2281,8 @@ public:
     {
         using Strategy = typename ETCS::StrategyFor<ProducerTag, ConsumerTag>::type;
         using Page     = typename ETCS::PageFor<Strategy>::type;
+        static_assert(!(ETCS::IsRemote<ProducerTag>::value && ETCS::IsRemote<ConsumerTag>::value),
+                      "Both stream tags are Remote: neither half would run in this runtime.");
         if (!producer_entity) return;
         auto [tag_type, action]     = parseConjugateActionKey(conjugateAction);
         auto [tag_type_r, action_r] = parseConjugateActionKey(conjugateActionRcv);
@@ -1910,6 +2295,22 @@ public:
                      << hasTag(tag_type_r));
             return;
         }
+        // A Remote tag (compile time) or an entity with a remote wire (run
+        // time) puts one half in another runtime; callRemote runs this side.
+        if (callRemote(producer_entity, conjugateAction, conjugateActionRcv, config, ctx,
+                       ETCS::streamPairMask<ProducerTag, ConsumerTag>()))
+            return;
+        if constexpr (::std::is_same<Strategy, ETCS::StrategySocket>::value)
+        {
+            // Never a RID as an fd: a Remote tag whose entity has no wire has
+            // no connection to stream on.
+            ETCS_LOG("[CALL]", "Stream call refused -- " << conjugateAction << " -> "
+                     << conjugateActionRcv << " names a Remote tag, but neither entity "
+                     "has a remote wire (setRemoteWire) to open the far half.");
+            return;
+        }
+        else
+        {
         Page* page = allocatePage<Strategy, Page>(getRID());
         ETCS::MirrorBuffer producer(config, ctx);
         ETCS::MirrorBuffer consumer(config, ctx);
@@ -1951,17 +2352,29 @@ public:
         catch (const ::std::exception& e)
         {
             ETCS_LOG("[CALL] Consumer failed: " << e.what());
+            consumer.closeRead();
+            producer.awaitProducers();
             ETCS::MirrorBuffer::teardownPair<Strategy, Page>(producer, consumer, page);
             throw;
         }
+        // Same wait as the loader's stream call, for the same reason: the
+        // produce body runs on the module's pool and still holds this pair's
+        // page and its entity after the consumer returns. No-op on LMAX
+        // pairs (no staging page).
+        consumer.closeRead();
+        producer.awaitProducers();
         ETCS::MirrorBuffer::teardownPair<Strategy, Page>(producer, consumer, page);
+        }
     }
  
     static ::std::pair<ETCS::Buffer, ETCS::Buffer> parseConjugateActionKey(const ETCS::Buffer& key)
     {
         const char* raw = key.c_str();
-        const char* dot = ::std::strchr(raw, '.');
-        if (!dot || dot == raw || dot == raw + key.written)
+        // Bounded by written: the action length below is computed from it, so
+        // a dot past it would underflow. "Tag." (empty action) is malformed too
+        // -- the old end check compared against one past the dot's position.
+        const char* dot = static_cast<const char*>(::std::memchr(raw, '.', key.written));
+        if (!dot || dot == raw || dot + 1 == raw + key.written)
             throw ::std::runtime_error(::std::string("Invalid component key format. Expected 'tag_type.action'. Received: ") + raw);
         ETCS::Buffer tag_type, action;
         size_t tag_len = static_cast<size_t>(dot - raw);
@@ -2151,6 +2564,9 @@ public:
         if (it == tags.end())
             throw ::std::runtime_error("mySelf(): no tags entry for source tag '"
                 + getSourceTag().toString() + "' on entity of type " + myTag());
+        if (!it->second.bundle)
+            throw ::std::runtime_error("mySelf(): source tag '" + getSourceTag().toString()
+                + "' has no bundle yet on entity of type " + myTag());
         return *(it->second.bundle);
     }
  
@@ -3514,9 +3930,7 @@ inline bool etcs_retire_entity(Entity* e)
         static_cast<ETCS::IWireThread*>(raw)->Halt();
     // Then wait for what was already inside. After the halt, deliberately: a
     // body that has been asked to stop drains in one iteration.
-    if (!e->awaitQuiesced(2000))
-        ETCS_LOG("retireEntity", "RID:" << e->getRID() << " still held after 2000ms -- "
-                 "reclaiming anyway. A walk is holding it across an emit.");
+    e->awaitQuiesced();
     // Release while the parent link is still live -- "unbind from what holds
     // you" is on its own list of jobs.
     bool released = false;
@@ -3560,7 +3974,11 @@ inline bool etcs_retire_entity(Entity* e)
  * where an ancestor may already have run ~Entity() -- the one context tag
  * modification never reaches.
  */
-    Entity::markStateChange(e->getParent(), e->getRID());
+    // Under a cascade or a teardown the parent is dying too, and the subtree's
+    // root tells the tree above once, with its own retire (etcs_cascade_depth,
+    // MemoryArena.h); a mark per child was a climb to the root per child.
+    if (etcs_cascade_depth == 0)
+        Entity::markStateChange(e->getParent(), e->getRID());
     // And leave every registry it was published into, keyed the way it was
     // admitted. This is what turns "the RID resolved" into "it is alive".
     etcs_supertype_fanin(e);

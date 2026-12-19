@@ -5,6 +5,7 @@
 #include <cstring>
 #include <thread>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include "ETCS_API.h"
 #include "LMAXSequentialSharedPage.h"
@@ -378,10 +379,22 @@ public:
         }
         constexpr uint64_t MAX_REPORTS = 8;
         ++stall_reports_;
+        // The rings' own counters tell a fourth case from the three above:
+        // written > published means a frame is ready but publisher_cursor_ has
+        // not reached it -- a lost publish, not a dependency.
+        auto ring_state = [](const LMAXSequentialSharedPage* r, uint64_t read) {
+            if (!r) return ::std::string("-");
+            const uint64_t pub = r->publishedUpTo();
+            return "written=" + ::std::to_string(r->frameCount())
+                 + " published=" + ::std::to_string(pub == UINT64_MAX ? 0 : pub + 1)
+                 + " read=" + ::std::to_string(read);
+        };
         ETCS_LOG("EventStream", why << " in=" << in_seq_
                  << " tail=" << tail_seq_ << " cmp=" << cmp_seq_
                  << " pending=" << pending << " running=" << running
                  << " complete=" << complete << " blocked=" << blocked
+                 << " | input " << ring_state(input_ring_, in_seq_)
+                 << " | completion " << ring_state(completion_ring_, cmp_seq_)
                  << (stall_reports_ >= MAX_REPORTS
                      ? " (further stall reports suppressed)" : ""));
     }
@@ -452,6 +465,14 @@ public:
          * undefined, so the background loop never drains and main spins
          * forever on Load/Resolve/ChangeModule. Rings stay live; callers
          * use emscripten_poll() while waiting.
+         *
+         * start() takes this branch unconditionally, on purpose. Nothing here
+         * can tell "during preload" from "long after boot": the loader and
+         * every module.wasm link separately (-sMAIN_MODULE / -sSIDE_MODULE),
+         * so an inline global like g_etcs_runtime_threads_started has one copy
+         * per module and the loader's store never reaches a module's. The
+         * caller that knows is the one that arms the thread after boot
+         * (arm_emscripten_ordering_thread).
          */
         sync_emscripten_ = true;
         pending_start_ = false;

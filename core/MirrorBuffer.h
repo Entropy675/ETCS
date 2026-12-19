@@ -1,8 +1,15 @@
 #ifndef MIRRORBUFFER_H__
 #define MIRRORBUFFER_H__
-#include <unistd.h>
 #include <fcntl.h>
-#include <sys/socket.h>
+#ifdef _WIN32
+#  include <io.h>
+#else
+#  include <unistd.h>
+#  include <sys/socket.h>
+#  include <poll.h>
+#  include <signal.h>
+#  include <pthread.h>
+#endif
 #include <cerrno>
 #include <cstring>
 #include <stdexcept>
@@ -17,6 +24,145 @@
 #include "SignalContext.h"
 #include "InterfaceWire.h"
 #include "SharedPage.h"
+
+/*
+ * THE DESCRIPTOR CALLS THIS FILE MAKES, in one place, because they are not the
+ * same calls everywhere. On POSIX each is the call of its name. Windows has no
+ * poll over a pipe, no O_NONBLOCK on one, and read and write that do not say
+ * "would block", so there each is answered for a CRT descriptor over an
+ * anonymous pipe, from the pipe's own state: what is waiting to be read, how
+ * much room is left, whether the other end has closed.
+ *
+ * A SOCKET IS NOT A DESCRIPTOR ON WINDOWS (it is a kernel handle, and read and
+ * write do not take one), so shut answers ENOTSOCK there and the Socket
+ * strategy closes instead, as it already does for a one-way fd. A provider
+ * with real sockets on Windows hands them over as descriptors.
+ */
+namespace ETCS { namespace fdio {
+#ifndef _WIN32
+// The revents, 0 on a timeout, -1 on an error (errno). ms < 0 waits until ready.
+inline int  wait(int fd, short events, int ms)
+{
+    pollfd p{ fd, events, 0 };
+    const int r = ::poll(&p, 1, ms);
+    return r > 0 ? (p.revents ? p.revents : events) : r;
+}
+inline void blocking(int fd, bool on)
+{
+    const int flags = fcntl(fd, F_GETFL, 0);
+    if (flags != -1) fcntl(fd, F_SETFL, on ? (flags & ~O_NONBLOCK) : (flags | O_NONBLOCK));
+}
+inline ssize_t read(int fd, void* buf, size_t n)        { return ::read(fd, buf, n); }
+// A dropped reader is EPIPE on every strategy and every platform, never a
+// signal: Windows already answers a broken pipe with EPIPE, and a POSIX write
+// to a closed pipe or socket would otherwise raise SIGPIPE, whose default
+// kills the process, so a far runtime closing its end would take this one
+// with it unless the host happened to ignore SIGPIPE. Done here, for the one
+// write every pair goes through, and not with a process-wide SIG_IGN: the
+// host's own disposition stays as it set it.
+//
+// SIGPIPE is generated synchronously, on the writing thread. So the write runs
+// with SIGPIPE blocked on this thread only, and a SIGPIPE this write raised is
+// taken off the pending set before the mask is put back (sigwait returns at
+// once: it is only called with the signal already pending). One that was
+// pending before the write is left pending for whoever blocked it.
+inline ssize_t write(int fd, const void* buf, size_t n)
+{
+    sigset_t pipe_set, old_mask, pending;
+    sigemptyset(&pipe_set);
+    sigaddset(&pipe_set, SIGPIPE);
+    sigpending(&pending);
+    const bool was_pending = sigismember(&pending, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_set, &old_mask);
+    const ssize_t r = ::write(fd, buf, n);
+    const int saved = errno;
+    if (r < 0 && saved == EPIPE && !was_pending)
+    {
+        sigpending(&pending);
+        if (sigismember(&pending, SIGPIPE)) { int sig; sigwait(&pipe_set, &sig); }
+    }
+    pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+    errno = saved;
+    return r;
+}
+inline int     close(int fd)                            { return ::close(fd); }
+inline int     shut(int fd, bool write_side)            { return ::shutdown(fd, write_side ? SHUT_WR : SHUT_RD); }
+inline int     pipe(int fds[2])                         { return ::pipe(fds); }
+#else
+// A pipe's state as the kernel keeps it (FilePipeLocalInformation): the one
+// question that answers for either end without reading or writing.
+// Asked of ntdll by name, so no image gains a library on its link line for it.
+struct PipeState { ULONG type, config, max_instances, instances, in_quota, readable, out_quota, writable, state, end; };
+inline HANDLE handle(int fd) { return reinterpret_cast<HANDLE>(_get_osfhandle(fd)); }
+inline bool   state(int fd, PipeState& s)
+{
+    using Query = LONG (__stdcall*)(HANDLE, void*, void*, ULONG, int);
+    static const Query query = reinterpret_cast<Query>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationFile")));
+    struct { void* status; ULONG_PTR information; } io{};
+    return query && query(handle(fd), &io, &s, sizeof(s), 24 /* FilePipeLocalInformation */) >= 0;
+}
+// No readiness to block on for an anonymous pipe, so its state is asked. The
+// first millisecond yields (the other end is usually mid-write); after it, a
+// millisecond's sleep a time -- which is 15.6 on a stock Windows timer.
+inline int wait(int fd, short events, int ms)
+{
+    LARGE_INTEGER hz, t0, now;
+    QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&t0);
+    // The write end's quota reads 0 however full the pipe is, so a write is
+    // told "try" after one pause: the write that does not wait is the test.
+    for (bool paused = false;; paused = true)
+    {
+        PipeState s{};
+        if (!state(fd, s)) return POLLNVAL;
+        const bool closing = s.state != 3;   // 3: connected
+        if (events & POLLIN)
+        {
+            if (s.readable) return POLLIN;
+            if (closing)    return POLLHUP;
+        }
+        else
+        {
+            if (closing)    return POLLERR;
+            if (paused)     return POLLOUT;
+        }
+        QueryPerformanceCounter(&now);
+        const LONGLONG gone = now.QuadPart - t0.QuadPart;
+        if (gone * 1000 >= LONGLONG(ms) * hz.QuadPart) return 0;
+        if (gone * 1000 < hz.QuadPart) SwitchToThread();
+        else                           Sleep(1);
+    }
+}
+inline void blocking(int fd, bool on)
+{
+    DWORD mode = on ? PIPE_WAIT : PIPE_NOWAIT;
+    SetNamedPipeHandleState(handle(fd), &mode, nullptr, nullptr);
+}
+inline ssize_t read(int fd, void* buf, size_t n)
+{
+    DWORD got = 0;
+    if (ReadFile(handle(fd), buf, static_cast<DWORD>(n), &got, nullptr)) return static_cast<ssize_t>(got);
+    const DWORD e = GetLastError();
+    if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF) return 0;
+    errno = (e == ERROR_NO_DATA) ? EAGAIN : EIO;
+    return -1;
+}
+// No more at once than the pipe is sure to take whole when it has room: a
+// write that does not wait takes all of what it is handed or none of it.
+inline ssize_t write(int fd, const void* buf, size_t n)
+{
+    DWORD put = 0;
+    const DWORD ask = static_cast<DWORD>(n < 4096 ? n : 4096);
+    if (!WriteFile(handle(fd), buf, ask, &put, nullptr)) { errno = EPIPE; return -1; }
+    if (put == 0 && ask) { errno = EAGAIN; return -1; }
+    return static_cast<ssize_t>(put);
+}
+inline int close(int fd)            { return ::_close(fd); }
+inline int shut(int, bool)          { errno = ENOTSOCK; return -1; }
+inline int pipe(int fds[2])         { return ::_pipe(fds, 65536, _O_BINARY | _O_NOINHERIT); }
+#endif
+}}
 #include "LMAXSequentialSharedPage.h"
 
 // TODO/Warn: the LMAX wrap path is the least exercised of the three and the
@@ -31,9 +177,9 @@ namespace ETCS
 // undefined; an invalid (Strategy, PageType) combination is a linker error,
 // not a runtime assertion.
 // ---------------------------------------------------------------------------
-struct StrategyLMAX   {};   // in-process ring     — payload ptr in LBuffer slot, Buffer on call stack
+struct StrategyLMAX   {};   // in-process ring     — MBuffer* in LBuffer slot, frame in the scratch pool
 struct StrategyPipe   {};   // same-machine OOP    — SharedPage staging buffer + fd pair
-struct StrategySocket {};   // networked / qrexec  — SharedPage staging buffer + socket fd
+struct StrategySocket {};   // the other half is in another runtime — SharedPage staging + one connected fd (makeRemoteHalf)
 // ---------------------------------------------------------------------------
 // EntityLocale — runtime locale tag carried on Entity instances.
 // Not used for compile-time strategy resolution (that is StrategyFor's job);
@@ -65,9 +211,14 @@ using IsRemote = ::std::is_base_of<Remote, T>;
 // Priority order — Remote wins unconditionally so a remote entity of the
 // same tag type is still routed over a socket, not a ring:
 //
-//   1. IsRemote<CalleeTag>                        → StrategySocket
+//   1. IsRemote<either tag>                       → StrategySocket
 //   2. is_same<CallerTag, CalleeTag> && !Remote   → StrategyLMAX
 //   3. otherwise                                  → StrategyPipe
+//
+// Either side, not only the callee: the far half can be the producer or the
+// consumer, and the pair is one edge whichever end is out of the runtime.
+// Both Remote is refused at the call (Entity::call<P,C>): neither half would
+// run here, so this runtime has no frame to own.
 // ---------------------------------------------------------------------------
 // Base case: different non-remote tags, same machine → Pipe
 template<typename CallerTag, typename CalleeTag, typename = void>
@@ -79,10 +230,10 @@ struct StrategyFor<CallerTag, CalleeTag,
         ::std::is_same<CallerTag, CalleeTag>::value &&
         !IsRemote<CalleeTag>::value>>
 { using type = StrategyLMAX; };
-// Callee inherits Remote → Socket (beats same-type match)
+// Either tag inherits Remote → Socket (beats same-type match)
 template<typename CallerTag, typename CalleeTag>
 struct StrategyFor<CallerTag, CalleeTag,
-    ::std::enable_if_t<IsRemote<CalleeTag>::value>>
+    ::std::enable_if_t<IsRemote<CallerTag>::value || IsRemote<CalleeTag>::value>>
 { using type = StrategySocket; };
 // ---------------------------------------------------------------------------
 // PageFor<Strategy> — maps a strategy to its page type.
@@ -126,10 +277,10 @@ struct WrapStageIdentity
 // Universal transport primitive. Strategy is fixed at makePair time.
 //
 // LMAX path (in-process):
-//   writeRaw(Buffer&) — writes a Buffer* into a ring LBuffer slot.
-//                       Buffer lives on the call() stack frame; no copy.
-//   readRaw(Buffer&)  — reads the Buffer* from the ring slot and copies out.
-//                       Safe because call() blocks until consumer returns.
+//   writeRaw(Buffer&) — copies the frame into the ring-indexed scratch pool
+//                       and writes its MBuffer* into a ring LBuffer slot.
+//   readRaw(Buffer&)  — reads the MBuffer* from the ring slot and copies out
+//                       before marking the slot consumed.
 //
 // Pipe / Socket path (cross-process / networked):
 //   writeRaw(Buffer&) — stages Buffer into SharedPage, flushes to fd in chunks.
@@ -178,13 +329,12 @@ struct WrapStageIdentity
 //   (direct entity walk on the wrap side, LoadEvent-bootstrapped
 //   capability negotiation on the unwrap side) and WHY they differ.
 //
-//   LMAX + wrapping specifically: the ring's own zero-copy contract
-//   (write a pointer into the CALLER's own stack Buffer, valid because
-//   call() blocks until the consumer reads it) cannot survive a wrapper
-//   that grows the payload — there is no "caller's own stack Buffer"
-//   large enough, and no lifetime-safe place to put a bigger one that
-//   writeRaw() itself could own locally (its own frame is long gone by
-//   the time an async consumer gets to it). wrap_scratch_pool_ solves
+//   LMAX frames, wrapped or not: the ring carries a pointer, and the
+//   frame it points at has to outlive writeRaw() (the consumer reads it
+//   after writeRaw has returned, from another thread). The caller's own
+//   Buffer can't be that frame -- the produce body runs on a pool thread
+//   and may reuse it at once -- and a wrapper may grow the payload past
+//   Buffer::bufsize anyway. wrap_scratch_pool_ solves
 //   this WITHOUT any new synchronization: this MirrorBuffer is the sole
 //   producer for its pair (SPSC, same as the ring itself), so a local
 //   monotonic counter (wrap_scratch_next_seq_) that advances exactly
@@ -244,11 +394,11 @@ private:
      * else writes are the only way to make the answer trustworthy on both
      * sides of a pack.
      *
-     * ZERO ON THE SOCKET STRATEGY, and that is not an oversight to paper
-     * over: makePair<StrategySocket> repurposes both rid parameters as
-     * socket fds (see its own comment), so there is no RID to keep. A gate
-     * therefore cannot run on a cross-machine pair today, and says so rather
-     * than failing open silently.
+     * ON THE SOCKET STRATEGY each runtime holds only its own half
+     * (makeRemoteHalf). Its own end is its own RID; the far end is the RID
+     * the far runtime sent in the offer -- an identity in THAT runtime, never
+     * resolvable here. peerRid() on a remote half names the far node, it
+     * does not point at a local entity.
      */
     uint64_t     edge_from_rid_ = 0;   // the producer end
     uint64_t     edge_to_rid_   = 0;   // the consumer end
@@ -282,13 +432,13 @@ private:
     size_t            wrap_manifest_len_              = 0;
     Entity*           ephemeral_entities_[MAX_WRAP_STAGES] = {};
     size_t            ephemeral_count_                = 0;
-    // LMAX-wrap only. Allocated once, from owner->getArena(), by
+    // LMAX only. Allocated once, from owner->getArena(), by
     // buildWrapManifest — see its own comment for why allocation has to
     // happen there (out-of-line, where Entity is complete) rather than
     // inline in makePair's own specialization. Sized to lmax_page_'s own
-    // slot_count_ at allocation time; nullptr whenever no LMAX-scoped
-    // wrapper is attached (the ordinary, overwhelmingly common case),
-    // in which case writeRaw/readRaw's LMAX branch never touches it.
+    // slot_count_ at allocation time, for every LMAX pair (makePair
+    // refuses an LMAX pair with no owner, so there is always an arena);
+    // nullptr on Pipe/Socket, which never touch it.
     //
     // wrap_scratch_next_seq_ is PRODUCER-SIDE-ONLY bookkeeping — see the
     // class-level wire-protocol comment above for why this stays in
@@ -322,16 +472,54 @@ private:
     bool unwrap_failed_ = false;
     bool closed_ = false;
     const char* sideStr() const { return is_producer_ ? "PRODUCER" : "CONSUMER"; }
-    static void setBlocking(int fd)
+    /*
+     * THE LENGTH IN FRONT OF EVERY FD FRAME is four bytes, little-endian, on
+     * every build. It was a size_t, which is eight bytes natively and four in
+     * wasm32 -- invisible while both ends of an fd were one process, and a
+     * corrupt stream the first time a Socket pair's far end was a browser.
+     * Every target this builds for is little-endian, so the native layout IS
+     * the wire layout. A frame is capped by in_ anyway.
+     */
+    using FrameLen = uint32_t;
+    /*
+     * An fd that would block is WAITED on, not spun on: the loops below used
+     * to `continue` straight back into read/write, a busy core for as long as
+     * the peer was slow. A Socket fd is non-blocking whatever its flags say
+     * when it is an emscripten socket (recv answers EAGAIN until data
+     * arrives), so there it was a spin for the life of the connection.
+     *
+     * NO TIMEOUT. The wait blocks in the kernel until the fd is ready; a
+     * signal ends it the way it ends every blocked call in the runtime: the
+     * handlers are installed without SA_RESTART (WIRE_ROOT_SIGNAL_CONTEXT),
+     * so poll returns EINTR, the flag walk below sees the raise, and a raise
+     * that reached no thread's syscall is the watchdog's (ThreadPool.h).
+     * HUP and ERR count as ready; the read or write that follows reports them.
+     *
+     * Windows is the exception: an anonymous pipe there has no readiness to
+     * block on and no EINTR, so fdio::wait asks the pipe's state, and this
+     * checks the signals between asks.
+     *
+     * Answers the revents (0 when a signal or an error ended the wait),
+     * because a read side needs to see a hang-up: emscripten's pipe answers
+     * EAGAIN to a read at EOF instead of 0 and says so only through POLLHUP,
+     * so a reader that saw HUP and then EAGAIN is at the end.
+     */
+    static short waitFd(int fd, short events, const SignalContext& ctx)
     {
-        int flags = fcntl(fd, F_GETFL, 0);
-        if (flags != -1) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+        while (true)
+        {
+            if (ctx.isInterrupted() || ctx.isTerminated()) return 0;
+#ifdef _WIN32
+            const int r = fdio::wait(fd, events, 1);
+#else
+            const int r = fdio::wait(fd, events, -1);
+#endif
+            if (r > 0) return static_cast<short>(r);
+            if (r < 0 && errno != EINTR) return 0;
+        }
     }
-    static void setNonBlocking(int fd)
-    {
-        int flags = fcntl(fd, F_GETFL, 0);
-        if (flags != -1) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    }
+    static void setBlocking(int fd)    { fdio::blocking(fd, true); }
+    static void setNonBlocking(int fd) { fdio::blocking(fd, false); }
     // This strategy's own WireScope bit — the mask a stage's Scope()
     // result gets tested against at resolution time. No Entity/ontology
     // dependency at all, so (unlike resolveWrapChain/buildWrapManifest)
@@ -415,6 +603,57 @@ public:
                              MirrorBuffer& consumer,
                              PageType*     page);
     // -----------------------------------------------------------------------
+    // The remote half — StrategySocket.
+    //
+    // A pair whose other half runs in ANOTHER runtime is one MirrorBuffer
+    // here, not two: this runtime builds, owns and tears down only its own
+    // half, on one connected fd the broker opened (IWireRemote::RemoteStream
+    // on the asking side, the broker's accept on the serving side). Nothing
+    // here opens or connects a socket; a RID is never an fd.
+    //
+    // The far half is described to the far runtime by an OFFER: one frame on
+    // the fd before any stream frame, answered by one frame back. A packed
+    // half (packProducer/packConsumer) cannot be the offer -- it carries this
+    // process's page and pool pointers and its fd numbers -- so the offer is
+    // the pointer-free remainder: the far work function as "Tag.action", that
+    // tag's hash as the asking side has it, which role the far half plays,
+    // the edge's two RIDs, the wrap manifest, and config. The far runtime
+    // builds its own half from it and packs THAT for its own trampoline, so
+    // both work functions see exactly the contract they see in-process.
+    //
+    // The tag hash is what makes "same name, same code" a checked fact rather
+    // than an assumption between two unsigned runtimes: a far side whose
+    // loaded tag hashes differently refuses the offer, and both sides log why.
+    // -----------------------------------------------------------------------
+    static void makeRemoteHalf(MirrorBuffer& half,
+                               bool          produces,
+                               SharedPage*   page,
+                               int           fd,
+                               uint64_t      producer_rid,
+                               uint64_t      consumer_rid,
+                               Entity*       owner = nullptr);
+    static void teardownRemoteHalf(MirrorBuffer& half, SharedPage* page);
+    // Asking side: send the offer for the far half and read the answer.
+    // False with `why` filled when the far side refused or the link failed.
+    bool offerRemote(const Buffer& far_action, HASH_TYPE far_tag_hash,
+                     ::std::string& why);
+    // Serving side: read an offer off `fd` into this half's edge, manifest
+    // and config. Fills the far work function and the hash it was offered
+    // with, and whether THIS side produces. False if no whole offer arrived.
+    bool takeOffer(int fd, ::std::string& action, HASH_TYPE& tag_hash,
+                   bool& produces, const SignalContext& ctx);
+    // Serving side: the answer. Empty `why` accepts, and the accept carries
+    // this half's wrap manifest: when the far (asking) half consumes, the
+    // stages are the ones on THIS producer's entity, and only this side can
+    // name them. An asking producer already sent its own and ignores it.
+    bool answerOffer(int fd, const ::std::string& why, const SignalContext& ctx) const;
+    // Asking side, far half consuming: blocks until the far runtime closes
+    // its end (its consumer returned), a signal ends the wait, or the link
+    // fails. Reads and discards: the far consumer sends nothing on this fd.
+    static void awaitFarClose(int fd, const SignalContext& ctx);
+    // The fd this half carries, whichever direction it is.
+    int remoteFd() const { return is_producer_ ? write_fd_ : read_fd_; }
+    // -----------------------------------------------------------------------
     // buildWrapManifest(owner) — walks owner's typed_child_order_ (via
     // getTypedChildren/getTypedChild), filters to children tagged
     // "Wrapper" whose Scope() includes this pair's own currentScopeBit(),
@@ -425,9 +664,8 @@ public:
     // over to the consumer object directly (no reason to repeat the walk
     // — see makePair's own definition).
     //
-    // LMAX-strategy responsibility, additionally: if the resulting
-    // wrap_manifest_len_ > 0 AND active_ == ActiveStrategy::LMAX, this
-    // ALSO allocates wrap_scratch_pool_ — a lmax_page_->slot_count_-sized
+    // LMAX-strategy responsibility, additionally: whenever
+    // active_ == ActiveStrategy::LMAX, wrapped or not, this ALSO allocates wrap_scratch_pool_ — a lmax_page_->slot_count_-sized
     // array of MBuffer, from owner->getArena() — since that allocation
     // needs Entity complete (getArena()) exactly like the manifest walk
     // does, and needs to happen exactly once, at the same call site, for
@@ -516,22 +754,16 @@ public:
                     return false;
                 if (wrap_chain_len_ == 0)
                 {
-                    // Fast path — byte-identical to before this feature
-                    // existed: pointer into the CALLER's own stack Buffer.
-                    // Lifetime guaranteed by the call() frame blocking
-                    // contract, exactly as it always has been.
-                    LBuffer ptr_slot;
-                    const Buffer* ptr = &slot;
-                    ::std::memcpy(ptr_slot.buf, &ptr, sizeof(Buffer*));
-                    ptr_slot.written = sizeof(Buffer*);
-                    int retries = 0;
-                    while (lmax_page_->write(writer_rid_, ptr_slot) == UINT64_MAX)
-                    {
-                        if (bound_ctx_.isInterrupted() || bound_ctx_.isTerminated())
-                            return false;
-                        LMAXSequentialSharedPage::progressiveYield(retries);
-                    }
-                    return true;
+                    // Copied into the ring-indexed scratch pool, the same
+                    // as the wrap path below. The ring used to carry a
+                    // pointer to the CALLER's own Buffer, on the reasoning
+                    // that the call() frame blocks until it is read. It
+                    // does not: the produce body runs on a pool thread, so
+                    // this returns before the consumer copies out, and the
+                    // caller is free to reuse or leave that Buffer.
+                    MBuffer staged;
+                    staged.writeRaw(slot.buf, slot.written);
+                    return emitWrapped(staged);
                 }
                 // Wrap path — see this struct's own wire-protocol comment
                 // for the full reasoning. The caller's own slot can't be
@@ -542,8 +774,7 @@ public:
                 if (!directionAllows(true, "Wrap")) return false;
                 MBuffer staged;
                 staged.writeRaw(slot.buf, slot.written);
-                for (size_t i = 0; i < wrap_chain_len_; ++i)
-                    wrap_chain_[i]->Wrap(staged, bound_ctx_);
+                if (!wrapFrame(staged, 0)) return false;
                 return emitWrapped(staged);
             }
             case ActiveStrategy::Pipe:
@@ -555,8 +786,7 @@ public:
                 if (!directionAllows(true, "Wrap")) return false;
                 MBuffer staged;
                 staged.writeRaw(slot.buf, slot.written);
-                for (size_t i = 0; i < wrap_chain_len_; ++i)
-                    wrap_chain_[i]->Wrap(staged, bound_ctx_);
+                if (!wrapFrame(staged, 0)) return false;
                 return emitWrapped(staged);
             }
         }
@@ -587,19 +817,8 @@ public:
                 assert(lmax_page_ && "readRaw: null LMAX page");
                 const LBuffer* lbuf = lmaxAcquireBlocking(bound_ctx_);
                 if (!lbuf) return false;
-                if (wrap_chain_len_ == 0)
-                {
-                    // Fast path — unchanged.
-                    const Buffer* ptr = nullptr;
-                    ::std::memcpy(&ptr, lbuf->buf, sizeof(Buffer*));
-                    slot = *ptr;
-                    lmax_page_->markConsumed(next_read_seq_);
-                    ++next_read_seq_;
-                    return true;
-                }
-                // Wrap path — the ring carries a pointer into
-                // wrap_scratch_pool_ instead of the producer's own stack
-                // Buffer (see writeRaw's mirror-image comment). Copy out
+                // The ring carries a pointer into wrap_scratch_pool_ on
+                // both paths now (see writeRaw's mirror-image comment). Copy out
                 // BEFORE markConsumed, same discipline the fast path
                 // already follows, so the pool slot is free to be reused
                 // by a later write the instant this call returns.
@@ -609,8 +828,7 @@ public:
                 lmax_page_->markConsumed(next_read_seq_);
                 ++next_read_seq_;
                 if (wrap_chain_len_ && !directionAllows(false, "Unwrap")) return false;
-                for (size_t i = wrap_chain_len_; i-- > 0; )
-                    wrap_chain_[i]->Unwrap(frame, bound_ctx_);
+                if (!unwrapFrame(frame)) return false;
                 if (frame.written > Buffer::bufsize)
                 {
                     ::std::cerr << "[MirrorBuffer] readRaw: unwrapped LMAX payload ("
@@ -630,8 +848,7 @@ public:
                 if (!directionAllows(false, "Unwrap")) return false;
                 MBuffer frame;
                 if (!fillAndCopyInto(frame, bound_ctx_)) return false;
-                for (size_t i = wrap_chain_len_; i-- > 0; )
-                    wrap_chain_[i]->Unwrap(frame, bound_ctx_);
+                if (!unwrapFrame(frame)) return false;
                 if (frame.written > Buffer::bufsize)
                 {
                     ::std::cerr << "[MirrorBuffer] readRaw: unwrapped payload ("
@@ -645,6 +862,43 @@ public:
             }
         }
         return false;
+    }
+    /*
+     * Peels the chain off one frame, in reverse attach order, and ends the
+     * stream at a frame a stage refused (Unwrap answered false) rather than
+     * delivering it: the far side cannot get a frame past a stage this side
+     * holds, and a codec handed a corrupt frame does not pass on garbage.
+     */
+    /*
+     * Puts the chain on one frame, in attach order from `first`, and ends the
+     * stream at a frame a stage refused (Wrap answered false) rather than
+     * sending it: the mirror of unwrapFrame, so a frame leaves only past every
+     * stage that would let it. A refused write is the same false a producer
+     * body already handles from a full ring or a gone reader.
+     */
+    bool wrapFrame(MBuffer& frame, size_t first)
+    {
+        for (size_t i = first; i < wrap_chain_len_; ++i)
+        {
+            if (!wrap_chain_[i]->Wrap(frame, bound_ctx_))
+            {
+                ETCS_LOG("MirrorBuffer", "[" << sideStr() << "] a wrap stage refused a frame -- ending the stream.");
+                return false;
+            }
+        }
+        return true;
+    }
+    bool unwrapFrame(MBuffer& frame)
+    {
+        for (size_t i = wrap_chain_len_; i-- > 0; )
+        {
+            if (!wrap_chain_[i]->Unwrap(frame, bound_ctx_))
+            {
+                ETCS_LOG("MirrorBuffer", "[" << sideStr() << "] a wrap stage refused a frame -- ending the stream.");
+                return false;
+            }
+        }
+        return true;
     }
     // -----------------------------------------------------------------------
     // closeWrite — signals EOF to the consumer.
@@ -677,8 +931,10 @@ public:
                 if (tail.written == 0) continue;
                 // Wrapped by every stage BELOW this one, exactly as ordinary
                 // payload entering at this depth would be.
-                for (size_t j = i + 1; j < wrap_chain_len_; ++j)
-                    wrap_chain_[j]->Wrap(tail, bound_ctx_);
+                // A stage below that refuses the terminator keeps it in: the
+                // stream ends here either way, and nothing leaves past a
+                // stage that would not let it.
+                if (!wrapFrame(tail, i + 1)) break;
                 // emitWrapped, not stageAndFlush: this is a frame like any
                 // other and has to go out on whichever transport this pair
                 // actually is. See emitWrapped's own comment.
@@ -692,10 +948,14 @@ public:
                 if (lmax_page_) { lmax_page_->tombstone(); lmax_page_ = nullptr; }
                 break;
             case ActiveStrategy::Pipe:
-                if (write_fd_ != -1) { ::close(write_fd_); write_fd_ = -1; }
+                if (write_fd_ != -1) { fdio::close(write_fd_); write_fd_ = -1; }
                 break;
             case ActiveStrategy::Socket:
-                if (write_fd_ != -1) ::shutdown(write_fd_, SHUT_WR);
+                // A one-way fd (a link channel's pipe, NetworkProvider/Edge.h)
+                // has no direction to shut down: this half is its only user,
+                // so the end of the stream is closing it.
+                if (write_fd_ != -1 && fdio::shut(write_fd_, true) != 0 && errno == ENOTSOCK)
+                { fdio::close(write_fd_); write_fd_ = -1; }
                 break;
         }
     }
@@ -715,7 +975,13 @@ public:
     // explicit fail state instead of a deadline.
     //
     // Pipe:   closes read_fd_; the producer's next write fails EPIPE.
-    // Socket: shuts down the receive direction, same effect on the peer.
+    // Socket: closes read_fd_ too. Shutting down only the receive direction
+    //         is NOT the same effect on the peer: over TCP the far side is
+    //         never told, its writes keep succeeding into a socket that
+    //         discards them, and a remote producer streams forever. Closing
+    //         answers its next writes with a reset (EPIPE / ECONNRESET), the
+    //         same refusal a Pipe or LMAX producer gets. A Socket half is
+    //         one direction (makeRemoteHalf), so nothing else uses the fd.
     // LMAX:   nothing to do. The pair is one blocking call frame, so a
     //         consumer that returned has already ended its producer.
     //
@@ -727,12 +993,15 @@ public:
         switch (active_)
         {
             case ActiveStrategy::LMAX:
+                // The ring has no fd to close; its tombstone is the same
+                // fact. A writer reads it as EOF (writeRaw / emitWrapped).
+                if (lmax_page_) lmax_page_->tombstone();
                 break;
             case ActiveStrategy::Pipe:
-                if (read_fd_ != -1) { ::close(read_fd_); read_fd_ = -1; }
+                if (read_fd_ != -1) { fdio::close(read_fd_); read_fd_ = -1; }
                 break;
             case ActiveStrategy::Socket:
-                if (read_fd_ != -1) ::shutdown(read_fd_, SHUT_RD);
+                if (read_fd_ != -1) { fdio::close(read_fd_); read_fd_ = -1; }
                 break;
         }
     }
@@ -744,11 +1013,10 @@ public:
  * and the pair's own frame (busy, Entity::call), and neither has any
  * business reaching further into the transport than this.
  *
- * No-ops without a staging page. LMAX pairs are same-tag, in-module and
- * typed, so their produce side is not enqueued across a DSO boundary
- * and the frame that started it is the frame that ends it; a pair with
- * no page at all is one that failed to build. Both answer `not busy`,
- * which is the truthful answer for each.
+ * Both page types carry the count (ProducerLiveness, SharedPage.h): the
+ * produce trampoline enqueues its body for every strategy, LMAX included.
+ * A pair with no page at all is one that failed to build, and answers
+ * `not busy`.
  */
     // Returns the page it raised the count on -- the TOKEN, which
     // ProducerLiveGuard holds rather than re-reading this MirrorBuffer on the
@@ -756,21 +1024,32 @@ public:
     // (HTTPParser::Listen moving it into an arena-allocated ListenState), and
     // the move constructor nulls the source's transport handles by design.
     // Re-reading would then find no page and never decrement, and the pair's
-    // frame would wait out its whole timeout on a body that had in fact
-    // returned. What is being counted is the BODY, not the ownership.
-    SharedPage* producerEnter()
+    // frame would never be woken for a body that had in fact returned. What is being counted is the BODY, not the ownership.
+    ProducerLiveness* livePage() const
     {
-        if (shared_page_) shared_page_->producers_live.fetch_add(1, ::std::memory_order_acq_rel);
-        return shared_page_;
+        if (shared_page_) return shared_page_;
+        return lmax_page_;
     }
-    static void producerLeave(SharedPage* token)
+    ProducerLiveness* producerEnter()
     {
-        if (token) token->producers_live.fetch_sub(1, ::std::memory_order_acq_rel);
+        ProducerLiveness* p = livePage();
+        if (p) p->producers_live.fetch_add(1, ::std::memory_order_acq_rel);
+        return p;
+    }
+    static void producerLeave(ProducerLiveness* token)
+    {
+        if (token) token->producerLeft();
     }
     bool producerBusy() const
     {
-        return shared_page_
-            && shared_page_->producers_live.load(::std::memory_order_acquire) > 0;
+        ProducerLiveness* p = livePage();
+        return p && p->producers_live.load(::std::memory_order_acquire) > 0;
+    }
+    // Blocks until every produce body on this pair has left. No-op without a
+    // page: a pair with none is one that failed to build.
+    void awaitProducers()
+    {
+        if (ProducerLiveness* p = livePage()) p->awaitProducers();
     }
     // Non-advancing liveness check.
     bool hasData()
@@ -787,7 +1066,7 @@ public:
                 if (read_fd_ == -1) return false;
                 if (in_.read_offset < in_.written) return true;
                 in_.reset();
-                ssize_t bytes = ::read(read_fd_, in_.buf, MBuffer::bufsize - 1);
+                ssize_t bytes = fdio::read(read_fd_, in_.buf, MBuffer::bufsize - 1);
                 if (bytes > 0)
                 {
                     in_.written    = static_cast<size_t>(bytes);
@@ -832,7 +1111,7 @@ public:
     // Pack transport Buffer for cross-ABI handoff into the stub macro.
     //
     // Layout (read by unpack on the other side of the ABI boundary):
-    //   bool     is_lmax     — true on LMAX path
+    //   int      strategy    — ActiveStrategy: LMAX, Pipe or Socket
     //   bool     is_producer — true when packed by packProducer
     //   int      read_fd     — -1 on LMAX
     //   int      write_fd    — -1 on LMAX
@@ -861,8 +1140,11 @@ public:
     // handle pacing on the consumer side.
     void packConsumer(MBuffer& transport) const
     {
-        bool is_lmax = (active_ == ActiveStrategy::LMAX);
-        transport << is_lmax << false; // is_producer = false
+        const bool is_lmax = (active_ == ActiveStrategy::LMAX);
+        // The strategy, not "is it LMAX": unpack used to fold Socket into
+        // Pipe, which closed a socket on closeWrite (the pair's fd, closed
+        // again at teardown) and asserted on the -1 a socket half has.
+        transport << static_cast<int>(active_) << false; // is_producer = false
         transport << read_fd_ << write_fd_;
         transport << (is_lmax ? reinterpret_cast<uint64_t>(lmax_page_)
                                : reinterpret_cast<uint64_t>(shared_page_));
@@ -891,8 +1173,8 @@ public:
     }
     void packProducer(MBuffer& transport) const
     {
-        bool is_lmax = (active_ == ActiveStrategy::LMAX);
-        transport << is_lmax << true; // is_producer = true
+        const bool is_lmax = (active_ == ActiveStrategy::LMAX);
+        transport << static_cast<int>(active_) << true; // is_producer = true; see packConsumer
         transport << read_fd_ << write_fd_;
         transport << (is_lmax ? reinterpret_cast<uint64_t>(lmax_page_)
                                : reinterpret_cast<uint64_t>(shared_page_));
@@ -928,13 +1210,14 @@ public:
     // ever invoking the developer's own _implProduce_/_implConsume_ body.
     bool unpack(MBuffer& transport, Entity* handler = nullptr)
     {
-        bool     is_lmax        = false;
+        int      strategy       = static_cast<int>(ActiveStrategy::Pipe);
         bool     is_producer    = false;
         int      r              = -1;
         int      w              = -1;
         uint64_t rid_or_ptr     = 0;
         uint64_t wrap_scratch_p = 0;
-        transport >> is_lmax >> is_producer >> r >> w >> rid_or_ptr >> wrap_scratch_p;
+        transport >> strategy >> is_producer >> r >> w >> rid_or_ptr >> wrap_scratch_p;
+        const bool is_lmax = (strategy == static_cast<int>(ActiveStrategy::LMAX));
         is_producer_       = is_producer;
         next_read_seq_     = 0;
         wrap_scratch_pool_ = reinterpret_cast<MBuffer*>(wrap_scratch_p); // nullptr if 0, as intended
@@ -955,18 +1238,29 @@ public:
         }
         else
         {
-            assert(r != -1 && w != -1 && "[MirrorBuffer] unpack: invalid fds");
-            // Socket transport is fd-identical to Pipe at the unpack level;
-            // strategy distinction only matters in teardownPair.
-            active_      = ActiveStrategy::Pipe;
             shared_page_ = reinterpret_cast<SharedPage*>(rid_or_ptr);
             read_fd_     = r;
             write_fd_    = w;
             assert(shared_page_ && "[MirrorBuffer] unpack: null staging SharedPage");
-            // Producer gets non-blocking on both ends — it writes and moves on.
-            // Consumer gets blocking read so it waits for the producer's data.
-            if (is_producer_) { setNonBlocking(read_fd_); setNonBlocking(write_fd_); }
-            else              { setBlocking(read_fd_);    setNonBlocking(write_fd_); }
+            if (strategy == static_cast<int>(ActiveStrategy::Socket))
+            {
+                // One direction per half (the other fd is -1), non-blocking,
+                // and closeWrite/closeRead shut a direction down rather than
+                // closing the socket both halves share -- see makePair.
+                active_ = ActiveStrategy::Socket;
+                assert((is_producer_ ? w : r) != -1 && "[MirrorBuffer] unpack: invalid socket fd");
+                if (read_fd_  != -1) setNonBlocking(read_fd_);
+                if (write_fd_ != -1) setNonBlocking(write_fd_);
+            }
+            else
+            {
+                assert(r != -1 && w != -1 && "[MirrorBuffer] unpack: invalid fds");
+                active_ = ActiveStrategy::Pipe;
+                // Producer gets non-blocking on both ends — it writes and moves on.
+                // Consumer gets blocking read so it waits for the producer's data.
+                if (is_producer_) { setNonBlocking(read_fd_); setNonBlocking(write_fd_); }
+                else              { setBlocking(read_fd_);    setNonBlocking(write_fd_); }
+            }
         }
         resolveWrapChain(handler);
         return !unwrap_failed_;
@@ -1103,8 +1397,8 @@ private:
             {
                 assert(lmax_page_ && "emitWrapped: null LMAX page");
                 assert(wrap_scratch_pool_ &&
-                    "emitWrapped: LMAX pair has a wrap chain but no scratch pool -- "
-                    "buildWrapManifest should have allocated one alongside it.");
+                    "emitWrapped: LMAX pair has no scratch pool -- "
+                    "buildWrapManifest should have allocated one alongside the ring.");
                 if (!lmax_page_ || !wrap_scratch_pool_) return false;
                 // The frame must outlive this stack frame: the ring carries a
                 // POINTER, and the consumer reads it after this returns. The
@@ -1122,7 +1416,11 @@ private:
                 int retries = 0;
                 while (lmax_page_->write(writer_rid_, ptr_slot) == UINT64_MAX)
                 {
-                    if (bound_ctx_.isInterrupted() || bound_ctx_.isTerminated())
+                    // A full ring with its reader gone never drains: the
+                    // tombstone is the reader's EOF (closeRead), checked
+                    // here as well as the signals.
+                    if (lmax_page_->tombstoned.load(::std::memory_order_acquire)
+                        || bound_ctx_.isInterrupted() || bound_ctx_.isTerminated())
                         return false;
                     LMAXSequentialSharedPage::progressiveYield(retries);
                 }
@@ -1139,7 +1437,7 @@ private:
     // -----------------------------------------------------------------------
     // stageAndFlush<N> — stages a TBuffer<N> payload (plaintext Buffer on
     // the fast path, or the wrapped MBuffer on the wrap path) into
-    // shared_page_ as [size_t len][payload], then flushes to write_fd_.
+    // shared_page_ as [FrameLen len][payload], then flushes to write_fd_.
     // Generic over N so both callers in writeRaw share one implementation
     // rather than duplicating the staging logic per payload width.
     //
@@ -1149,8 +1447,8 @@ private:
     template<size_t N>
     bool stageAndFlush(const TBuffer<N>& payload)
     {
-        size_t len   = payload.written;
-        size_t total = sizeof(size_t) + len;
+        const FrameLen len = static_cast<FrameLen>(payload.written);
+        size_t total = sizeof(FrameLen) + len;
         char* dest = shared_page_->acquireWrite(static_cast<long long>(total));
         if (!dest)
         {
@@ -1164,8 +1462,8 @@ private:
                              ? "the pair was torn down under this write." : "staging page full."));
             return false;
         }
-        ::std::memcpy(dest, &len, sizeof(size_t));
-        if (len > 0) ::std::memcpy(dest + sizeof(size_t), payload.buf, len);
+        ::std::memcpy(dest, &len, sizeof(FrameLen));
+        if (len > 0) ::std::memcpy(dest + sizeof(FrameLen), payload.buf, len);
         return flushStaged(bound_ctx_);
     }
     // Drain shared_page_ to write_fd_ in chunks until empty or signal fires.
@@ -1182,11 +1480,11 @@ private:
         long long   sent = 0;
         while (sent < total)
         {
-            ssize_t n = ::write(write_fd_, src + sent, static_cast<size_t>(total - sent));
+            ssize_t n = fdio::write(write_fd_, src + sent, static_cast<size_t>(total - sent));
             if (n > 0) { sent += n; continue; }
             if (errno == EAGAIN || errno == EWOULDBLOCK)
             {
-                if (ctx.isInterrupted() || ctx.isTerminated()) return false;
+                if (!waitFd(write_fd_, POLLOUT, ctx)) return false;
                 continue;
             }
             ::std::cerr << "[" << sideStr() << "] flushStaged write error: "
@@ -1211,13 +1509,13 @@ private:
     template<size_t N>
     bool tryExtractInto(TBuffer<N>& out)
     {
-        if (in_.read_offset + sizeof(size_t) > in_.written) return false;
-        size_t len = 0;
-        ::std::memcpy(&len, in_.buf + in_.read_offset, sizeof(size_t));
-        in_.read_offset += sizeof(size_t);
+        if (in_.read_offset + sizeof(FrameLen) > in_.written) return false;
+        FrameLen len = 0;
+        ::std::memcpy(&len, in_.buf + in_.read_offset, sizeof(FrameLen));
+        in_.read_offset += sizeof(FrameLen);
         if (in_.read_offset + len > in_.written)
         {
-            in_.read_offset -= sizeof(size_t); // Rollback and wait for more data
+            in_.read_offset -= sizeof(FrameLen); // Rollback and wait for more data
             return false;
         }
         if (len > N)
@@ -1250,6 +1548,7 @@ private:
             ::std::cerr << "[" << sideStr() << "] fillAndCopyInto: read_fd is -1\n";
             return false;
         }
+        bool hung_up = false;
         while (true)
         {
             // Compact the buffer: move any unread trailing data to the front
@@ -1268,7 +1567,7 @@ private:
             size_t space = MBuffer::bufsize - 1 - in_.written;
             if (space == 0) return false; // Buffer full but still can't extract? Stream corrupt.
             // Read a chunk from the fd
-            ssize_t bytes = ::read(read_fd_, in_.buf + in_.written, space);
+            ssize_t bytes = fdio::read(read_fd_, in_.buf + in_.written, space);
             if (bytes > 0)
             {
                 in_.written += static_cast<size_t>(bytes);
@@ -1284,7 +1583,14 @@ private:
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK)
             {
-                if (ctx.isInterrupted() || ctx.isTerminated()) return false;
+                if (hung_up)
+                {
+                    ETCS_LOG("MirrorBuffer", "[" << sideStr() << "] Read EOF (hung up).");
+                    return false;
+                }
+                const short ev = waitFd(read_fd_, POLLIN, ctx);
+                if (!ev) return false;
+                hung_up = (ev & POLLHUP) != 0;
                 continue;
             }
             ::std::cerr << "[" << sideStr() << "] fillAndCopyInto read error: "
@@ -1335,11 +1641,11 @@ private:
         if (out_.written == 0) return true;
         while (true)
         {
-            ssize_t n = ::write(write_fd_, out_.buf, out_.written);
+            ssize_t n = fdio::write(write_fd_, out_.buf, out_.written);
             if (n > 0) { out_.reset(); return true; }
             if (errno == EAGAIN || errno == EWOULDBLOCK)
             {
-                if (ctx.isInterrupted() || ctx.isTerminated()) return false;
+                if (!waitFd(write_fd_, POLLOUT, ctx)) return false;
                 continue;
             }
             ::std::cerr << "[" << sideStr() << "] flush error: "
@@ -1350,10 +1656,11 @@ private:
     bool fill(const SignalContext& ctx)
     {
         if (read_fd_ == -1) return false;
+        bool hung_up = false;   // see waitFd
         while (true)
         {
             in_.reset();
-            ssize_t bytes = ::read(read_fd_, in_.buf, MBuffer::bufsize - 1);
+            ssize_t bytes = fdio::read(read_fd_, in_.buf, MBuffer::bufsize - 1);
             if (bytes > 0)
             {
                 in_.written    = static_cast<size_t>(bytes);
@@ -1367,7 +1674,10 @@ private:
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK)
             {
-                if (ctx.isInterrupted() || ctx.isTerminated()) return false;
+                if (hung_up) return false;
+                const short ev = waitFd(read_fd_, POLLIN, ctx);
+                if (!ev) return false;
+                hung_up = (ev & POLLHUP) != 0;
                 continue;
             }
             ::std::cerr << "[" << sideStr() << "] fill error: "
@@ -1423,8 +1733,8 @@ private:
 // ---------------------------------------------------------------------------
 struct ProducerLiveGuard
 {
-    SharedPage* token;
-    explicit ProducerLiveGuard(SharedPage* t) noexcept : token(t) {}
+    ProducerLiveness* token;
+    explicit ProducerLiveGuard(ProducerLiveness* t) noexcept : token(t) {}
     ~ProducerLiveGuard() { MirrorBuffer::producerLeave(token); }
     ProducerLiveGuard(const ProducerLiveGuard&)            = delete;
     ProducerLiveGuard& operator=(const ProducerLiveGuard&) = delete;
@@ -1445,8 +1755,10 @@ struct StreamWriteGuard
 // makePair explicit specializations — namespace scope (C++17).
 // ===========================================================================
 // ---- StrategyLMAX -----------------------------------------------------------
-// Ring carries Buffer* pointers — no payload copy.
-// Buffer lifetime is the call() stack frame, which blocks until consumer returns.
+// Ring carries MBuffer* pointers into wrap_scratch_pool_, which is allocated
+// from the owner's arena (buildWrapManifest). So an LMAX pair needs an owner:
+// one built without it has nowhere to stage a frame, and is refused here
+// rather than on its first write.
 template<>
 inline void MirrorBuffer::makePair<StrategyLMAX, LMAXSequentialSharedPage>(
     MirrorBuffer&             producer,
@@ -1457,6 +1769,8 @@ inline void MirrorBuffer::makePair<StrategyLMAX, LMAXSequentialSharedPage>(
     Entity*                   owner)
 {
     assert(page && "[MirrorBuffer] LMAX makePair: null page");
+    assert(owner && "[MirrorBuffer] LMAX makePair: null owner -- the scratch "
+                    "pool comes from the owner's arena");
     producer.active_        = MirrorBuffer::ActiveStrategy::LMAX;
     producer.lmax_page_     = page;
     producer.is_producer_   = true;
@@ -1506,7 +1820,7 @@ inline void MirrorBuffer::makePair<StrategyPipe, SharedPage>(
 {
     assert(page && "[MirrorBuffer] Pipe makePair: null staging page");
     int fds_data[2], fds_ack[2];
-    if (pipe(fds_data) < 0 || pipe(fds_ack) < 0)
+    if (fdio::pipe(fds_data) < 0 || fdio::pipe(fds_ack) < 0)
         throw ::std::runtime_error("[MirrorBuffer] Pipe makePair: pipe() failed");
  
     producer.active_      = MirrorBuffer::ActiveStrategy::Pipe;
@@ -1543,55 +1857,6 @@ inline void MirrorBuffer::makePair<StrategyPipe, SharedPage>(
                  << " C(r:" << consumer.read_fd_ << " w:" << consumer.write_fd_ << ")"
                  << " writer=" << writer_rid << " reader=" << reader_rid);
 }
-// ---- StrategySocket ---------------------------------------------------------
-// writer_rid repurposed as producer socket fd; reader_rid as consumer socket fd.
-// Entity is responsible for establishing the socket connection before calling.
-template<>
-inline void MirrorBuffer::makePair<StrategySocket, SharedPage>(
-    MirrorBuffer& producer,
-    MirrorBuffer& consumer,
-    SharedPage*   page,
-    uint64_t      writer_rid,
-    uint64_t      reader_rid,
-    Entity*       owner)
-{
-    assert(page && "[MirrorBuffer] Socket makePair: null staging page");
- 
-    int prod_fd = static_cast<int>(writer_rid);
-    int cons_fd = static_cast<int>(reader_rid);
-    assert(prod_fd >= 0 && "[MirrorBuffer] Socket makePair: invalid producer fd");
-    assert(cons_fd >= 0 && "[MirrorBuffer] Socket makePair: invalid consumer fd");
- 
-    producer.active_      = MirrorBuffer::ActiveStrategy::Socket;
-    producer.shared_page_ = page;
-    producer.is_producer_ = true;
-    producer.writer_rid_  = writer_rid;
-    producer.read_fd_     = -1;
-    producer.write_fd_    = prod_fd;
-    MirrorBuffer::setNonBlocking(producer.write_fd_);
- 
-    consumer.bound_ctx_   = producer.bound_ctx_;
-    consumer.active_      = MirrorBuffer::ActiveStrategy::Socket;
-    consumer.shared_page_ = page;
-    consumer.is_producer_ = false;
-    consumer.writer_rid_  = writer_rid;
-    consumer.read_fd_     = cons_fd;
-    consumer.write_fd_    = -1;
-    MirrorBuffer::setBlocking(consumer.read_fd_);
- 
-    if (owner)
-    {
-        producer.buildWrapManifest(owner);
-        consumer.wrap_manifest_len_ = producer.wrap_manifest_len_;
-        for (size_t i = 0; i < producer.wrap_manifest_len_; ++i)
-            consumer.wrap_manifest_[i] = producer.wrap_manifest_[i];
-    }
- 
-    if (producer.debug_ || consumer.debug_)
-        ETCS_LOG("MirrorBuffer", "Socket Pair Created."
-                 << " prod_fd=" << prod_fd << " cons_fd=" << cons_fd);
-}
- 
 // ===========================================================================
 // teardownPair explicit specializations — namespace scope (C++17).
 // ===========================================================================
@@ -1609,16 +1874,11 @@ inline void MirrorBuffer::teardownPair<StrategyLMAX, LMAXSequentialSharedPage>(
     // behavior. LMAX has no such mechanism, so the equivalent has to be
     // raised deliberately here.
     //
-    // Raising each side's own LOCAL-most authority (bound_ctx_ is the
-    // ScopeTag-derived context after the trampolines' own bindContext call,
-    // so .interrupt points at that scope's own Scope::Entry::flag) rather
-    // than anything further up: this must stop exactly this pair, not the
-    // entity and not the job that launched it -- precisely the granularity
-    // `kill <label> <index>` exists to express.
-    if (producer.bound_ctx_.interrupt)
-        producer.bound_ctx_.interrupt->store(1, ::std::memory_order_release);
-    if (consumer.bound_ctx_.interrupt)
-        consumer.bound_ctx_.interrupt->store(1, ::std::memory_order_release);
+    // No signal raised here. The frame's own producer and consumer hold the
+    // ctx the call was given, not the pair's scopes (the trampolines rebind
+    // their own unpacked copies), so a raise here reached whoever made the
+    // call. The frame has already waited for the produce body
+    // (awaitProducers) by the time it tears down.
     if (producer.debug_ || consumer.debug_)
         ETCS_LOG("MirrorBuffer", "LMAX teardown."
                  << " slots=" << (page ? page->slot_count_ : 0));
@@ -1639,7 +1899,7 @@ inline void MirrorBuffer::teardownPair<StrategyPipe, SharedPage>(
     if (producer.debug_ || consumer.debug_)
         ETCS_LOG("MirrorBuffer", "Pipe teardown.");
  
-    auto closefd = [](int& fd) { if (fd != -1) { ::close(fd); fd = -1; } };
+    auto closefd = [](int& fd) { if (fd != -1) { fdio::close(fd); fd = -1; } };
     closefd(producer.read_fd_);
     closefd(producer.write_fd_);
     closefd(consumer.read_fd_);
@@ -1650,25 +1910,184 @@ inline void MirrorBuffer::teardownPair<StrategyPipe, SharedPage>(
     consumer.shared_page_ = nullptr;
 }
  
-template<>
-inline void MirrorBuffer::teardownPair<StrategySocket, SharedPage>(
-    MirrorBuffer& producer,
-    MirrorBuffer& consumer,
-    SharedPage*   page)
+// ===========================================================================
+// The remote half — see the declarations' comment.
+// ===========================================================================
+namespace remote_detail
 {
-    if (producer.debug_ || consumer.debug_)
-        ETCS_LOG("MirrorBuffer", "Socket teardown.");
- 
-    // Socket fds are owned by the entity; we close our handle here.
-    auto closefd = [](int& fd) { if (fd != -1) { ::close(fd); fd = -1; } };
-    closefd(producer.write_fd_);
-    closefd(consumer.read_fd_);
- 
-    if (page) page->tombstone();
-    producer.shared_page_ = nullptr;
-    consumer.shared_page_ = nullptr;
+    // One frame each way, the same [FrameLen len][bytes] the stream frames
+    // use, so the offer is the first frame of the connection and not a
+    // second protocol. Blocking by wait, not by flags: the fd is already
+    // non-blocking, and a wait is what a signal can end.
+    inline bool sendAll(int fd, const char* p, size_t n, const SignalContext& ctx,
+                        short (*wait)(int, short, const SignalContext&))
+    {
+        while (n > 0)
+        {
+            ssize_t w = fdio::write(fd, p, n);
+            if (w > 0) { p += w; n -= static_cast<size_t>(w); continue; }
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+            {
+                if (!wait(fd, POLLOUT, ctx)) return false;
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+    inline bool recvAll(int fd, char* p, size_t n, const SignalContext& ctx,
+                        short (*wait)(int, short, const SignalContext&))
+    {
+        while (n > 0)
+        {
+            ssize_t r = fdio::read(fd, p, n);
+            if (r > 0) { p += r; n -= static_cast<size_t>(r); continue; }
+            if (r == 0) return false;   // the far end closed mid-frame
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+            {
+                if (!wait(fd, POLLIN, ctx)) return false;
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
 }
- 
+
+inline void MirrorBuffer::makeRemoteHalf(
+    MirrorBuffer& half,
+    bool          produces,
+    SharedPage*   page,
+    int           fd,
+    uint64_t      producer_rid,
+    uint64_t      consumer_rid,
+    Entity*       owner)
+{
+    assert(page && "[MirrorBuffer] makeRemoteHalf: null staging page");
+    assert(fd >= 0 && "[MirrorBuffer] makeRemoteHalf: no connected fd");
+    half.active_        = ActiveStrategy::Socket;
+    half.shared_page_   = page;
+    half.is_producer_   = produces;
+    half.writer_rid_    = producer_rid;
+    half.edge_from_rid_ = producer_rid;
+    half.edge_to_rid_   = consumer_rid;
+    // One direction per half, as unpack expects for Socket: the other fd is
+    // -1, so closeWrite/closeRead shut one direction of the one socket.
+    half.read_fd_       = produces ? -1 : fd;
+    half.write_fd_      = produces ? fd : -1;
+    setNonBlocking(fd);
+    // The wrap manifest is resolved on the PRODUCE side's entity, as makePair
+    // does; a serving consumer takes it from the offer instead.
+    if (owner && produces) half.buildWrapManifest(owner);
+    if (half.debug_)
+        ETCS_LOG("MirrorBuffer", "Remote half created. " << half.sideStr()
+                 << " fd=" << fd << " edge " << producer_rid << " -> " << consumer_rid);
+}
+
+inline void MirrorBuffer::teardownRemoteHalf(MirrorBuffer& half, SharedPage* page)
+{
+    if (half.debug_) ETCS_LOG("MirrorBuffer", "Remote half teardown.");
+    // This runtime owns its end of the connection: closing it is what the
+    // far half observes (EOF on its reads, EPIPE/reset on its writes), the
+    // same connection-drop behaviour a Pipe pair gets from its fds.
+    const int fd = half.remoteFd();
+    if (fd != -1) fdio::close(fd);
+    half.read_fd_  = -1;
+    half.write_fd_ = -1;
+    if (page) page->tombstone();
+    half.shared_page_ = nullptr;
+}
+
+inline bool MirrorBuffer::offerRemote(const Buffer& far_action, HASH_TYPE far_tag_hash,
+                                      ::std::string& why)
+{
+    const int fd = remoteFd();
+    // The far half plays the other role: this side producing means the far
+    // side consumes. Field order matches takeOffer; config stays terminal.
+    MBuffer offer;
+    offer << ::std::string(far_action.c_str()) << far_tag_hash << !is_producer_;
+    offer << edge_from_rid_ << edge_to_rid_;
+    packWrapManifest(offer);
+    offer.write(config.c_str());
+    const FrameLen len = static_cast<FrameLen>(offer.written);
+    if (!remote_detail::sendAll(fd, reinterpret_cast<const char*>(&len), sizeof(len), bound_ctx_, &waitFd)
+        || !remote_detail::sendAll(fd, offer.buf, offer.written, bound_ctx_, &waitFd))
+    { why = "the link failed while sending the offer"; return false; }
+    FrameLen alen = 0;
+    if (!remote_detail::recvAll(fd, reinterpret_cast<char*>(&alen), sizeof(alen), bound_ctx_, &waitFd))
+    { why = "the far side closed without answering the offer"; return false; }
+    if (alen == 0 || alen >= MBuffer::bufsize) { why = "the far side's answer is malformed"; return false; }
+    MBuffer answer;
+    if (!remote_detail::recvAll(fd, answer.buf, alen, bound_ctx_, &waitFd))
+    { why = "the far side closed mid-answer"; return false; }
+    answer.buf[alen] = '\0';
+    answer.written   = alen;
+    // '+' then the far producer's manifest, or '-' then the reason.
+    if (answer.buf[0] == '-')
+    {
+        why = ::std::string("the far side refused: ") + (answer.buf + 1);
+        return false;
+    }
+    if (answer.buf[0] != '+') { why = "the far side's answer is malformed"; return false; }
+    answer.read_offset = 1;
+    if (!is_producer_) unpackWrapManifest(answer);
+    return true;
+}
+
+inline bool MirrorBuffer::takeOffer(int fd, ::std::string& action, HASH_TYPE& tag_hash,
+                                    bool& produces, const SignalContext& ctx)
+{
+    setNonBlocking(fd);
+    FrameLen len = 0;
+    if (!remote_detail::recvAll(fd, reinterpret_cast<char*>(&len), sizeof(len), ctx, &waitFd))
+        return false;
+    if (len >= MBuffer::bufsize) return false;
+    MBuffer offer;
+    if (len && !remote_detail::recvAll(fd, offer.buf, len, ctx, &waitFd)) return false;
+    offer.buf[len] = '\0';
+    offer.written  = len;
+    offer >> action >> tag_hash >> produces;
+    offer >> edge_from_rid_ >> edge_to_rid_;
+    unpackWrapManifest(offer);
+    config.writeString(offer.restAsString().c_str());
+    return !action.empty();
+}
+
+inline bool MirrorBuffer::answerOffer(int fd, const ::std::string& why, const SignalContext& ctx) const
+{
+    MBuffer answer;
+    if (why.empty())
+    {
+        answer.writeRaw("+", 1);
+        packWrapManifest(answer);
+    }
+    else
+    {
+        answer.writeRaw("-", 1);
+        answer.writeRaw(why.data(), ::std::min(why.size(), Buffer::bufsize - 2));
+    }
+    const FrameLen len = static_cast<FrameLen>(answer.written);
+    return remote_detail::sendAll(fd, reinterpret_cast<const char*>(&len), sizeof(len), ctx, &waitFd)
+        && remote_detail::sendAll(fd, answer.buf, answer.written, ctx, &waitFd);
+}
+
+inline void MirrorBuffer::awaitFarClose(int fd, const SignalContext& ctx)
+{
+    char sink[256];
+    while (true)
+    {
+        ssize_t r = fdio::read(fd, sink, sizeof(sink));
+        if (r > 0) continue;
+        if (r == 0) return;
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        {
+            if (!waitFd(fd, POLLIN, ctx)) return;
+            continue;
+        }
+        return;   // reset: the far side is gone either way
+    }
+}
+
 } // namespace ETCS
  
 #endif // MIRRORBUFFER_H__

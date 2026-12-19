@@ -70,7 +70,7 @@
 
 namespace ETCS
 {
-struct LMAXSequentialSharedPage
+struct LMAXSequentialSharedPage : ProducerLiveness
 {
     // -----------------------------------------------------------------------
     // Slot geometry
@@ -99,12 +99,7 @@ struct LMAXSequentialSharedPage
     static_assert(SLOT_SIZE % SLOT_ALIGN == 0,
                   "Slot stride does not preserve sub-object alignment");
 
-    // The ring memcpys LBuffer across the ABI boundary. If TBuffer ever gains
-    // a non-trivial member this assert fires rather than the copy silently
-    // ceasing to be a memcpy. (The broader assert covering Buffer/BBuffer/
-    // MBuffer belongs next to the alias declarations in Buffer.h.)
-    static_assert(::std::is_trivially_copyable_v<LBuffer>,
-                  "LBuffer must stay trivially copyable — it crosses DSO and ring boundaries");
+    // LBuffer stays trivially copyable: asserted beside the aliases (Buffer.h).
 
     char*                  buffer;
     long long              slot_count_;
@@ -182,13 +177,17 @@ struct LMAXSequentialSharedPage
 
         page->tombstoned.store(false, ::std::memory_order_relaxed);
         page->reader_rid = reader_rid;
+        page->producers_live.store(0, ::std::memory_order_relaxed);
 
         return page;
     }
 
     uint64_t write(uint64_t writer_rid, const LBuffer& payload)
     {
-        assert(!tombstoned.load(::std::memory_order_relaxed));
+        // Refused, not asserted: a reader can close (tombstone) between a
+        // writer's own check and this call. UINT64_MAX is what the writer's
+        // retry loop already reads, and it rechecks the tombstone there.
+        if (tombstoned.load(::std::memory_order_acquire)) return UINT64_MAX;
 
         uint64_t seq;
         uint64_t consumer;
@@ -234,6 +233,18 @@ struct LMAXSequentialSharedPage
         copyPayload(dest, payload);
 
         frame->ready.store(true, ::std::memory_order_release);
+
+        // STORE -> LOAD, and it must not reorder. Producers on adjacent
+        // sequences are a Dekker pair: each stores its own ready, then reads
+        // the other's (the higher one's fast path reads the lower frame, the
+        // lower one's walk reads the higher). Release/acquire does not order a
+        // store before a later load (x86's store buffer reorders exactly this,
+        // ARM more freely), so both can miss each other and neither advances
+        // publisher_cursor_ past the gap. A later write heals it; the last
+        // write of a burst has none, and its frame is never consumed. With a
+        // seq_cst fence on every producer, at least one of the pair sees the
+        // other's frame and does the advance.
+        ::std::atomic_thread_fence(::std::memory_order_seq_cst);
 
         tryAdvancePublisher(seq);
         return seq;

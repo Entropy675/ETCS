@@ -14,11 +14,34 @@
 #include <iostream>
 #include <string>
 
-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+// THE KERNEL IO BACKEND. io_uring on Linux; a poll(2) loop where io_uring is
+// absent or forbidden: Android (its app seccomp policy refuses io_uring), or a
+// Linux build with ETCS_NO_IO_URING (a box without liburing, or a kernel or
+// container that blocks it). Both keep one contract: an IOCompletion whose
+// result is bytes or fd on success and -errno on failure, delivered through
+// enqueue.
+#if defined(__linux__) && !defined(__EMSCRIPTEN__) && !defined(__ANDROID__) && !defined(ETCS_NO_IO_URING)
+#define ETCS_IO_URING 1
+#elif (defined(__linux__) || defined(__ANDROID__)) && !defined(__EMSCRIPTEN__)
+#define ETCS_IO_POLL 1
+#endif
+
+#if defined(ETCS_IO_URING)
 #include <liburing.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
+#elif defined(ETCS_IO_POLL)
+#include <poll.h>
+#include <fcntl.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <unistd.h>
+#include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <list>
 #elif defined(_WIN32)
 #include <winsock2.h>
 #include <windows.h>
@@ -75,7 +98,7 @@ struct IOSubmission
     ::std::function<void(IOCompletion)> callback;
 
     uint64_t    timeout_ns = 0;
-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+#if defined(ETCS_IO_URING)
     __kernel_timespec ts = {};
 #endif
 };
@@ -126,21 +149,57 @@ private:
     struct TaskMetadata
     {
         ETCS::SignalContext ctx;
-        ::std::chrono::steady_clock::time_point signal_detected_at;
+        uint32_t signal_seen_at = 0;        // crossings() when the signal was first seen
+        uint32_t dump_at = 0;               // crossings() when the dump was requested
         bool is_terminating = false;
         bool dump_requested = false;
         bool cancel_requested = false;
+#ifdef _WIN32
+        HANDLE native_handle = nullptr;   // a real handle, closed when the task ends
+#else
         ::std::thread::native_handle_type native_handle;
+#endif
     };
+
+    /*
+ * THE WATCHDOG COUNTS CROSSINGS. A crossing is one bump of the crossing word
+ * (SignalContext.h): any raise anywhere, or any event the loader's ordering
+ * thread handles. A signalled task is measured by how many crossings the rest
+ * of the runtime has made since the one that first saw its signal -- causal
+ * progress it has fallen behind, never a clock. The watchdog sleeps on the
+ * word with no timeout and wakes only because it moved.
+ *
+ * Counted by difference of the word, not by watchdog wakes: several bumps
+ * can land before the watchdog runs, and how many it sees per wake depends
+ * on scheduling. The difference does not.
+ *
+ * The watchdog's own raises (the User1 dump request) bump the word too; they
+ * are subtracted (own_raises_), so a dump never counts toward its own cancel.
+ *
+ * A body ignoring its signal while nothing else moves is not failed until the
+ * next crossing. A second Ctrl-C is always one.
+ */
+    static constexpr uint32_t DUMP_AFTER_CROSSINGS   = 4;
+    static constexpr uint32_t CANCEL_AFTER_CROSSINGS = 5;
+
+    uint32_t own_raises_ = 0;   // watchdog thread only
+
+    uint32_t crossings() const
+    {
+        return ETCS::Crossings().load(::std::memory_order_acquire) - own_raises_;
+    }
 
     void watchdog_loop()
     {
+        uint32_t seen = ETCS::Crossings().load(::std::memory_order_acquire);
         while (!watchdog_stop_)
         {
-            ::std::this_thread::sleep_for(::std::chrono::milliseconds(100));
+            ETCS::WaitCrossing(seen);
+            seen = ETCS::Crossings().load(::std::memory_order_acquire);
+            if (watchdog_stop_) break;
 
             ::std::unique_lock<::std::mutex> lock(active_tasks_mutex_);
-            auto now = ::std::chrono::steady_clock::now();
+            const uint32_t now = crossings();
 
             for (auto it = active_tasks_.begin(); it != active_tasks_.end(); )
             {
@@ -153,23 +212,36 @@ private:
                 {
                     ETCS_LOG("ThreadPool:WATCHDOG", "Active signal detected for: " << meta.ctx.tag);
                     meta.is_terminating = true;
-                    meta.signal_detected_at = now;
+                    meta.signal_seen_at = now;
                     ++it;
                     continue;
                 }
 
-                auto duration = ::std::chrono::duration_cast<::std::chrono::milliseconds>(
-                    now - meta.signal_detected_at);
-                long long ms = duration.count();
+                const uint32_t crossed = now - meta.signal_seen_at;
 
-                if (ms > 400 && ms <= 500 && meta.ctx.user1 && !meta.dump_requested)
+                /*
+ * Thresholds, not a window. Several crossings can land between two passes,
+ * so `crossed` can jump from below DUMP to past CANCEL in one step; a
+ * [DUMP, CANCEL) window would then skip the dump and cancel a body that was
+ * never asked for its state. The dump comes first whenever it is reached,
+ * and the cancel waits for at least one crossing AFTER it.
+ */
+                if (crossed >= DUMP_AFTER_CROSSINGS && meta.ctx.user1 && !meta.dump_requested)
                 {
+                    ++own_raises_;   // before the store: this raise is not a crossing for anyone here
                     meta.ctx.user1->store(1, ::std::memory_order_release);
                     meta.dump_requested = true;
+                    meta.dump_at = now;
                     ETCS_LOG("ThreadPool:WATCHDOG", "Task '" << meta.ctx.tag << "' is hanging. Requested state dump (User1).");
+                    ++it;
+                    continue;
                 }
 
-                if (ms > 500 && !meta.cancel_requested)
+                const bool past_dump = meta.dump_requested
+                    ? (now - meta.dump_at) >= (CANCEL_AFTER_CROSSINGS - DUMP_AFTER_CROSSINGS)
+                    : crossed >= CANCEL_AFTER_CROSSINGS;   // no User1 to ask: straight to the cancel threshold
+
+                if (past_dump && !meta.cancel_requested)
                 {
                     {
                         ::std::lock_guard<::std::mutex> err_lock(error_mutex_);
@@ -178,10 +250,10 @@ private:
                     }
 
                     ETCS_LOG("ThreadPool:WATCHDOG", "CRITICAL: Task '" << meta.ctx.tag
-                              << "' ignored signals for 500ms. Parent: " << meta.ctx.parent
+                              << "' ignored signals for " << crossed << " crossings. Parent: " << meta.ctx.parent
                               << ". Requesting cancellation of thread " << it->first << " (one-shot).");
-    #if defined(__linux__) && !defined(__EMSCRIPTEN__)
-                    pthread_cancel(meta.native_handle);
+    #if defined(__linux__) && !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
+                    pthread_cancel(meta.native_handle);   // bionic has no pthread_cancel
     #elif defined(_WIN32)
                     TerminateThread(meta.native_handle, 0);
     #endif
@@ -193,24 +265,38 @@ private:
         }
     }
 
-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+#if defined(ETCS_IO_URING)
     static constexpr unsigned RING_ENTRIES = 256;
     struct io_uring ring_;
+
+    // Shutdown's wake: one NOP with no submission attached. The loop sees its
+    // completion, finds no IOSubmission, and re-reads io_stop_.
+    void wake_io()
+    {
+        ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+        struct io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
+        if (!sqe) { io_uring_submit(&ring_); sqe = io_uring_get_sqe(&ring_); }
+        if (!sqe) return;   // ring unusable: nothing left that could complete
+        io_uring_prep_nop(sqe);
+        io_uring_sqe_set_data(sqe, nullptr);
+        io_uring_submit(&ring_);
+    }
 
     void io_completion_loop()
     {
         while (!io_stop_)
         {
+            // No timeout: a completion or wake_io()'s NOP (shutdown) is the
+            // only thing that can change what this loop does next.
             struct io_uring_cqe* cqe = nullptr;
-            struct __kernel_timespec ts { .tv_sec = 0, .tv_nsec = 100'000'000 };
-            int ret = io_uring_wait_cqe_timeout(&ring_, &cqe, &ts);
+            int ret = io_uring_wait_cqe(&ring_, &cqe);
 
-            if (ret == -ETIME || ret == -EINTR)
+            if (ret == -EINTR)
                 continue;
 
             if (ret < 0)
             {
-                ETCS_LOG("ThreadPool:IO", "io_uring_wait_cqe_timeout error: " << ret);
+                ETCS_LOG("ThreadPool:IO", "io_uring_wait_cqe error: " << ret);
                 continue;
             }
 
@@ -254,6 +340,108 @@ private:
         }
     }
 
+#elif defined(ETCS_IO_POLL)
+    // PENDING: every submission not yet complete, in arrival order. A poll(2)
+    // pass watches each pending fd for the readiness its op needs (accept and
+    // recv: in; send: out), plus an eventfd that submit() and shutdown write, so
+    // a new op or a stop is seen at once. With no Timeout op pending the pass
+    // waits without a timeout: nothing but an fd, a submit or a stop can change
+    // what it should do. A ready op runs its syscall non-blocking (MSG_DONTWAIT;
+    // accept on a non-blocking listener) and completes; EAGAIN keeps it pending.
+    ::std::list<IOSubmission*> pending_;   // guarded by submit_mutex_
+    int wake_fd_ = -1;
+
+    // Only for IOOp::Timeout, which asks for a duration by its own definition.
+    static uint64_t now_ns()
+    {
+        return static_cast<uint64_t>(::std::chrono::duration_cast<::std::chrono::nanoseconds>(
+            ::std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    static int run_op(IOSubmission* s)
+    {
+        ssize_t r = -1;
+        switch (s->op)
+        {
+            case IOOp::Accept: r = ::accept(s->fd, nullptr, nullptr); break;
+            case IOOp::Recv:   r = ::recv(s->fd, s->buffer, s->buffer_len, MSG_DONTWAIT); break;
+            case IOOp::Send:   r = ::send(s->fd, s->buffer, s->buffer_len, MSG_DONTWAIT | MSG_NOSIGNAL); break;
+            default: return -EINVAL;
+        }
+        return r < 0 ? -errno : static_cast<int>(r);
+    }
+
+    void complete(IOSubmission* sub, int result)   // called WITHOUT submit_mutex_ held
+    {
+        IOCompletion completion { sub->op, sub->fd, result, sub->buffer, sub->buffer_len, sub->ctx, sub->callback };
+        auto cb = sub->callback; int pri = sub->priority; auto ctx = sub->ctx;
+        { ::std::lock_guard<::std::mutex> lock(submit_mutex_); sub_pool_.release(sub); }
+        if (!cb) return;
+        try { enqueue(pri, ctx, [cb, completion]() mutable { cb(completion); }); }
+        catch (const ::std::exception& e) { ETCS_LOG("ThreadPool:IO", "completion dropped: " << e.what()); }
+    }
+
+    void io_completion_loop()
+    {
+        ::std::vector<struct pollfd> fds;
+        ::std::vector<IOSubmission*> watched;
+        while (!io_stop_)
+        {
+            fds.clear(); watched.clear();
+            fds.push_back({ wake_fd_, POLLIN, 0 }); watched.push_back(nullptr);
+            int wait_ms = -1;
+            const uint64_t now = now_ns();
+            ::std::vector<IOSubmission*> due;
+            {
+                ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+                for (auto it = pending_.begin(); it != pending_.end(); )
+                {
+                    IOSubmission* s = *it;
+                    if (s->op == IOOp::Timeout)
+                    {
+                        if (s->timeout_ns <= now) { due.push_back(s); it = pending_.erase(it); continue; }
+                        uint64_t left = (s->timeout_ns - now) / 1'000'000 + 1;
+                        if (left > static_cast<uint64_t>(INT_MAX)) left = INT_MAX;
+                        if (wait_ms < 0 || left < static_cast<uint64_t>(wait_ms)) wait_ms = static_cast<int>(left);
+                    }
+                    else
+                    {
+                        fds.push_back({ s->fd, static_cast<short>(s->op == IOOp::Send ? POLLOUT : POLLIN), 0 });
+                        watched.push_back(s);
+                    }
+                    ++it;
+                }
+            }
+            for (IOSubmission* s : due) complete(s, -ETIME);
+            if (!due.empty()) continue;
+
+            const int n = ::poll(fds.data(), fds.size(), wait_ms);
+            if (n <= 0) continue;   // EINTR, or a Timeout op came due
+            if (fds[0].revents & POLLIN) { uint64_t v; (void)!::read(wake_fd_, &v, sizeof v); }
+            for (size_t i = 1; i < fds.size(); ++i)
+            {
+                if (!fds[i].revents) continue;
+                IOSubmission* s = watched[i];
+                {
+                    ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+                    auto it = ::std::find(pending_.begin(), pending_.end(), s);
+                    if (it == pending_.end()) continue;           // cancelled meanwhile
+                    pending_.erase(it);
+                }
+                const int r = run_op(s);
+                if (r == -EAGAIN || r == -EWOULDBLOCK)
+                {
+                    ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+                    pending_.push_back(s);                         // not really ready: keep waiting
+                    continue;
+                }
+                complete(s, r);
+            }
+        }
+    }
+
+    void wake_io() { if (wake_fd_ >= 0) { uint64_t one = 1; (void)!::write(wake_fd_, &one, sizeof one); } }
+
 #elif defined(_WIN32)
     HANDLE iocp_        = INVALID_HANDLE_VALUE;
     bool   iocp_closed_ = false;
@@ -266,13 +454,15 @@ private:
             ULONG_PTR completion_key    = 0;
             OVERLAPPED* overlapped      = nullptr;
 
+            // INFINITE: a completion or wake_io()'s empty post (shutdown) is
+            // the only thing that can change what this loop does next.
             BOOL ok = GetQueuedCompletionStatus(
-                iocp_, &bytes_transferred, &completion_key, &overlapped, 100);
+                iocp_, &bytes_transferred, &completion_key, &overlapped, INFINITE);
 
             if (!ok && !overlapped) continue;
 
             IOSubmission* sub = reinterpret_cast<IOSubmission*>(overlapped);
-            if (!sub) continue;
+            if (!sub) continue;   // wake_io's empty post: re-read io_stop_
 
             IOCompletion completion
             {
@@ -297,14 +487,19 @@ private:
             { ETCS_LOG("ThreadPool:IO", "completion dropped: " << e.what()); }
         }
     }
+    // Shutdown's wake: an empty completion packet, no OVERLAPPED attached.
+    void wake_io() { if (iocp_ != INVALID_HANDLE_VALUE) PostQueuedCompletionStatus(iocp_, 0, 0, nullptr); }
 #elif defined(__EMSCRIPTEN__)
-    // No kernel async IO (io_uring / IOCP). Completion thread is a park
-    // loop so start/stop lifecycle still works; submit() is a no-op refuse.
+    // No kernel async IO (io_uring / IOCP). The completion thread parks until
+    // shutdown so the start/stop lifecycle still works; submit() refuses.
+    ::std::mutex              io_park_mu_;
+    ::std::condition_variable io_park_cv_;
     void io_completion_loop()
     {
-        while (!io_stop_)
-            ::std::this_thread::sleep_for(::std::chrono::milliseconds(100));
+        ::std::unique_lock<::std::mutex> lock(io_park_mu_);
+        io_park_cv_.wait(lock, [this] { return io_stop_.load(); });
     }
+    void wake_io() { ::std::lock_guard<::std::mutex> lock(io_park_mu_); io_park_cv_.notify_all(); }
 #endif
 
     struct Task
@@ -362,8 +557,10 @@ private:
         bool expected = false;
         if (!io_cleaned_up_.compare_exchange_strong(expected, true))
             return;
-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+#if defined(ETCS_IO_URING)
         io_uring_queue_exit(&ring_);
+#elif defined(ETCS_IO_POLL)
+        if (wake_fd_ >= 0) { ::close(wake_fd_); wake_fd_ = -1; }
 #elif defined(_WIN32)
         if (iocp_ != INVALID_HANDLE_VALUE)
         {
@@ -410,9 +607,13 @@ public:
         // designed to be first-constructed at any point, by any caller.
         ETCS::MemoryArena::getInstance();
 
-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+#if defined(ETCS_IO_URING)
         if (io_uring_queue_init(RING_ENTRIES, &ring_, 0) < 0)
             throw ::std::runtime_error("[IO] Failed to init io_uring");
+#elif defined(ETCS_IO_POLL)
+        wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (wake_fd_ < 0)
+            throw ::std::runtime_error("[IO] Failed to create the poll wake fd");
 #elif defined(_WIN32)
         iocp_ = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
         if (!iocp_ || iocp_ == INVALID_HANDLE_VALUE)
@@ -440,6 +641,19 @@ public:
         workers_.reserve(threads);
         for (size_t i = 0; i < threads; ++i)
         {
+            /*
+ * A THREAD THAT WAS NOT CREATED IS REPORTED HERE, because this is the only
+ * point that knows the number. ::std::thread's constructor throws when the
+ * platform refuses; escaping, it surfaces on the web inside a module's static
+ * init as a bare `unreachable` with no count and no name.
+ *
+ * IT CARRIES ON WITH WHAT IT GOT rather than unwinding. A pool of six where
+ * eight were asked for still runs every queued task, with less overlap; a pool
+ * that threw here leaves workers_started_ true and no workers at all, so every
+ * later enqueue waits on a condition variable nobody will signal.
+ */
+            try
+            {
             workers_.emplace_back([this]()
             {
                 while (true)
@@ -457,9 +671,11 @@ public:
                         ::std::lock_guard<::std::mutex> lock(active_tasks_mutex_);
                         TaskMetadata meta;
                         meta.ctx                = task.ctx;
-                        meta.signal_detected_at  = ::std::chrono::steady_clock::now();
 #ifdef _WIN32
-                        meta.native_handle = GetCurrentThread();
+                        // GetCurrentThread() is a pseudo-handle: used by the
+                        // watchdog it would name the watchdog.
+                        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                                        &meta.native_handle, THREAD_TERMINATE, FALSE, 0);
 #else
                         meta.native_handle = pthread_self();
 #endif
@@ -476,14 +692,38 @@ public:
 
                     {
                         ::std::lock_guard<::std::mutex> lock(active_tasks_mutex_);
+#ifdef _WIN32
+                        auto done = active_tasks_.find(::std::this_thread::get_id());
+                        if (done != active_tasks_.end() && done->second.native_handle)
+                            CloseHandle(done->second.native_handle);
+#endif
                         active_tasks_.erase(::std::this_thread::get_id());
                     }
                 }
             });
+            }
+            catch (const ::std::exception& e)
+            {
+                ETCS_LOG("ThreadPool", "worker " << (i + 1) << " of " << threads
+                         << " could not be created: " << e.what()
+                         << " -- running with " << workers_.size() << ".");
+                break;
+            }
         }
+        ETCS_LOG("ThreadPool", "workers started: " << workers_.size() << " of "
+                 << threads << " requested.");
 
-        watchdog_thread_ = ::std::thread(&ThreadPool::watchdog_loop, this);
-        io_thread_       = ::std::thread(&ThreadPool::io_completion_loop, this);
+        // The watchdog and the io loop are not optional the way a worker is:
+        // one notices a wedged task, the other brings completions back. A
+        // failure is reported as the degradation it is.
+        try { watchdog_thread_ = ::std::thread(&ThreadPool::watchdog_loop, this); }
+        catch (const ::std::exception& e)
+        { ETCS_LOG("ThreadPool", "no watchdog thread: " << e.what()
+                   << " -- a task that wedges will not be noticed."); }
+        try { io_thread_ = ::std::thread(&ThreadPool::io_completion_loop, this); }
+        catch (const ::std::exception& e)
+        { ETCS_LOG("ThreadPool", "no io completion thread: " << e.what()
+                   << " -- queued io will be submitted and never reaped."); }
         s_alive.store(true, ::std::memory_order_release);
     }
 
@@ -523,7 +763,7 @@ public:
 
     bool submit(IOSubmission&& sub)
     {
-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+#if defined(ETCS_IO_URING)
         ::std::lock_guard<::std::mutex> lock(submit_mutex_);
 
         IOSubmission* heap_sub = sub_pool_.acquire();
@@ -581,6 +821,52 @@ public:
 
         io_uring_sqe_set_data(sqe, heap_sub);
         io_uring_submit(&ring_);
+
+#elif defined(ETCS_IO_POLL)
+        IOSubmission* heap_sub = nullptr;
+        {
+            ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+            heap_sub = sub_pool_.acquire();
+            *heap_sub = ::std::move(sub);
+        }
+        switch (heap_sub->op)
+        {
+            case IOOp::Close:
+                complete(heap_sub, ::close(heap_sub->fd) < 0 ? -errno : 0);
+                return true;
+            case IOOp::Cancel:
+            {
+                // every pending op on this fd completes with -ECANCELED
+                // (IORING_ASYNC_CANCEL_ALL's meaning); the cancel itself has no
+                // callback, as on io_uring
+                ::std::vector<IOSubmission*> gone;
+                {
+                    ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+                    for (auto it = pending_.begin(); it != pending_.end(); )
+                        if ((*it)->op != IOOp::Timeout && (*it)->fd == heap_sub->fd) { gone.push_back(*it); it = pending_.erase(it); }
+                        else ++it;
+                    sub_pool_.release(heap_sub);
+                }
+                for (IOSubmission* g : gone) complete(g, -ECANCELED);
+                wake_io();
+                return true;
+            }
+            case IOOp::Timeout:
+                heap_sub->timeout_ns += now_ns();   // relative -> a deadline
+                break;
+            case IOOp::Accept:
+            {
+                const int fl = ::fcntl(heap_sub->fd, F_GETFL, 0);   // a ready listener must not block a second accept
+                if (fl >= 0 && !(fl & O_NONBLOCK)) ::fcntl(heap_sub->fd, F_SETFL, fl | O_NONBLOCK);
+                break;
+            }
+            default: break;
+        }
+        {
+            ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+            pending_.push_back(heap_sub);
+        }
+        wake_io();
 
 #elif defined(_WIN32)
         ::std::lock_guard<::std::mutex> lock(submit_mutex_);
@@ -676,10 +962,13 @@ public:
 
         ETCS_LOG("ThreadPool", "static drain triggered...");
         io_stop_ = true;
+        wake_io();   // every backend's completion loop waits with no timeout
         if (io_thread_.joinable()) io_thread_.join();
         cleanup_io();
 
         watchdog_stop_ = true;
+        ETCS::Cross();   // a bump, not a bare wake: a wake that lands between the
+                         // watchdog's stop check and its wait would be lost
         if (watchdog_thread_.joinable()) watchdog_thread_.join();
 
         {
@@ -688,10 +977,11 @@ public:
         }
         condition_.notify_all();
 
-        ETCS_LOG("ThreadPool", "cushion wait for threads...");
-        ::std::this_thread::sleep_for(::std::chrono::milliseconds(101)); // intentional delay so this doesn't go too fast... 
-        // this sleep also allows any unload event in transit to resolve in worst case within 100ms
-        ETCS_LOG("ThreadPool", "done cushion waiting for threads...");
+        // No cushion before the joins: a worker leaves only once stop_ is set
+        // AND the queue is empty, so every queued task still runs, and the
+        // joins below wait for it. An unload recheck in transit is not ours
+        // to wait for: PendingUnloadRegistry::join_all on the exit path joins
+        // those threads.
 
         /*
  * NEVER JOIN THE THREAD WE ARE RUNNING ON, and this is not a theoretical
