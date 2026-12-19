@@ -15,9 +15,20 @@
 // cooperative stop, claimed by anything with a loop in it; Thread is the actor
 // that owns signal authority, carries a closure, and can detach children.
 //
-// So VulkanSurface stays Threaded and is NOT a Thread: it has a frame loop, it
-// is not an actor running scripts. That distinction is worth keeping sharp,
+// So an entity with a frame loop stays Threaded and is NOT a Thread: it has a
+// loop, it is not an actor running scripts. That distinction is worth keeping sharp,
 // because the two answer different questions and the wire only covers the first.
+//
+// A VIEW DOES NOT CLAIM THE LOOP ITSELF. Threaded refines Causal and Gate, and
+// so does View, so the two are exclusive siblings: an Agent or Drawable that
+// runs a frame loop OWNS a Threaded child that is the loop, the way an agent
+// owns its body rather than being composed of it. Two skins, and halting the
+// loop is a crossing its owner pays for.
+//
+// RAISES ARE PAID DOWN THE CLOSURE TREE. A detached child is placed under the
+// thread that detached it, so that thread is its environment and pays one
+// unit for every signal it sends down. A cascade costs one unit per thread it
+// reaches, and a parent with nothing ordered cannot signal its children.
 //
 // Lineage lives in ThreadBase (which composes ThreadedBase), not here -- the
 // rule Drawable.h states at length and for the same mechanical reason: the
@@ -39,7 +50,8 @@
 // held by unique_ptr specifically so its address stays stable across vector
 // growth, and arena-allocated entities have stable addresses by construction.
 // It is the third hand-rolled copy of the entity graph found in this ontology,
-// after etcs_mark_pixel_path and Scene3D::m_viewers.
+// after a hand-written image-owner walk and a scene's list of its viewers
+// (both since replaced by Observable).
 //
 // THE DAG IS THE PARENT EDGE. A thread that detaches another is that thread's
 // parent, so "which jobs did this one start" is getTypedChildren and needs no
@@ -54,6 +66,8 @@ public:
     // What this thread is executing -- a script name, a label. Identity of the
     // work, not a handle to it: the work itself is the leaf's business.
     virtual ETCS::Buffer Script() = 0;
+    // Raise is on the wire (IWireThread), beside Detach and Signals, because
+    // core is what sends it. ThreadBase answers it.
 
     /*
      * Detach is INHERITED FROM THE WIRE (ETCS::IWireThread), not declared here,

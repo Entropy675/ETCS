@@ -1,9 +1,11 @@
 #ifndef BASE_THREADED_H__
 #define BASE_THREADED_H__
 #include "Threaded.h"
+#include "CausalBase.h"
+#include "GateBase.h"
 
-// The latch lives here for the reason LifecycleBase and DeletableBase give for
-// theirs, and this one is asked for from a teardown path where a second caller
+// The latch lives here for the reason LifecycleBase gives for its Release and
+// Delete latches, and this one is asked for from a teardown path where a second caller
 // is normal. Atomic because the callers are genuinely concurrent: the arena's
 // retire, a script's Delete, and the body polling Halted() are three threads.
 //
@@ -14,9 +16,21 @@
 //
 // Shape defaults to Held: a type claims this because it owns a body that runs.
 // A leaf whose bodies really are Passing overrides.
-ETCS_SUPERTYPE_BASE(Threaded)
+//
+// A THREADED THING IS A CAUSAL BODY WITH A SKIN, so the base refines
+// CausalBase and GateBase. Its skin only closes: Halt is the Close, asked from
+// outside, and once halted the skin never opens again -- the same one-way
+// shape as Release and Delete. So the family answers the Gate verbs itself:
+// IsOpen is "not halted", Close is Halt, and Open refuses after a halt. What
+// crosses that skin are the signals a Thread takes (ThreadBase::Raise); a
+// halted body takes none.
+ETCS_SUPERTYPE_BASE(Threaded), public CausalBase<Derived>, public GateBase<Derived>
 {
     ETCS_MAKE_INSTANCE(Threaded)
+
+    bool OpenConcrete(const ETCS::Buffer&) override final { return !Halted(); }
+    bool CloseConcrete() override final { Halt(); return true; }
+    bool IsOpenConcrete() const override final { return !Halted(); }
 
     /*
  * True if THIS call placed the request, false if one was already standing.
@@ -42,8 +56,8 @@ ETCS_SUPERTYPE_BASE(Threaded)
  *   script's Delete, the body's own poll), and it has to be answered before
  *   the tag write, which can be refused.
  *
- *   Halted() is polled from frame loops -- VulkanSurface::Retired() is the
- *   first question ProduceFrames and ConsumeFrames ask on every tick. That is
+ *   Halted() is checked each tick by frame loops -- the first question a
+ *   loop's tick asks, every time round. That is
  *   an atomic load; hasTag is a mutex and a map lookup.
  *
  * So the flag is the RECORD and the atomic is the LATCH, written together on
@@ -123,12 +137,15 @@ ETCS_SUPERTYPE_BASE(Threaded)
 
     // Refused, because owning a body is not being an actor. A Thread overrides
     // this (ontology/ThreadBase.h); everything else that merely has a loop --
-    // VulkanSurface's frame producer, say -- correctly says no. Same shape as
-    // Resizable_::ResizeTo defaulting false.
+    // an entity with a frame loop, say -- correctly says no.
     uint64_t Detach(const ETCS::Buffer&) override { return 0; }
 
     // No signal authority either, and for the same reason. See IWireThread.
     ETCS::SignalContext Signals() override { return ETCS::SignalContext{}; }
+
+    // Nothing to raise without signal authority: a body with a loop is halted
+    // (its skin closed), not signalled. A Thread overrides this.
+    bool Raise(const ETCS::Buffer&) override { return false; }
 
 private:
     ::std::atomic<bool> m_halted{false};

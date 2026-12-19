@@ -3,6 +3,9 @@
 
 
 #include "../core_defs.h"
+#include <algorithm>
+#include <cstdint>
+#include <vector>
 
 // ---------------------------------------------------------------
 // Orderable
@@ -103,8 +106,8 @@ public:
 
     /*
  * Re-establish this entity's position in whatever ordered list holds
- * it. Concrete at the family level, like Pixels_'s buffer and
- * Resizable_'s listener set: the mechanism is finding the list and
+ * it. Concrete at the family level, like ObservableBase's edge
+ * registry: the mechanism is finding the list and
  * marking its ordered view stale, which is backend-independent and
  * has no business being reimplemented per leaf.
  *
@@ -131,6 +134,75 @@ public:
     {
         if (ETCS::Entity* p = getParent()) p->reorderTypedChild(getRID());
     }
-};
+    /*
+ * THE CROSS-TYPE KEY. operator< orders one concrete type's own list (RIDList
+ * sorts each tag's members by it) and cannot compare two unrelated leaves:
+ * requiring that would be requiring a lie. A reader merging several types'
+ * lists in one order -- a parent stacking its children, a queue of mixed jobs
+ * -- needs a scalar every member can answer whatever it is, and this is it.
+ * Lower comes first; ties keep each list's own operator< order, so merge with
+ * a stable sort.
+ *
+ * Concrete and 0 by default: most members never share a merged order with
+ * another type and should not have to answer.
+ */
+    virtual int32_t Order() const { return 0; }
 
+    /*
+ * WHAT IS NEAR ME, bounded, in the holding list's own order -- the read half
+ * of Reorder() above, concrete for the same reason: the mechanism is finding
+ * the list that holds me and asking it, which no leaf should rewrite.
+ *
+ * THE CENTRE IS NEVER A PARAMETER. It asks the list that HOLDS this entity --
+ * its parent's, never a global one -- so "near" is always relative to where
+ * the entity stands, and there is no process-wide "which is on top" because
+ * there is no process-wide frame to ask it in.
+ *
+ * `before` and `after` are counts, because counts are what the comparison
+ * alone delivers. Every index -- a sorted vector, a kd-tree choosing which
+ * coordinate operator< reads at each level, an interval tree -- answers "the
+ * n on either side of me" by walking its own structure with operator<; a
+ * radius would need a metric this family does not have. What varies between
+ * indexes is only the list, and RIDList dispatches its ordered reads through
+ * function pointers, so a spatial list fills those in and this does not
+ * change.
+ *
+ * Bounded reads are also what make residency expressible: storage for a
+ * family read only in neighbourhoods is bounded by "how much is near at
+ * once", and its slots are reused as the frame of reference moves.
+ *
+ * Returns this entity's own index within `out`, or SIZE_MAX when no list holds
+ * it -- a root-level entity, or one already removed. Neither is an error.
+ */
+    size_t Neighbourhood(size_t before, size_t after, ::std::vector<ETCS::RID>& out)
+    {
+        out.clear();
+        ETCS::Entity* p = getParent();
+        if (!p) return static_cast<size_t>(-1);
+
+        ::std::vector<ETCS::RID> ordered;
+        if (!p->collectSiblingOrder(getRID(), ordered)) return static_cast<size_t>(-1);
+
+        size_t self_at = static_cast<size_t>(-1);
+        for (size_t i = 0; i < ordered.size(); ++i)
+            if (ordered[i] == getRID()) { self_at = i; break; }
+        if (self_at == static_cast<size_t>(-1)) return static_cast<size_t>(-1);
+
+        const size_t lo = (self_at > before) ? (self_at - before) : 0;
+        const size_t hi = ::std::min(ordered.size(), self_at + after + 1);
+        out.assign(ordered.begin() + static_cast<long>(lo),
+                   ordered.begin() + static_cast<long>(hi));
+        return self_at - lo;
+    }
+
+    // Is anything holding me in an order at all? The cheap half of the
+    // question above.
+    bool Resident()
+    {
+        ETCS::Entity* p = getParent();
+        if (!p) return false;
+        ::std::vector<ETCS::RID> ordered;
+        return p->collectSiblingOrder(getRID(), ordered);
+    }
+};
 #endif

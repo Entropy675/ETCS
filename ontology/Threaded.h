@@ -10,7 +10,7 @@
 //
 // Claims IWireThread, which core/InterfaceWire.h declared and left unclaimed.
 // It is claimed now because the gap it named stopped being an argument: a frame
-// producer holds a `VulkanSurface&` for a window's lifetime, and every guard
+// producer holds a reference to the entity it draws for that entity's lifetime, and every guard
 // available to it is a question it must dereference the object to ask. Adding
 // another predicate narrows the window between check and use; it cannot close
 // it. Measured -- a Retired() check on that loop moved the fault rate by less
@@ -27,14 +27,14 @@
 // WHATEVER SCHEDULES IS Thread, which refines this one (ontology/Thread.h). The
 // pair reads in one direction: this family is the LESS strict of the two, held
 // by anything with a body to stop, while a Thread additionally owns signal
-// authority and a closure and can detach children. So VulkanSurface is Threaded
-// and is not a Thread -- it has a frame loop, it is not an actor. Claiming
+// authority and a closure and can detach children. So an entity with a frame
+// loop is Threaded and is not a Thread -- it has a loop, it is not an actor. Claiming
 // Thread claims this cumulatively; claiming both Bases is a redundant claim and
 // a compile error.
 //
 // Cooperative, not preemptive. Halt sets a flag; it does not join or cancel. A
-// body that never polls Halted() is not stopped by this, which is honest rather
-// than weak -- the alternative is killing a thread mid-Vulkan-call.
+// body that never checks Halted() is not stopped by this, which is honest rather
+// than weak -- the alternative is killing a thread mid-call into a device.
 //
 // IWireThread first and non-virtual, load-bearing for the reason every wire
 // carries: the runtime reinterprets the registered interface pointer as a wire
@@ -53,7 +53,7 @@ public:
     // and which were already leaving, rather than calling both a timeout.
     bool Halt() override = 0;
 
-    // What a running body polls. Cheap, and readable without touching state a
+    // What a running body checks each time round. Cheap, and readable without touching state a
     // reclaim is about to take apart -- which is the entire point.
     bool Halted() const override = 0;
 

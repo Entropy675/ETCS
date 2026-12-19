@@ -1,6 +1,8 @@
 #ifndef BASE_LIFECYCLE_H__
 #define BASE_LIFECYCLE_H__
 #include "Lifecycle.h"
+#include <atomic>
+#include <type_traits>
 
 // The once-only guarantee lives HERE, not in the leaves, and that is the whole
 // reason this base exists rather than the family being a bare interface.
@@ -45,8 +47,8 @@ ETCS_SUPERTYPE_BASE(Lifecycle)
         static_cast<Derived*>(this)->ReleaseConcrete();
         // Delete is NOT called from here, and the obvious version of that hangs:
         //
-        //     DestroyEvent::operator()  <-  VulkanSurface::DeleteConcrete
-        //                               <-  LifecycleBase<VulkanSurface>::Release
+        //     DestroyEvent::operator()  <-  Leaf::DeleteConcrete
+        //                               <-  LifecycleBase<Leaf>::Release
         //
         // Delete's body is a blocking request to the loader to destroy this RID,
         // and Release runs from inside the arena walk already destroying it, so
@@ -57,7 +59,7 @@ ETCS_SUPERTYPE_BASE(Lifecycle)
          * RELEASING IS A STATE CHANGE, and this is the funnel for it.
          *
          * `override final` and gated on an exchange, so every path that ends a
-         * type's hold on what it owns -- DeletableBase::Delete, and
+         * type's hold on what it owns -- Delete below, and
          * etcs_retire_entity's own Release call -- runs this exactly once. That
          * makes it the lifecycle counterpart to tagModifyImpl and addTagImpl:
          * anything observing this entity has just gone out of date, whether or
@@ -87,8 +89,41 @@ ETCS_SUPERTYPE_BASE(Lifecycle)
     void Establish()          { m_established = true; }
     bool Established() const override { return m_established; }
 
+    // A body that holds nothing outside its own memory has nothing to let go
+    // of; a leaf that does writes its own ReleaseConcrete.
+    void ReleaseConcrete() {}
+
+    /*
+     * WHAT WAS DeletableBase::Delete, moved here unchanged but for the refusal.
+     *
+     * A leaf that can be deleted on demand writes DeleteConcrete (the destroy
+     * request). One that cannot writes nothing, and Delete refuses BEFORE the
+     * latch or the release, so asking does not tear down a body that stays.
+     *
+     * The latch is taken BEFORE the call, not after: re-entrancy terminates
+     * (DeleteConcrete fires a DestroyEvent -> reclaim -> Release, which finds
+     * its own door shut), and a failed DeleteConcrete cannot be retried -- its
+     * failure is a refused enqueue onto a stream already leaving, which is
+     * terminal. Only this direction works: Release calling Delete deadlocks
+     * (see Release above).
+     */
+    // Virtual so a leaf written against the old family (`override`) still fits.
+    virtual bool DeleteConcrete() { return false; }
+    bool Delete() override final
+    {
+        using Own = bool (LifecycleBase::*)();
+        if constexpr (::std::is_same<decltype(&Derived::DeleteConcrete), Own>::value)
+            return false;   // not deletable on demand
+        if (m_deleted.exchange(true, ::std::memory_order_acq_rel)) return false;
+        this->Release();
+        return static_cast<Derived*>(this)->DeleteConcrete();
+    }
+    // Has the request path run?
+    bool Deleted() const { return m_deleted.load(::std::memory_order_acquire); }
+
 private:
     ::std::atomic<bool> m_released{false};
+    ::std::atomic<bool> m_deleted{false};
     bool              m_established = false;
 };
 

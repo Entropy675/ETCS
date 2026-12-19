@@ -10,6 +10,17 @@
 // Unwrap = wire bytes -> logical payload. In-place on the same Buffer,
 // matching every other in-place mutation convention here (WORK_FUNC_TYPED's
 // own by-reference OUT fields) rather than returning a new one.
+//
+// A WRAPPER IS AUTHORITY AS CAPABILITY. A stream whose chain names a wrapper
+// opens only between runtimes that can construct it, so what one runtime can
+// reach of another is exactly what it can fulfil with the types it holds.
+// Unwrap returning false refuses the frame, and a refused frame ends the
+// stream.
+//
+// A WRAPPER IS A GATE WALKED TWO WAYS, so WrapperBase refines GateBase: wrap
+// out, unwrap in, through the one skin. Open/Close/IsOpen are its standing
+// state, and a closed stage refuses every frame both ways in the base; Wrap's
+// and Unwrap's false are its judgment of one frame.
 namespace ETCS
 {
 /*
@@ -45,8 +56,8 @@ class Wrapper_ :
 public:
     virtual ~Wrapper_() = default;
     // Wrapper is the only special case right now in ETCS, because MirrorBuffer wants to know:
-    // virtual void Wrap(ETCS::MBuffer& data, ETCS::SignalContext ctx)   = 0;
-    // virtual void Unwrap(ETCS::MBuffer& data, ETCS::SignalContext ctx) = 0;
+    // virtual bool Wrap(ETCS::MBuffer& data, ETCS::SignalContext ctx)   = 0;  // false refuses the frame
+    // virtual bool Unwrap(ETCS::MBuffer& data, ETCS::SignalContext ctx) = 0;  // false refuses the frame
     // virtual ETCS::WireScope Scope() const = 0;
     // thus they are defined within IWireWrapper before MirrorBuffer needs that shape.
 };

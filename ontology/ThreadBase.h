@@ -7,14 +7,13 @@
 
 // Composes ThreadedBase, so claiming Thread claims the cooperative stop too and
 // a leaf cannot hold one without the other. Same lineage-in-the-Base rule
-// DrawableBase follows for Surface, and it buys the same compile-time
+// DrawableBase follows for View, and it buys the same compile-time
 // exclusivity: a type that claimed both ThreadBase and ThreadedBase would carry
 // two ThreadedBase subobjects and every Halt() through them would be ambiguous.
 //
 // The closure and the signal context live here rather than in the leaves --
 // bookkeeping every actor needs and none of them should write twice, the same
-// argument Pixels_ makes for owning its buffer and ObservableBase for owning
-// its watcher list.
+// argument ObservableBase makes for owning its watcher list.
 ETCS_SUPERTYPE_BASE(Thread), public ThreadedBase<Derived>
 {
     ETCS_MAKE_INSTANCE(Thread)
@@ -62,6 +61,21 @@ ETCS_SUPERTYPE_BASE(Thread), public ThreadedBase<Derived>
  * defines ThreadBase(). Idempotent, so calling it repeatedly costs three
  * stores.
  */
+    bool Raise(const ETCS::Buffer& signal) override
+    {
+        ::std::atomic<ETCS::SignalFlag*>* slot =
+              signal == ETCS::Buffer("interrupt") ? &m_interrupt
+            : signal == ETCS::Buffer("terminate") ? &m_terminate
+            : signal == ETCS::Buffer("user1")     ? &m_user1
+            : nullptr;
+        if (!slot) return false;
+        Causal_* me  = static_cast<Derived*>(this);
+        Causal_* env = me->Environment();
+        if (!env || !env->Cross(me, Fixed::Zero(), Fixed::One(), signal)) return false;
+        this->ensureFlag(*slot)->store(1);
+        return true;
+    }
+
     ETCS::SignalContext Signals() override
     {
         ETCS::SignalContext& c = static_cast<Derived*>(this)->getContext();

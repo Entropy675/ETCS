@@ -3,7 +3,7 @@
 
 
 #include "../core_defs.h"
-#include "Surface.h"
+#include "Orderable.h"
 #include <algorithm>
 #include <cstdint>
 #include <utility>
@@ -13,275 +13,88 @@
 // Drawable
 // ---------------------------------------------------------------
 //
-// A Surface that is also a NODE: it occupies addressable space
-// inside a parent, it can be realised onto some other surface, and
-// the things nested inside it are Drawables in exactly the same
-// sense, addressing space on IT the way it addresses space on its
-// own parent.
+// A NODE IN A PICTURE: it has a place inside its parent, it is or is
+// not shown, it stands above or below its siblings, and the things
+// nested inside it are Drawables in exactly the same sense.
 //
-// This is a refinement of Surface, not a sibling of it. A Surface
-// is a region of addressable pixels; a Drawable is such a region
-// that additionally knows how to put itself somewhere and what is
-// nested within it. Every Drawable is a Surface -- the obligation
-// is cumulative, and structurally so: DrawableBase composes
-// SurfaceBase, so a type cannot claim this family without also
-// satisfying Clear/DrawRect/Blit and being registered under
-// "Surface" for anything reaching it generically.
+// A REFINEMENT OF VIEW. A view is one of many views of a subject,
+// standing somewhere and looking at it; a drawable is a view that is
+// also part of a picture. Its pose is its place in its parent (row 0
+// where it stands, row 3 which way it faces, row 2 the pivot and how
+// far it reaches), its subject is itself unless it shows something
+// else, and its lens says whether it is seen flat. So there is one
+// position per node, the View's, and no second copy kept in step.
 //
-// WHY THE REFINEMENT LIVES IN THE BASE AND NOT IN THIS HEADER.
-// The obvious spelling -- `class Drawable_ : virtual public
-// Surface_` -- does not survive contact with the supertype-base
-// macro, which inherits its interface NON-virtually. A Drawable
-// base composing a Surface base would then reach Surface_ twice,
-// once virtually through this interface and once directly through
-// the composed base, and every inherited call would be ambiguous.
-// So the rule this family and its two leaves follow, uniformly, is:
+// ONE FAMILY FOR FLAT AND DEEP. A flat drawable is a deep one whose z
+// is zero, under a flat lens; nothing about being a node in a picture
+// depends on how many axes the picture has. Projection, hit tests,
+// depth queries and the drawing itself are transformations, and they
+// belong to the provider that reads the views. What stays here is what
+// every provider must agree on to draw the same picture: the tree, the
+// order, and whether a node is shown.
 //
-//     an interface declares only its own INCREMENT,
-//     a Base carries the LINEAGE.
+// Z ORDER IS STATED BY THE NODE, not inferred from the tree. The typed
+// children come out grouped by tag type, and each tag's own RIDList is
+// sorted by that leaf's operator< -- a real relation, but only within
+// one concrete type. The merge across types needs a scalar every member
+// can answer whatever it is: Orderable's Order(). Lower draws first, so higher ends
+// up on top, and a pick walks the same list backwards, which keeps "what
+// you see" and "what you hit" one answer. stable_sort keeps the
+// within-type order wherever Order() ties.
 //
-// Nothing depends on the implicit Drawable_* -> Surface_* pointer
-// conversion that the other spelling would have bought, because
-// nothing in this runtime reaches across families by static_cast:
-// it goes through getInterfacePointer("Surface") /
-// resolve_in_family<Surface_>, which returns the correctly-adjusted
-// base subobject whatever the inheritance shape underneath. The
-// conversion was never the mechanism.
-//
-// It also buys the exclusivity rule as a COMPILE ERROR rather than
-// a convention. Drawable2D and Drawable3D are siblings, and
-// etcs_ontology_constraint_sets.md says a leaf may hold at most one
-// member of a family. Because both of their bases compose this one
-// non-virtually, a type inheriting both gets two Drawable subobjects
-// and every call through them is ambiguous. The incoherent claim
-// stops being something a reviewer has to catch.
-//
-// WHAT IS DELIBERATELY NOT HERE. Coordinates. A 2D drawable
-// addresses (x, y) and a 3D one addresses (x, y, z); there is no
-// honest way to state "where are you in your parent" once for both,
-// and a base class that answered in one dimensionality would make
-// the other lie. So the shared constraint is the one thing that IS
-// dimension-free -- that a drawable can be REALISED onto a surface
-// -- and the addressing lives one level down, in each leaf, where
-// its dimension is known. That split is also the seam the camera
-// projection crosses: a Drawable3D realises itself by projecting to
-// a Drawable2D first (see Drawable3D.h), and everything downstream
-// of that point is 2D code that never learns a camera was involved.
+// A CHILD THAT IS NOT A DRAWABLE IS SKIPPED, not treated as an error.
+// Entities nest for many reasons, and "is part of the picture" is
+// exactly the question getInterfacePointer answers. Children are named
+// by RID and resolved at the point of use, never held as pointers across
+// a walk: a subtree can be reclaimed while a reader is partway through
+// it, and a held pointer is how that reader ends up in a vtable coming
+// apart.
 
 class Drawable_ : virtual public ETCS::Entity
 {
 public:
     virtual ~Drawable_() = default;
 
-    // Realise this drawable, and everything nested inside it, onto dst.
-    //
-    // Takes a Surface_ rather than a Drawable_ because the destination
-    // needs no tree of its own -- a window's swapchain is a legitimate
-    // place to land and is not a Drawable. The source side is where the
-    // nesting lives; the destination is just somewhere pixels go.
-    virtual void DrawInto(Surface_* dst) = 0;
-
-    /*
- * Z ORDER, stated by the node rather than inferred from the tree.
- *
- * The first draft of drawChildren claimed insertion order was painter's
- * order, on the strength of getTypedChildren reporting "in addTag call
- * order". It is not, and the test caught it: that ordering is over
- * distinct tag TYPES, and the RIDs within one type come out of an
- * unordered map. A parent holding a BoxNode and a TriangleNode paints
- * them grouped by type, and two boxes paint in whatever order the hash
- * happened to produce -- stable within a run, meaningless as a claim
- * about what is on top of what.
- *
- * So the order is a property of the node. Lower draws first, which means
- * higher ends up on top -- and Pick (Drawable2D.h) walks the identical
- * ordering backwards, which is what keeps "what you see" and "what you
- * clicked" the same answer. Ties keep registry order, which is
- * deterministic within a run but not meaningful: two siblings that must
- * stack a particular way say so.
- *
- * Concrete, and 0 by default: the overwhelming majority of nodes do not
- * overlap their siblings and should not have to answer this. Not routed
- * through the dispatch macro for the same reason ToParent/ToLocal are
- * not -- a dispatched method is one every leaf must write.
- */
-    virtual int32_t Order() { return 0; }
-
-    /*
- * Public rather than protected, because its second caller is not a
- * subclass: Drawable2D_::Pick needs the same ordered list read
- * backwards, and Drawable2D_ does not inherit this interface -- the
- * lineage lives in the Bases (see the header comment above). So Pick
- * asks for its own Drawable half by family, exactly the way foreign
- * code would, and calls this on it. Reaching a sibling family through
- * getInterfacePointer is the rule here even when the sibling is
- * yourself.
- */
-    void collectDrawableChildren(::std::vector<Drawable_*>& out)
-    {
-        ::std::vector<::std::pair<ETCS::Buffer, ETCS::RID>> kids;
-        getOrderedTypedChildren(kids);
-        out.reserve(kids.size());
-        for (const auto& entry : kids)
-        {
-            ETCS::Entity* child = getTypedChild(entry.first, entry.second);
-            if (!child) continue;
-            void* iface = child->getInterfacePointer(ETCS::Buffer("Drawable"));
-            if (!iface) continue;
-            out.push_back(static_cast<Drawable_*>(iface));
-        }
-        ::std::stable_sort(out.begin(), out.end(),
-                         [](Drawable_* a, Drawable_* b) { return a->Order() < b->Order(); });
-    }
-
-    /*
- * Is this node's appearance changing on its own, without anyone marking it?
- *
- * CONCRETE AND FALSE BY DEFAULT, deliberately not dispatched -- the same
- * treatment Drawable2D_ gives ToParent/ToLocal/Pick, and for the same
- * reason: a dispatched method is one every leaf must write, and almost no
- * leaf animates itself. A polygon, an image layer, a window's root
- * rectangle all change only when something changes them, and inheriting
- * "no" is the right answer for every one of them.
- *
- * IT EXISTS BECAUSE A DIRTY FLAG CANNOT ANSWER IT. The flag means "changed
- * since you last looked", it is consumed by whoever looks, and its writers
- * mark it BETWEEN walks -- which is exactly what a self-animating node does
- * not do. Such a node changes DURING the walk that draws it, so the mark it
- * leaves is consumed by that same frame's upload and there is nothing left
- * to schedule the next frame with. A tree containing one would either
- * freeze after a single frame or have to be walked unconditionally forever,
- * and both of those are wrong.
- *
- * So a compositor's gate is "am I dirty, OR is anything under me still
- * moving", and a compositor answers this for its own parent by asking its
- * children -- the recursion is the point. A settled tree answers no all the
- * way down and costs one query per node; a tree with one moving camera in it
- * keeps exactly the path to that camera awake.
- */
-    virtual bool Animating() { return false; }
-
-    /*
-     * PRESENT BUT NOT DRAWN -- answered by DrawableBase, which owns the flag and
-     * says why it exists (ontology/DrawableBase.h).
-     *
-     * Declared here, on the interface, because the two things that must honour it
-     * are a container's DRAW and a container's PICK, and the pick walks children
-     * as Drawable_ (Drawable2D_::PickAt). A hidden node that still answered clicks
-     * would be the worst of the three arrangements this replaced: invisible and
-     * in the way. If you cannot see it, you cannot hit it.
-     */
+    // Present but not drawn, and not hit either: if you cannot see it, you
+    // cannot hit it. Its children go with it. DrawableBase owns the flag.
     virtual bool Hidden() const { return false; }
 
-    /*
- * The recursion the comment above calls the point, written once.
- *
- * Every compositing node needs the same walk -- "is anything under me still
- * moving" -- over the same ordered child list collectDrawableChildren already
- * builds, so it lives beside it rather than in each node that composites.
- * CompositeDrawable2D and Camera3D both had their own copy; the second one was
- * missing for a while, which is how an FPS label under a camera stayed frozen
- * while the same label under a compositor did not.
- *
- * NO FAMILY IS SKIPPED. A camera's copy used to skip Drawable3D children on
- * the grounds that scenery is reached through the bound scene -- true of
- * DRAWING, where painting a 3D child flat would be wrong, and not true of this
- * question. Asking a 3D child whether it is moving is a fair question with a
- * real answer (Scene3D::Animating is InMotion), this is a boolean OR so
- * agreeing with sceneInMotion costs nothing, and skipping would miss a moving
- * 3D child that is not the bound scene.
- *
- * Public for the same reason collectDrawableChildren is: the caller may be a
- * sibling family reaching in through getInterfacePointer rather than a
- * subclass.
- */
-    bool anyChildAnimating()
-    {
-        ::std::vector<Drawable_*> ordered;
-        collectDrawableChildren(ordered);
-        for (Drawable_* child : ordered)
-            if (child->Animating()) return true;
-        return false;
-    }
-
-protected:
-    /*
- * The recursion, written once. A leaf's DrawInto draws ITSELF and then
- * calls this, rather than each leaf re-deriving how to walk its own
- * children -- the same reason Pixels_ owns its buffer and Resizable_
- * owns its listener list at the family level instead of per backend.
- *
- * Painter's order by Order(), ascending -- see it above for why the
- * child registry's own enumeration order could not supply this.
- *
- * TWO ORDERINGS, one per question, and they compose rather than
- * compete. getOrderedTypedChildren has each tag's own RIDList already
- * sorted by the LEAF's operator< (which Orderable requires of every
- * drawable, OrderableBase.h) -- a real relation, but only within one
- * concrete type, because two unrelated leaf types have no comparison
- * between them and requiring one would be requiring a lie. The merge
- * across tags is the cross-type question, and it needs a scalar every
- * member can answer whatever it is: Order(). stable_sort, so the
- * within-tag order the lists already established survives wherever
- * Order() ties.
- *
- * A child that is not a Drawable is skipped rather than treated as an
- * error. Entities nest for many reasons -- a Surface's Instance, a
- * window's input source -- and "is part of the picture" is precisely
- * the question getInterfacePointer answers here. A tree with mixed
- * children draws the drawable ones and ignores the rest, which is the
- * behaviour that lets a Drawable own non-visual machinery without
- * having to hide it somewhere else.
- *
- * Resolved per call, not cached. Children come and go (Delete, a
- * reparent), and a cached vector of Drawable_* is a dangling pointer
- * waiting for the first script that removes a layer mid-run.
- */
-    // A child named the way the blit source is: by RID, resolved at the point
-    // of use. Order is snapshotted because only the sort needs it.
+    // A child named the way every reader names one: by tag and RID, with the
+    // order snapshotted because only the sort needs it.
     struct ChildRef { ETCS::Buffer tag; ETCS::RID rid; int32_t order; };
 
-    void collectDrawableChildRefs(::std::vector<ChildRef>& out)
+    // The drawable children in painter's order. Public because its callers
+    // are providers and sibling families reaching in by interface pointer,
+    // not subclasses.
+    void collectDrawableChildren(::std::vector<ChildRef>& out) const
     {
+        out.clear();
         ::std::vector<::std::pair<ETCS::Buffer, ETCS::RID>> kids;
         getOrderedTypedChildren(kids);
         out.reserve(kids.size());
         for (const auto& entry : kids)
         {
             ETCS::Entity* child = getTypedChild(entry.first, entry.second);
-            if (!child) continue;
-            void* iface = child->getInterfacePointer(ETCS::Buffer("Drawable"));
-            if (!iface) continue;
-            out.push_back(ChildRef{entry.first, entry.second,
-                                   static_cast<Drawable_*>(iface)->Order()});
+            if (!child || !child->getInterfacePointer(ETCS::Buffer("Drawable"))) continue;
+            void* o = child->getInterfacePointer(ETCS::Buffer("Orderable"));
+            const int32_t order = o ? static_cast<Orderable_*>(o)->Order() : 0;
+            out.push_back(ChildRef{entry.first, entry.second, order});
         }
         ::std::stable_sort(out.begin(), out.end(),
-                         [](const ChildRef& a, const ChildRef& b) { return a.order < b.order; });
+                           [](const ChildRef& a, const ChildRef& b) { return a.order < b.order; });
     }
 
-    /*
- * Resolved per child at the moment of the call, not once into a vector of
- * pointers that is then walked. The old body held each pointer across an
- * entire recursive subtree draw, so a frame edge running while a closure's
- * arena reclaimed that subtree read a vtable coming apart (ASAN: READ at 0x20
- * in _stream_Surface_ConsumeFrames).
- *
- * Same rule the blit source above already follows: resolve at replay, skip
- * what is gone.
- */
-    void drawChildren(Surface_* dst)
+    // Resolve one child at the moment it is needed. Null when it has gone,
+    // or when it is not a Drawable; either way, skip it.
+    Drawable_* resolveChild(const ChildRef& c) const { return resolve(c.tag, c.rid); }
+
+private:
+    Drawable_* resolve(const ETCS::Buffer& tag, ETCS::RID rid) const
     {
-        if (!dst) return;
-        ::std::vector<ChildRef> ordered;
-        collectDrawableChildRefs(ordered);
-        for (const ChildRef& c : ordered)
-        {
-            ETCS::Entity* child = getTypedChild(c.tag, c.rid);
-            if (!child) continue;
-            void* iface = child->getInterfacePointer(ETCS::Buffer("Drawable"));
-            if (!iface) continue;
-            static_cast<Drawable_*>(iface)->DrawInto(dst);
-        }
+        ETCS::Entity* child = getTypedChild(tag, rid);
+        if (!child) return nullptr;
+        void* iface = child->getInterfacePointer(ETCS::Buffer("Drawable"));
+        return iface ? static_cast<Drawable_*>(iface) : nullptr;
     }
 };
 

@@ -36,9 +36,9 @@
 // Pairing Create with Release is the obvious shape and I think it is the wrong
 // one, for two reasons.
 //
-// The first is mechanical: construction has no uniform signature. Surface's
-// Create takes an instance and a shader path, Scene3D's takes three extents,
-// Camera3D's takes a width and a height. A family method has one signature, so
+// The first is mechanical: construction has no uniform signature. One type's
+// Create takes an instance and a file path, another's three extents, a third's
+// a width and a height. A family method has one signature, so
 // a Create constraint either forces a shape none of them have or degenerates
 // into a no-argument hook that duplicates a work function every type already
 // publishes. Neither earns a row in the dispatch set.
@@ -52,7 +52,7 @@
 //
 // WHAT IS WORTH KEEPING from the constructive side is not the call, it is the
 // STATE: whether the thing ever came up. A release running against a Create
-// that failed halfway is a real hazard -- half-null Vulkan handles, a buffer
+// that failed halfway is a real hazard -- half-null device handles, a buffer
 // never allocated -- and it is a question with one answer for every type. So
 // the family carries Established() and a Establish() to set it, and the type's
 // own Create calls that on success. One bit, no signature, and it is the bit
@@ -60,28 +60,36 @@
 // ---------------------------------------------------------------------------
 //
 // IT IS A UNIQUENESS TRAIT, mechanically, exactly as Orderable is
-// (SurfaceBase.h). LifecycleBase is composed non-virtually, so two bases in one
+// (ViewBase.h). LifecycleBase is composed non-virtually, so two bases in one
 // lineage both claiming it give the leaf two subobjects and every call through
 // them is ambiguous -- a compile error, not a silent second teardown. Exactly
 // one place in a lineage may own a type's release, which is the same thing as
 // saying a thing dies once.
 //
-// AND IT IS NOT Deletable. The two are different questions and both are worth
-// having:
+// WHAT WAS DELETABLE. A separate family once held Delete alone, kept apart on
+// the grounds that the two are different questions:
 //
-//   Deletable::Delete()   a REQUEST, from outside: destroy this entity.
-//                         Optional -- plenty of things cannot be deleted on
-//                         demand -- and it may be refused.
-//   Lifecycle::Release()  a NOTIFICATION, from the runtime: you are being
-//                         destroyed, let go of what you hold. Guaranteed, not
-//                         refusable, and it runs whether or not anyone asked.
+//   Delete()   a REQUEST, from outside: destroy this entity. Optional --
+//              plenty of things cannot be deleted on demand -- and it may
+//              be refused.
+//   Release()  a NOTIFICATION, from the runtime: you are being destroyed,
+//              let go of what you hold. Guaranteed, not refusable, and it
+//              runs whether or not anyone asked.
 //
-// So a type that claims both has Delete call Release on its way to firing the
-// DestroyEvent, and the arena calls Release regardless of whether Deletable was
-// ever claimed. Whichever arrives first does the work; the second finds it
-// already done and returns false. That is the "double call protection" the
-// whole design turns on, and it lives in the base rather than in each leaf --
-// a rule every implementor has to remember is a rule that will be forgotten.
+// They are different questions about ONE skin's last stage, the same request /
+// destination pair Halt and Stop are on a thread's skin -- and those were never
+// two families. So both live here. A type that can be deleted on demand writes
+// DeleteConcrete; one that cannot writes nothing and Delete refuses before
+// anything is released. Delete runs Release on its way to the destroy, the
+// arena runs Release regardless, and whichever arrives first does the work;
+// the second finds it already done and returns false. That is the "double call
+// protection" the whole design turns on, and it lives in the base rather than
+// in each leaf -- a rule every implementor has to remember is a rule that will
+// be forgotten.
+//
+// THE SKIN'S STAGES, in order, each one way: open -> halted (asked to stop) ->
+// stopped (the body left) -> released (holds let go) -> deleted (the body
+// gone). A released body's skin is closed to every crossing (CausalBase).
 
 // ETCS::IWireLifecycle FIRST and NON-VIRTUAL, which is load-bearing rather
 // than stylistic: MemoryArena reinterprets the interface pointer this family
@@ -104,7 +112,7 @@ public:
  *
  * Called with the object whole and the graph intact, so it may resolve other
  * entities, unbind itself from things holding it, and stop streams. It must
- * not delete itself -- that is Deletable's job and this is not that question.
+ * not delete itself -- that is Delete's job, below, and this is not that question.
  */
     bool Release() override = 0;
 
@@ -115,6 +123,13 @@ public:
     // Did construction ever complete? See this file's header on why the
     // constructive half of the contract is a bit rather than a call.
     bool Established() const override = 0;
+
+    /*
+     * Destroy this entity, on request. Releases first, then asks the loader to
+     * destroy the RID. False if this type cannot be deleted on demand, or if a
+     * Delete already ran.
+     */
+    virtual bool Delete() = 0;
 };
 
 #endif

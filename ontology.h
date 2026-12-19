@@ -2,113 +2,75 @@
 #define ONTOLOGY_H__
 
 
-// Include all modules available in this version of the ontology, and how they are loaded
+// Include all families available in this version of the ontology, and how they are loaded
 
 
 #include "core/DynamicLoader.h"
 
-// Not a family: the two-row spatial/energy primitive the 3D side states its
-// motion in, reserved in the shape of the 4x4 it grows into. Included here
-// rather than only from Drawable3D.h because it is the vocabulary a physical
-// leaf of ANY family will state itself in, the way Point2D/Rect2D already are
-// for the flat one.
+// Not a family: the two-row spatial/energy primitive (Fixed rows; row 0's
+// fourth slot is the RID). Causal states its rows in it, and any physical
+// leaf of any family states its motion in it.
 #include "ontology/OrderVector.h"
 
 // !! ALERT, whenever you add a new Base, you must include it here for it to be visible to other types.
-// If you do not, you will get an error: expected template-name before ‘<’ token
+// If you do not, you will get an error: expected template-name before '<' token
 //   10 |     public UnregisteredBase<UserInstance>
 // Wherever your use of it is.
 
-// these ones are a bit more questionable (too general?):
-#include "ontology/ConnectionStateBase.h"
-#include "ontology/HtmlPageBase.h"
-#include "ontology/WindowBase.h"
-#include "ontology/InputSourceBase.h" 
-#include "ontology/PointerBase.h"
-
-// One family, and locality is not part of it -- see DatabaseBase.h. The two
-// that used to be here, LocalDatabase and RemoteDatabase, split it along a
-// line that carried no constraint: one added nothing and the other added a
-// synonym. They live on as TAG names a provider may export, which is where a
-// difference in expected locale belongs.
-#include "ontology/DatabaseBase.h"
-
-// Lower suspicion graphical/window ontology types (mostly RenderProvider/WindowProvider):
-#include "ontology/ResizableBase.h"
-#include "ontology/ClippableBase.h"
-// Layer before Surface, because Surface refines it: an order with a frame of
-// reference, which is where orderability is claimed for this whole lineage.
-// Reachable on its own for the leaf that is a layer without being a surface.
-#include "ontology/LayerBase.h"
-#include "ontology/SurfaceBase.h"
-#include "ontology/PresentableBase.h"
-
-// The raster split: Raster is a grid of pixels with a size, and the two
-// families under it are where those pixels live -- Pixels in host memory,
-// Renderable in a device's. Mutually exclusive by the final-overrider rule
-// rather than by a written one, so a leaf that claimed both would not
-// compile.
-//
-// There is deliberately no RasterBase to include, and it is the only parent
-// in this ontology with no base of its own: a leaf claiming only Raster
-// would have a size, no bytes, no device, and no way to reach a screen --
-// not an incomplete type but an incoherent one. Raster.h says the rest,
-// including why the lineage sits in those two interfaces instead.
-#include "ontology/PixelsBase.h"
-#include "ontology/RenderableBase.h"
-
-// Not a family: the resample every implementor of Surface_::Blit owes, and
-// every caller that projects Pixels_ into Pixels_ without being a surface.
-// Here because it is Pixels_ arithmetic with no backend in it -- see the
-// header, and Surface_::Blit's contract on what w/h mean.
-#include "ontology/ScaledComposite.h"
-
-// The Drawable lineage: Surface refined into a node that occupies space in
-// a parent and nests. DrawableBase composes SurfaceBase, the two leaf bases
-// compose DrawableBase, and CameraBase composes the 2D leaf -- a camera is
-// a plane like any other, differing only in that a Drawable3D fills it. So
-// the include order below is the lineage order -- and each header includes
-// what it refines anyway, so this list is for visibility (see the ALERT
-// above), not for ordering.
-#include "ontology/DrawableBase.h"
-#include "ontology/Drawable2DBase.h"
-#include "ontology/Drawable3DBase.h"
-// Not a refinement of anything: a Device is the place other things' pixels can
-// be. Included before the camera, which asks for one by family name.
-#include "ontology/DeviceBase.h"
-#include "ontology/CameraBase.h"
-#include "ontology/GlyphsBase.h"
-
-// standard ontlogy supertype bases:
-#include "ontology/DeletableBase.h"
-// Lifecycle sits beside Deletable and answers a different question -- Delete is
-// a request from outside, Release is a notification from the runtime that is
-// guaranteed to happen exactly once whichever way the entity dies. See
+// standard ontology supertype bases:
+// Lifecycle holds both ends of a body's death: Delete, a request from outside
+// (what the Deletable family once held alone), and Release, the notification
+// from the runtime that runs exactly once whichever way the entity dies. See
 // ontology/Lifecycle.h.
 #include "ontology/LifecycleBase.h"
 // Threaded claims IWireThread, the wire core/InterfaceWire.h declared and left
 // unclaimed. Beside Lifecycle because they are used together: retiring an
 // entity asks its bodies to stop before it tells the type to let go.
 #include "ontology/ThreadedBase.h"
-// Observable is the general observer/dirty structure the render tree already
-// had twice by hand. See ontology/Observable.h.
+// Observable is the general observer/dirty structure. See ontology/Observable.h.
 #include "ontology/ObservableBase.h"
 // Thread refines Threaded: an entity that IS a control thread, owning signal
 // authority and a closure, rather than one that merely has a body to stop.
-// Nothing claims it yet -- it is the surface the CommandExecutor migration
-// lands on. See ontology/Thread.h.
 #include "ontology/ThreadBase.h"
 #include "ontology/EphemeralBase.h"
 #include "ontology/ParserBase.h"
 #include "ontology/WrapperBase.h"
-// Matrix refines Wrapper: one step, and a forward link, in a transform chain.
-// The chain is the owner's Wrapper children in attach order, which MirrorBuffer
-// already resolves and applies -- so a pipeline is built by attaching, not by
-// wiring. See ontology/Matrix.h.
-#include "ontology/MatrixBase.h"
+// Gate is the skin. It also holds what the Switchable family (Start/Stop/
+// IsStarted = Open/Close/IsOpen) and the Filter family (Accepts, the skin's
+// judgement of one crossing) once held apart. See ontology/Gate.h.
 #include "ontology/GateBase.h"
-#include "ontology/SwitchableBase.h"
-#include "ontology/FilterBase.h"
+
+// (The Database family is gone: a database is a type claiming Foreign and
+// Gate. See ontology/Foreign.h.)
+// A Device is a body with a skin other things' views can be projected through.
+#include "ontology/DeviceBase.h"
+
+// The causal lineage. Orderable and Causal are the two roots View refines;
+// Drawable and Agent both refine View and are exclusive by the
+// final-overrider rule (an agent owns a Drawable body as a child, it is not
+// composed of one). Each header includes what it refines anyway, so this
+// list is for visibility (see the ALERT above), not for ordering.
+#include "ontology/OrderableBase.h"
+#include "ontology/CausalBase.h"
+#include "ontology/ViewBase.h"
+#include "ontology/DrawableBase.h"
+#include "ontology/AgentBase.h"
+
+// The replay side: the state a runtime replays its identity from. (What the
+// Record family held -- an append-only, chained line -- is a Causal frame now:
+// a witness's history of a body. See ontology/Causal.h.)
+#include "ontology/EnvironmentalBase.h"
+
+// Edges: out of the runtime (Remote), material kept and wiped (Private), and
+// the relations between entities (Relational, Symmetric, Foreign).
+// Kinship: a relation across the runtime's edge, by degree of familiarity --
+// Remote (kin) and Foreign (a stranger). See ontology/Kinship.h.
+#include "ontology/KinshipBase.h"
+#include "ontology/RemoteBase.h"
+#include "ontology/PrivateBase.h"
+#include "ontology/RelationalBase.h"
+#include "ontology/SymmetricBase.h"
+#include "ontology/ForeignBase.h"
 
 #define ONTOLOGY_H__VER_0 // maybe we will replace this with a hash of this file
 

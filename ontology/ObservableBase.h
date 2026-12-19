@@ -1,6 +1,10 @@
 #ifndef BASE_OBSERVABLE_H__
 #define BASE_OBSERVABLE_H__
 #include "Observable.h"
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+#include <vector>
 #include <atomic>
 #include <vector>
 
@@ -31,8 +35,8 @@
 
 // ---------------------------------------------------------------------------
 // The edge registry, and the bookkeeping every observed type would otherwise
-// write itself -- the same reason Pixels_ owns its buffer and Resizable_ owns
-// its size.
+// write itself -- the same reason ViewBase holds a view's pose and lens rather
+// than every leaf.
 //
 // BIT POSITION IS EDGE IDENTITY. m_slot[i] and bit i of m_dirty/m_occupied are
 // the same edge, index-aligned, one to one. That alignment is what makes every
@@ -55,7 +59,7 @@
 // confusing about it.
 //
 // NO MUTEX. Two atomic words and a slot table, so marking -- the hot path, hit
-// by every Pixels_ write and every tag transition -- is one OR rather than a
+// by every write to a picture and every tag transition -- is one OR rather than a
 // lock acquire plus a walk over a heap-allocated vector.
 // ---------------------------------------------------------------------------
 ETCS_SUPERTYPE_BASE(Observable)
@@ -158,33 +162,49 @@ ETCS_SUPERTYPE_BASE(Observable)
  */
     void MarkObserved(uint64_t origin_rid) override
     {
-        // A batch in progress means this mark is one write inside a sequence that
-        // is not finished. The local edges are set -- an observer's copy IS stale
-        // from the first write -- but the walk upward waits, and EndBatch makes it
-        // once. See BeginBatch.
-        if (m_batch.load(::std::memory_order_acquire) > 0)
-        {
-            MarkObservedLocal(origin_rid);
-            m_batch_marked.store(true, ::std::memory_order_release);
-            return;
-        }
-        MarkObservedLocal(origin_rid);
+        if (!MarkObservedHop(origin_rid)) return;
+        /*
+         * THE HOPS, AS ONE LOOP. Each Observable ancestor makes the same
+         * statement to its own observers and says whether it travels on; the
+         * walk stays here, in the entity that changed, rather than being a
+         * call per level -- a chain of N Observable ancestors was N nested
+         * calls, and a tree is as deep as somebody made it. What each hop
+         * does is unchanged and still one edge at a time: nobody holds a path.
+         */
         for (ETCS::Entity* n = static_cast<Derived*>(this)->getParent(); n; n = n->getParent())
         {
-            void* p = n->getInterfacePointer(ETCS::Buffer("Observable"));
+            void* p = n->getInterfacePointer(observableKey());
             if (!p) continue;
-            static_cast<ETCS::IWireObservable*>(p)->MarkObserved(origin_rid);
-            return;
+            if (!static_cast<Observable_*>(p)->MarkObservedHop(origin_rid)) return;
         }
     }
+
+    // One hop: mine, and whether it goes on. A batch in progress means this
+    // mark is one write inside a sequence that is not finished. The local
+    // edges are set -- an observer's copy IS stale from the first write --
+    // but the walk upward waits, and EndBatch makes it once. See BeginBatch.
+    bool MarkObservedHop(uint64_t origin_rid) override
+    {
+        MarkObservedLocal(origin_rid);
+        if (m_batch.load(::std::memory_order_acquire) > 0)
+        {
+            m_batch_marked.store(true, ::std::memory_order_release);
+            return false;
+        }
+        return true;
+    }
+
+    // The family's interface name, made once: a Buffer is zeroed on
+    // construction, and the walk asks for it at every level.
+    static const ETCS::Buffer& observableKey() { static const ETCS::Buffer k("Observable"); return k; }
 
     /*
  * ── A SEQUENCE OF WRITES IS ONE CHANGE ───────────────────────────────────
  *
- * "What I contain changed" is true once for a sequence, and every raster op in
- * the ontology says it separately: Pixels_::ClearTo, FillRect, FillDisc and
- * Composite each mark (ontology/Pixels.h), so a caller that clears a view and
- * blits two layers into it makes three statements about one picture. Each one
+ * "What I contain changed" is true once for a sequence, and every write says
+ * it separately: a clear, a fill and a composite each mark, so a caller that
+ * clears an image and blits two layers into it makes three statements about
+ * one picture. Each one
  * walks to the nearest Observable ancestor and repeats, so the cost is per write
  * and per level, and anything DERIVED from a mark runs that many times too.
  *
@@ -236,6 +256,12 @@ ETCS_SUPERTYPE_BASE(Observable)
  */
     void MarkObservedLocal(uint64_t origin_rid) override
     {
+        // Nobody registered: nothing to mark, and no edge to look for. Two
+        // loads, and the common case for every hop a mark makes through a
+        // tree whose observers sit at the top.
+        if (m_head.occupied.load(::std::memory_order_acquire) == 0
+         && !m_head.next.load(::std::memory_order_acquire)) return;
+
         int32_t excludeIdx = -1;
         if (origin_rid)
         {
@@ -294,7 +320,7 @@ ETCS_SUPERTYPE_BASE(Observable)
         {
             ETCS::Entity* child = static_cast<Derived*>(this)->getTypedChild(entry.first, entry.second);
             if (!child) continue;
-            void* p = child->getInterfacePointer(ETCS::Buffer("Observable"));
+            void* p = child->getInterfacePointer(observableKey());
             if (!p) continue;
             static_cast<ETCS::IWireObservable*>(p)->MarkObservedLocal(
                 static_cast<Derived*>(this)->getRID());
@@ -353,6 +379,51 @@ ETCS_SUPERTYPE_BASE(Observable)
  */
     ETCS::ObserverEdge ObserveSelf()
     { return Observe(static_cast<Derived*>(this)->getRID()); }
+
+    /*
+     * THE PULL. The state surface of this subtree as one number, paid for only
+     * down the paths that moved since the last pull -- a decoherence front:
+     * a change marks the path above it and computes nothing (MarkObserved), a
+     * pull settles what the marks say moved, and a branch nobody pulls costs
+     * nothing.
+     *
+     * The comment above ObserveSelf names this shape ("a merkle hash is exactly
+     * this ... a cache of everything underneath that recomputes when its own
+     * edge is set"), and this is that cache, on an edge of its own: the self
+     * edge is shared by whoever else watches this node from itself (a
+     * compositor), and two readers of one read-and-clear bit would each eat
+     * the other's news. So the pull holds its own edge (this RID salted).
+     * That edge carries every change from below, and this node's own writes
+     * too; this node's own part (its tags, flags and the list of who is under
+     * it) is read fresh on every pull anyway -- one entity's worth, not a
+     * walk. Only the members' composite is cached, recomputed when the edge is
+     * marked or the list of members differs from the one it was composed over.
+     *
+     * STATE, NOT VALUES. A member whose state did not move is not walked, even
+     * if its values shifted: a value change stays at its body (CausalBase) and
+     * is read by whoever asks that RID. Live call state (active_scope_*) is not
+     * identity and is left out.
+     *
+     * A member that is not Observable has no cache to keep, so it is walked
+     * each time this node recomputes; its own Observable members still answer
+     * from theirs.
+     */
+    uint64_t StateHash() override
+    {
+        Derived* me = static_cast<Derived*>(this);
+        ::std::vector<ETCS::RID> kids;
+        const uint64_t own = ownState(me, kids);
+        ::std::lock_guard<::std::mutex> lk(m_stateMu);
+        if (!m_stateEdge.valid()) m_stateEdge = Observe(me->getRID() ^ kStatePull);
+        const bool moved = m_stateEdge.valid() ? TakeObserved(m_stateEdge) : true;
+        if (moved || !m_stateSettled || kids != m_stateKids)
+        {
+            m_stateBelow = membersState(me);
+            m_stateKids = kids;
+            m_stateSettled = true;
+        }
+        return stateMix(own, m_stateBelow);
+    }
 
     // A snapshot of who is watching, for a caller that has to do something per
     // observer beyond asking whether it changed. Family-level rather than on
@@ -450,6 +521,75 @@ private:
         }
         return b;
     }
+    static uint64_t stateMix(uint64_t h, uint64_t v)
+    {
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return h;
+    }
+    static uint64_t bytesHash(const ETCS::Buffer& b)
+    {
+        uint64_t d = 14695981039346656037ull;
+        for (size_t i = 0; i < b.written; ++i) { d ^= static_cast<unsigned char>(b.buf[i]); d *= 1099511628211ull; }
+        return d;
+    }
+
+    // One entity's own state, and the RIDs of who is under it, sorted.
+    static uint64_t ownState(ETCS::Entity* e, ::std::vector<ETCS::RID>& kids)
+    {
+        ::std::vector<ETCS::Buffer> tags, flags;
+        e->getTags(tags);
+        e->getFlags(flags);
+        auto byText = [](const ETCS::Buffer& a, const ETCS::Buffer& b)
+                      { return ::std::strcmp(a.c_str(), b.c_str()) < 0; };
+        ::std::sort(tags.begin(), tags.end(), byText);
+        ::std::sort(flags.begin(), flags.end(), byText);
+        uint64_t h = 0x5354415445ull;   // "STATE"
+        for (const auto& t : tags) h = stateMix(h, bytesHash(t));
+        h = stateMix(h, 0x7c);           // tags | flags
+        for (const auto& f : flags)
+            if (::std::strncmp(f.c_str(), "active_scope_", 13) != 0) h = stateMix(h, bytesHash(f));
+        ::std::vector<::std::pair<ETCS::Buffer, ETCS::RID>> typed;
+        e->getTypedChildren(typed);
+        kids.clear();
+        for (const auto& kv : typed) kids.push_back(kv.second);
+        ::std::sort(kids.begin(), kids.end());
+        return h;
+    }
+
+    // Everyone under `e`, in RID order: an Observable member answers from its
+    // own cache; any other is walked now.
+    static uint64_t membersState(ETCS::Entity* e)
+    {
+        ::std::vector<::std::pair<ETCS::Buffer, ETCS::RID>> typed;
+        e->getTypedChildren(typed);
+        ::std::sort(typed.begin(), typed.end(),
+                    [](const auto& a, const auto& b) { return a.second < b.second; });
+        uint64_t h = 0x4d454d42ull;      // "MEMB"
+        for (const auto& [tag, rid] : typed)
+        {
+            ETCS::Entity* c = e->getTypedChild(tag, rid);
+            if (!c) continue;
+            h = stateMix(h, static_cast<uint64_t>(rid));
+            if (void* p = c->getInterfacePointer(observableKey()))
+                h = stateMix(h, static_cast<Observable_*>(p)->StateHash());
+            else
+            {
+                ::std::vector<ETCS::RID> unused;
+                h = stateMix(h, stateMix(ownState(c, unused), membersState(c)));
+            }
+        }
+        return h;
+    }
+
+    // The pull's own observer id: this RID salted, so it never shares a bit.
+    static constexpr uint64_t kStatePull = 0x5354415445000000ull;   // "STATE"
+    // The pull's own edge and what it last settled to. See StateHash.
+    ::std::mutex              m_stateMu;
+    ETCS::ObserverEdge        m_stateEdge{};
+    bool                      m_stateSettled = false;
+    uint64_t                  m_stateBelow = 0;
+    ::std::vector<ETCS::RID>  m_stateKids;
+
     // This entity's own edge index, or -1. Cached because "the origin is me" is
     // nearly every mark in the system; see MarkObservedLocal.
     ::std::atomic<int32_t>  m_selfEdge{-1};

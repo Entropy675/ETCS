@@ -10,8 +10,8 @@
 // that changes.
 //
 // The structure was already here twice, written out by hand and differently
-// each time: etcs_mark_pixel_path walks the parent chain marking every Pixels
-// owner, and Scene3D keeps m_viewers of cameras that projected it and marks
+// each time: one walk up the parent chain marking every owner of an image,
+// and one scene keeping a list of the views that projected it and marking
 // those. Same causal shape, two spellings, neither reusable -- and a third use
 // was about to be written for the merkle hash.
 //
@@ -68,6 +68,12 @@ public:
     ETCS::ObserverEdge Observe(uint64_t observer_rid) override = 0;
     void Unobserve(uint64_t observer_rid) override = 0;
     void MarkObserved(uint64_t origin_rid) override = 0;
+    virtual bool MarkObservedHop(uint64_t origin_rid) = 0;
+    // The STATE surface of this entity and everything under it, as one number:
+    // type tags, tags, flags and which children exist, composed in RID order.
+    // Values are not in it (each RID answers its own, Causal.h). Pulled
+    // lazily: see ObservableBase::StateHash.
+    virtual uint64_t StateHash() = 0;
     void BeginBatch() override = 0;
     void EndBatch() override   = 0;
     bool TakeObserved(const ETCS::ObserverEdge& edge) override = 0;
@@ -88,7 +94,7 @@ public:
 
 // This entity's Observable half, or null if it never claimed the family.
 // Reached by family name like every other cross-family hop -- a caller holding
-// a Pixels_* or a Resizable_* has no static route to it, by design.
+// another family's interface pointer has no static route to it, by design.
 inline ETCS::IWireObservable* etcs_observable_of(ETCS::Entity* e)
 {
     if (!e) return nullptr;
@@ -99,8 +105,8 @@ inline ETCS::IWireObservable* etcs_observable_of(ETCS::Entity* e)
 /*
  * Mark the nearest Observable at or above `from`.
  *
- * Replaces etcs_mark_pixel_path, which walked to the root marking every Pixels
- * owner it passed. It does not need to: MarkObserved bubbles to ITS nearest
+ * Replaces a hand-written walk to the root that marked every image owner it
+ * passed. It does not need to: MarkObserved bubbles to ITS nearest
  * Observable ancestor, which does the same, so one call here reaches the same
  * set by composition. The old walk was that recursion written out by hand.
  *
@@ -119,7 +125,7 @@ inline ETCS::IWireObservable* etcs_observable_of(ETCS::Entity* e)
  * correctly hears nothing about a stroke someone painted straight into its
  * pixels, while every destination holding a copy of those pixels is told. A
  * cache gated on the self edge alone therefore never sees foreign writes; gate
- * it on the edge to whoever is reading (CompositeDrawable2D's published frame).
+ * it on the edge to whoever is reading (a compositor's published frame).
  */
 inline void etcs_mark_observed(ETCS::Entity* from)
 {
@@ -165,7 +171,7 @@ private:
  * The downward counterpart: say that what `from` hands its children has moved.
  *
  * Free-function form for the same reason etcs_mark_observed has one -- a caller
- * holding a Drawable2D_* or writing from outside the tree has no route to the
+ * holding another family's pointer or writing from outside the tree has no route to the
  * family, and a leaf that never claimed Observable should degrade rather than
  * drop the statement.
  *
