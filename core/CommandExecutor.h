@@ -1369,7 +1369,7 @@ struct DetachedRegistry
             if (!descends(e.get(), root)) continue;
             const uint64_t rid = e->thread_rid.load(::std::memory_order_acquire);
             if (!rid) { e->local_interrupt = 1; ++n; continue; }
-            ETCS::Entity* t = ETCS::resolve_entity_anywhere(rid);
+            ETCS::Entity* t = ETCS::etcs_resolve_rid_anywhere(&ETCS::EventNode::getInstance(), rid);
             void* tp = t ? t->getInterfacePointer(ETCS::Buffer("Threaded")) : nullptr;
             if (tp && static_cast<ETCS::IWireThread*>(tp)->Raise(ETCS::Buffer("interrupt"))) { ++n; continue; }
             ETCS_LOG("CommandExecutor", "detached member RID:" << rid << " ('" << e->script

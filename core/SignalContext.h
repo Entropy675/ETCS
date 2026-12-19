@@ -76,8 +76,6 @@ inline CrossingWord& Crossings()
     return *slot;
 }
 
-inline void AdoptCrossingWord(CrossingWord* loader_word) { CrossingWordSlot() = loader_word; }
-
 // Wake every waiter. Async-signal-safe on Linux (one syscall); Windows calls
 // it from the console-control thread, never from a signal handler.
 inline void WakeCrossings(CrossingWord& w)
@@ -98,6 +96,21 @@ inline void Cross()
     CrossingWord& w = Crossings();
     w.fetch_add(1, ::std::memory_order_release);
     WakeCrossings(w);
+}
+
+// A module's pool starts its watchdog before the loader hands the module its
+// word, so that watchdog is already parked on the module's own word -- which
+// nothing bumps once the slot is repointed. Move it: repoint, then bump and
+// wake the old word, so the waiter returns and its caller re-reads Crossings().
+inline void AdoptCrossingWord(CrossingWord* loader_word)
+{
+    CrossingWord& old = Crossings();
+    CrossingWordSlot() = loader_word;
+    if (&old != loader_word)
+    {
+        old.fetch_add(1, ::std::memory_order_release);
+        WakeCrossings(old);
+    }
 }
 
 // Block until the word differs from `seen`. No timeout: returns only when it
