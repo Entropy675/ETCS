@@ -129,13 +129,6 @@ int main(int argc, char** argv)
     layer->call("ImageSurface.Clear", "0.15 0.18 0.35 1.0", ctx);
     layer->call("ImageSurface.DrawRect", "16 16 128 96 0.9 0.75 0.15 1.0", ctx);
 
-    // The layer's own Pixels_, reached the generic way -- the harness needs
-    // it to mark the buffer dirty for the blit-dirty phase without going
-    // back through a work function, which is the same access a
-    // PintaProvider layer editor would use.
-    Pixels_* px = static_cast<Pixels_*>(layer->getInterfacePointer(ETCS::Buffer("Pixels")));
-    if (!px) { std::cerr << "Layer exposes no Pixels interface\n"; return 1; }
-
     const std::string blitArgs = std::to_string(layer->getRID()) + " 0 0 800 600 1.0";
 
     std::cout << "RenderProvider frame rate -- " << frames << " frames per workload after "

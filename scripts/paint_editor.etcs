@@ -66,12 +66,16 @@
 # the same call it used when it had the whole thing, and the toolbar is not
 # something the picture has to be aware of.
 #
-# ── THREAD LEDGER -- four ────────────────────────────────────────────────
+# ── THREAD LEDGER -- eight ───────────────────────────────────────────────
 #
-#   1. this script's thread   main.ProduceEvents -> input.ConsumeRouted
-#   2. detached thread        main.ProducePointer -> input.ConsumeRoutedPointer
+#   1. this script's thread   main.ProduceEvents -> router.ConsumeInput
+#   2. detached thread        main.ProducePointer -> router.ConsumePointer
 #   3. pool worker            Surface.ProduceFrames    frame clock
 #   4. detached thread        Surface.ConsumeFrames    walk, record, present
+#   5. pool worker            feed.ProducePixels       what Paint shows
+#   6. detached thread        stage.ConsumePixels      drawn on its node
+#   7. pool worker            Surface.ProduceFrames    the same ticks, for held +/-
+#   8. detached thread        pump.ConsumeFrames       one Tick() a frame
 
 spawn RenderProvider::Instance gpu
 gpu.Create()
@@ -208,21 +212,37 @@ input.SetBrush(8.0, 0.10, 0.10, 0.12, 1.0)
 # frame without anything here asking for a redraw.
 view.Compose(@stage)
 
+# What Paint shows, to the tree.
+spawn PaintProvider::PaintFeed feed
+detach PaintProvider/scripts/paint_feed.etcs feed=feed into=stage
+
+# The surface's frame ticks, for the toolbar's held +/-.
+spawn PaintProvider::PaintRepeat pump
+pump.BindPalette(@palette)
+detach PaintProvider/scripts/paint_repeat.etcs view=view pump=pump
+
 detach RenderProvider/scripts/render_frames.etcs view=view
-detach PaintProvider/scripts/paint_routed_pointer.etcs window=main input=input
+# One pane, routed: paint_routed_pointer.etcs takes a router.
+spawn PaintProvider::PaintRouter router
+router.Create(1)
+router.AddPane(@stage, @input)
+detach PaintProvider/scripts/paint_routed_pointer.etcs window=main router=router
 
 # The pump AND the press channel. Returns when the window closes.
-main.ProduceEvents() -> input.ConsumeRouted()
+main.ProduceEvents() -> router.ConsumeInput()
 
 main.Close()
 
+feed.Delete()
+pump.Delete()
+router.Delete()
 input.Delete()
 layout.Delete()
 palette.Delete()
 sheet.Delete()
-doc.Delete()
 ink.Delete()
 paper.Delete()
+doc.Delete()
 brush.Delete()
 bar.Delete()
 canvas.Delete()

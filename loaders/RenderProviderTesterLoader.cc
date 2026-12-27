@@ -5,7 +5,8 @@
 //
 //   Window                        the OS window
 //     └── Surface                 [Surface + Presentable + Resizable]
-//   ImageSurface  x2              [Surface + Pixels + Resizable] -- layers
+//   ImageSurface  x2              layers, CPU-backed
+//   PixelProbe                    the reading end of a layer's pixel stream
 //
 // Layers are painted CPU-side (Clear/DrawRect on an ImageSurface), one is
 // composited onto the other on the CPU (ImageSurface.Blit -- layer onto
@@ -13,10 +14,10 @@
 // (Surface.Blit -- upload + textured quad). Same call name at both levels;
 // which one you get depends only on which surface you call it on.
 //
-// Both surfaces are reached through the generic interface-pointer surface
-// -- getInterfacePointer("Window")/("Resizable") for the window's native
-// handle and size, ("Pixels") for a layer's bytes -- so this binary needs
-// neither module's internal headers, only the tag/action names below.
+// Every node here is reached through its verbs, and a layer's bytes are read
+// off its pixel stream (ImageSurface.ProducePixels) by a probe type that says
+// what arrived -- so this binary needs no module's internal headers, only the
+// tag/action names below.
 //
 // Runs headless: Xvfb supplies the X server, Mesa's lavapipe supplies a
 // software Vulkan device, so the whole path (surface -> swapchain ->
@@ -131,38 +132,53 @@ int main(int argc, char** argv)
     base->call("ImageSurface.Blit", cpuBlit.c_str(), ctx);
     std::cout << "CPU composite: overlay -> base (" << cpuBlit << ")\n";
 
-    // --- read the composite back through the Pixels seam -----------------
-    // This is exactly the access PintaProvider will use: reach a layer's
-    // Pixels_ generically, then read/write its bytes directly. Checking
-    // three known pixels turns "it did not crash" into "the raster is
-    // correct", and the expected values are derived from Pixels_'s own
-    // documented source-over arithmetic rather than from a previous run.
+    // --- read the composite back, over the pixel stream -------------------
+    // base.ProducePixels -> probe.ConsumePixels. A loader reaches a module
+    // through its verbs and has no stream function of its own, so the reading
+    // end is a probe type (ProbeProvider): the layer's picture crosses on the
+    // stream, and the probe says what arrived, by verb. Checking three known
+    // pixels turns "it did not crash" into "the raster is correct", and the
+    // expected values are derived from the layer's own documented source-over
+    // arithmetic rather than from a previous run.
     {
-        Pixels_* px = static_cast<Pixels_*>(base->getInterfacePointer(ETCS::Buffer("Pixels")));
-        if (!px || !px->PixelData())
+        ETCS::Entity* probe = ETCS::spawn_entity("ProbeProvider", "PixelProbe", env, loader);
+        if (!probe)
         {
-            std::cerr << "FAIL: base layer exposes no Pixels interface\n";
+            std::cerr << "FAIL: could not load ProbeProvider:PixelProbe\n";
             return 1;
         }
 
-        auto at = [&](uint32_t x, uint32_t y) -> const uint8_t*
-        { return px->PixelData() + (static_cast<size_t>(y) * px->PixelStride()) + (x * 4); };
+        // Returns when the layer's one frame has crossed and the edge has closed.
+        probe->call(base, ETCS::Buffer("ImageSurface.ProducePixels"),
+                    ETCS::Buffer("PixelProbe.ConsumePixels"), ETCS::Buffer(""), ctx);
+
+        const std::string node = std::to_string(base->getRID());
+
+        ETCS::Buffer size(node.c_str());
+        probe->call("PixelProbe.Size", size, ctx);
+        if (size.toString() != "320 240")
+        {
+            std::cerr << "FAIL: the base layer's picture did not arrive whole (the probe holds "
+                      << size.toString() << ", expected 320 240)\n";
+            return 1;
+        }
 
         auto check = [&](const char* what, uint32_t x, uint32_t y,
                           int r, int g, int b, int a) -> bool
         {
-            const uint8_t* p = at(x, y);
-            const bool ok = (p[0] == r && p[1] == g && p[2] == b && p[3] == a);
-            std::cout << (ok ? "  ok   " : "  FAIL ") << what << " (" << x << "," << y << ") = "
-                      << (int)p[0] << "," << (int)p[1] << "," << (int)p[2] << "," << (int)p[3]
-                      << (ok ? "" : "  expected ") ;
-            if (!ok) std::cout << r << "," << g << "," << b << "," << a;
+            ETCS::Buffer io((node + " " + std::to_string(x) + " " + std::to_string(y)).c_str());
+            probe->call("PixelProbe.At", io, ctx);
+            const std::string got  = io.toString();
+            const std::string want = std::to_string(r) + " " + std::to_string(g) + " "
+                                   + std::to_string(b) + " " + std::to_string(a);
+            const bool ok = (got == want);
+            std::cout << (ok ? "  ok   " : "  FAIL ") << what << " (" << x << "," << y << ") = " << got;
+            if (!ok) std::cout << "  expected " << want;
             std::cout << "\n";
             return ok;
         };
 
-        std::cout << "Pixels readback on base layer (" << px->PixelWidth() << "x" << px->PixelHeight()
-                  << ", stride " << px->PixelStride() << "):\n";
+        std::cout << "Pixel stream readback of the base layer (" << size.toString() << "):\n";
 
         bool allOk = true;
         // Cleared background: ClearTo REPLACES, so exactly the clear colour.
@@ -173,12 +189,14 @@ int main(int argc, char** argv)
         // effective alpha 122, source-over onto the (38,46,89,255) background.
         allOk &= check("composited overlay", 140, 130, 44, 127, 95, 255);
 
+        probe->call("PixelProbe.Delete", "", ctx);
+
         if (!allOk)
         {
             std::cerr << "FAIL: CPU composite produced unexpected pixels\n";
             return 1;
         }
-        std::cout << "Pixels readback OK -- CPU raster and compositing verified.\n";
+        std::cout << "Pixel stream readback OK -- CPU raster and compositing verified.\n";
     }
 
     // --- one explicit frame ----------------------------------------------
