@@ -21,8 +21,8 @@
  * that needs the bytes (a Foreign leaf) asks for them -- Reveal on the way
  * out, Receive on the way in.
  *
- *   IsActive is there material here   (Ephemeral's; was Holds)
- *   Reset    forget it, now             (Ephemeral's; was Wipe)
+ *   IsActive is there material here   (Ephemeral's)
+ *   Reset    forget it, now             (Ephemeral's)
  *   Reveal   the material, for the edge writing it out
  *   Receive  material from the edge; false if it is not this type's form
  */
@@ -31,7 +31,7 @@ class Private_ : virtual public ETCS::Entity
 public:
     virtual ~Private_() = default;
 
-    // WHAT HOLDS AND WIPE WERE. Private refines Ephemeral (PrivateBase):
+    // PRIVATE REFINES EPHEMERAL (PrivateBase):
     // "is there material here" is Ephemeral's IsActive -- has anything been
     // put here since the first state -- and "forget it, now" is its Reset,
     // back to the first state. A leaf answers those two there. What this

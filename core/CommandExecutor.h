@@ -7,11 +7,11 @@
 // CommandExecutor.h - execution and its browse surface, no terminal I/O
 // Consumes Command values produced by parse_line() and fires ETCS events.
 //
-// TWO HALVES, and the second one arrived from ShellREPL.h (deleted). Above:
+// TWO HALVES. Above:
 // the executor -- what an ETCS line MEANS. Below, after the namespace closes:
 // the NAVIGATOR -- a browse surface that builds Command values directly and
 // hands them to execute_command, which is the only thing it is a client of.
-// The terminal that used to be stapled to it is a provider now
+// The terminal is a provider
 // (modules/ShellProvider), and it is reached the way every other capability in
 // the system is reached: a named action on a named entity. See THE NAVIGATOR banner at the bottom of this file.
 //
@@ -22,36 +22,6 @@
 // ("CommandExecutor") with no coloring. A caller that DOES want colored output
 // for the execution portion specifically wraps its own call into
 // execute_command with an ANSI code before and a reset after.
-//
-// ---------------------------------------------------------------------------
-// WHAT CHANGED, AND WHY THE FILE IS SMALLER
-//
-// Under the previous grammar this file carried the other half of the parser:
-// a line's meaning depended on ambient state, so the executor had to maintain
-// that state (module_name, tag_name, active_rid, pending_name,
-// pending_stream), repair it (strip_leading_name_token), and guess when it was
-// absent (get_or_spawn_entity's silent auto-spawn). All five are gone, and
-// with them:
-//
-//   get_or_spawn_entity     -- there is nothing to guess. A receiver is named
-//                              or the line does not parse.
-//   strip_leading_name_token -- brackets ended the "is the first token a
-//                              selector or an argument" question.
-//   PendingStream machinery -- streams are one line, both ends.
-//   resolve_stream_target,
-//   resolve_inline_producer,
-//   resolve_inline_consumer -- three functions that each resolved "the entity
-//                              this end means, or spawn one" collapse into one
-//                              resolve_receiver that only ever resolves.
-//   run_socket_repl         -- the browse surface no longer executes .etcs
-//                              lines. A control session gets the navigator.
-//
-// What is NEW is the whole-tree preflight (preflight_script_tree, below):
-// resolve every detach/run target recursively, check the entire name graph,
-// and refuse before line one. Nothing in the previous file did this, because
-// under a grammar where meaning depended on execution order there was nothing
-// decidable to check ahead of time.
-// ---------------------------------------------------------------------------
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -83,7 +53,7 @@
 
 #include "ETCS_API.h"
 #include "Command.h"
-#include "SandboxGuard.h"   // the handles command reads its registry [2026-12-08]; core_defs includes it after Entity.h, too late for here
+#include "SandboxGuard.h"   // the handles command reads its registry; core_defs includes it after Entity.h, too late for here
 
 namespace ETCS {
 
@@ -153,8 +123,7 @@ inline void exec_warn(const ExecSource& src, const ::std::string& msg)
 /*
  * WHO COMPILES THE EXECUTOR.
  *
- * Historically this was the loader alone -- nothing else ran scripts, so
- * everything below sat behind ETCS_LOADER. A Shell is a provider type now
+ * A Shell is a provider type
  * (ShellProvider), and a type that runs scripts needs the engine compiled where
  * it lives, so the gate is on being an executor HOST rather than on being the
  * loader.
@@ -278,8 +247,7 @@ inline ETCS::Entity* resolve_bound_entity(const NameBinding& b)
 }
 
 // spawn_entity — always creates. No name table consulted, no retarget.
-// PersistentNames' silent rebind-onto-a-matching-name is gone; a script that
-// wants the closure's entity says attach or ensure.
+// A script that wants the closure's entity says attach or ensure.
 inline ETCS::Entity* spawn_entity(const ::std::string& module, const ::std::string& tag,
                                   ExecutionContext& ctx, const ExecSource& src)
 {
@@ -290,9 +258,7 @@ inline ETCS::Entity* spawn_entity(const ::std::string& module, const ::std::stri
         return nullptr;
     }
     /*
- * THE BOOTSTRAP HOST IS NOT ALWAYS THE EXECUTION ROOT, and conflating them is
- * a bug that predates any of this -- it was simply unreachable while every
- * execution root was a bare Root.
+ * THE BOOTSTRAP HOST IS NOT ALWAYS THE EXECUTION ROOT.
  *
  * loadImpl's vacant branch bootstraps a module against whatever `root` names,
  * and attachModule enforces one module per entity for that entity's whole life
@@ -304,7 +270,7 @@ inline ETCS::Entity* spawn_entity(const ::std::string& module, const ::std::stri
  * entity/Root" as the correct way to target a different module. But an
  * execution root that is a real ENTITY (a Shell running a script) already has
  * its own module bound, so it can never host a second one. Every `spawn` of a
- * foreign module from such a root was therefore refused before it began.
+ * foreign module from such a root would therefore be refused before it began.
  *
  * So the bootstrap goes on a Root, which CAN migrate in place --
  * Root::changeModule, the path attachModule's own comment names. One per
@@ -312,10 +278,10 @@ inline ETCS::Entity* spawn_entity(const ::std::string& module, const ::std::stri
  * stack Root destroyed right after the load runs ~Root and vacates the module
  * if it still holds the token.
  *
- * Nothing else changes -- the created entity takes ownership itself via
+ * The created entity takes ownership itself via
  * loadImpl's second attachModule call, so what the script gets back is
  * identical either way, and a Root-rooted execution never allocates a host at
- * all and keeps its existing path exactly.
+ * all.
  */
     ETCS::LifetimeOwner host = ctx.root_entity;
     if (host.kind == ETCS::LifetimeOwner::Kind::Entity)
@@ -367,7 +333,7 @@ inline ETCS::Entity* spawn_entity(const ::std::string& module, const ::std::stri
 // queue). A thread that waits by spinning never does, so one spinning thread
 // anywhere in the process hangs the spawn forever. The module's catalog already
 // resolves every other symbol it needs at load time, on the thread that loaded
-// it; this one now goes with them (ModuleBundle::makeChildFunc).
+// it; this one goes with them (ModuleBundle::makeChildFunc).
 //
 // Called on THIS thread, never the ordering thread: the export blocks on an
 // AddTagEvent internally, which the ordering thread would have to service.
@@ -414,8 +380,7 @@ inline ETCS::Entity* make_typed_child(const ::std::string& module, const ::std::
 }
 
 // resolve_receiver — the ONE place a name becomes an entity, and so the one
-// liveness check site (the old grammar had three: cursor, pending-stream
-// producer, payload-resolved name).
+// liveness check site.
 //
 // Vanished only for a RID in this script's own closure. A RID it never owned
 // is an ordinary unresolvable reference.
@@ -505,8 +470,8 @@ inline ::std::optional<NameBinding> lookup_live(ExecutionContext& ctx,
     return live_global(name);
 }
 
-// Defined below, beside get_ace_root and the #IMPORT machinery it was written
-// for. Declared here because substitute_name_tokens now answers the same
+// Defined below, beside get_ace_root and the #IMPORT machinery.
+// Declared here because substitute_name_tokens answers the same
 // question for an ordinary statement -- see its ACE_ROOT block.
 inline ::std::string resolve_ace_root_placeholder(const ::std::string& raw_target);
 
@@ -518,9 +483,9 @@ inline ::std::string resolve_ace_root_placeholder(const ::std::string& raw_targe
 // The name ends at the first character that cannot be part of one, rather
 // than at whitespace. A role name is an identifier, and the payload it sits
 // in is an ARGUMENT LIST -- so `f(@gpu, path)` is as ordinary as
-// `f(800, 600, 'title')`, which has always worked. Ending only at space/tab
-// made the name "gpu," there, which resolved to nothing and was passed
-// through verbatim, so the callee read a 0 RID and reported a missing
+// `f(800, 600, 'title')`. Ending only at space/tab
+// would make the name "gpu," there, which resolves to nothing and is passed
+// through verbatim, so the callee reads a 0 RID and reports a missing
 // argument -- a comma silently changing what a call means, with the error
 // surfacing one layer away from the cause.
 inline ::std::string substitute_name_tokens(const ::std::string& payload,
@@ -548,13 +513,13 @@ inline ::std::string substitute_name_tokens(const ::std::string& payload,
         /*
  * ACE_ROOT IN AN ORDINARY STATEMENT, not only in an #IMPORT directive.
  *
- * A path in an argument used to be resolved by the process's WORKING
+ * A relative path in an argument is resolved by the process's WORKING
  * DIRECTORY, which is not a property of the script and not one the script can
  * see. `tree.MountFile(x ../../RenderProvider/scripts/x.etcs)` is correct from
  * one directory and silently wrong from every other -- and silently is the
  * word: MountFile refuses cleanly, the page still answers 200 from whatever
  * else is at that URL, and the failure surfaces as a script thread dying with
- * nothing pointing back here. `run` and `detach` never had this problem
+ * nothing pointing back here. `run` and `detach` do not have this problem
  * because resolve_script_path already resolves them against the SCRIPT, which
  * is the same fix one layer down.
  *
@@ -597,7 +562,7 @@ inline ::std::string substitute_name_tokens(const ::std::string& payload,
         ETCS::RID rid = name.empty() ? 0 : ctx.resolve_name(name);
         // Unresolved: emit the sigil and the name exactly as written and
         // carry on from the delimiter, which the loop copies like any other
-        // byte. No npos case to special-case any more -- end is always a
+        // byte. No npos case to special-case -- end is always a
         // real index or the payload length.
         if (rid == 0) out += payload.substr(i, end - i);
         else          out += ::std::to_string(rid);
@@ -609,7 +574,7 @@ inline ::std::string substitute_name_tokens(const ::std::string& payload,
 #endif // ETCS_EXECUTOR_HOST
 
 // ---------------------------------------------------------------------------
-// Script path resolution — #IMPORT / #EXPORT, unchanged.
+// Script path resolution — #IMPORT / #EXPORT.
 //
 // Both directives are the SAME as far as the runtime is concerned: the
 // interpreter doesn't care whether a tool treats the file as a stack
@@ -652,19 +617,19 @@ inline ::std::string peek_import_directive(const ::std::string& script_path)
  * (dev_tools/ace/ace_manifest.py, ACE_ROOT_DEFINE). That is the answer, and it
  * costs nothing to read.
  *
- * THIS USED TO BE A popen("ace root") AND THAT WAS THE WRONG SHAPE. A running
+ * A popen("ace root") ALONE IS THE WRONG SHAPE. A running
  * server would spawn a python CLI to ask the build system a question the build
- * system had already answered at compile time -- and it answered NOTHING
- * wherever `ace` was not on that process's PATH, which is every environment a
+ * system has already answered at compile time -- and it answers NOTHING
+ * wherever `ace` is not on that process's PATH, which is every environment a
  * server actually runs in: a unit file, a stripped shell, a container. The
- * failure was silent, because an unresolvable root leaves the token verbatim
+ * failure is silent, because an unresolvable root leaves the token verbatim
  * and the path it lands in fails to open for what reads as an unrelated reason.
  *
  * The env var sits between them for the one case a build-time constant cannot
  * cover: a tree that was MOVED after it was built, where the compiled-in path
  * is confidently wrong. Overriding is deliberate, and stating it is the only
- * way to do it. The subprocess stays last, for a binary built before this
- * define existed; when it goes, this reduces to two reads.
+ * way to do it. The subprocess stays last, for a binary built without the
+ * define; when it goes, this reduces to two reads.
  *
  * Cached for the process's lifetime -- every run/detach resolution asks.
  */
@@ -969,7 +934,7 @@ inline void preflight_one(const ::std::string& path,
             PreflightName pn{a->module, a->tag, true};
             if (a->verb == AcquireVerb::Spawn)
             {
-                // The static half of the runtime refusal above -- caught for
+                // The static half of the runtime refusal below -- caught for
                 // the whole tree before anything runs, rather than at the line.
                 if (const PreflightName* clash = visible(a->name))
                     rep.problems.push_back(where(path, sl.number) + ": spawn '"
@@ -1127,7 +1092,8 @@ inline void report_preflight(const PreflightReport& rep, const ::std::string& ro
 // Detached executor registry
 //
 // Each detached script gets its OWN local SignalContext, parented to the
-// process root. This is what makes a script individually stoppable: a
+// nearest closure root, or to the process root when there is none (create).
+// This is what makes a script individually stoppable: a
 // targeted terminate sets only that job's local flag, which
 // isInterrupted()/isTerminated() check FIRST before consulting parent
 // authority -- so siblings and the root are untouched. Global signals
@@ -1147,14 +1113,11 @@ struct DetachedExecutor
     SignalFlag      local_user1{0};
     ::std::thread     thread;
     ::std::atomic<bool> finished{false};
-    // WHO STARTED IT [2026-12-08]: the detached executor whose thread created this one, or null when the main
+    // WHO STARTED IT: the detached executor whose thread created this one, or null when the main
     // script did. A closure's MEMBERS are the executors that descend from it; a socket session is a detached
     // executor too, so "everything in the registry" is every session in the daemon, not this script's members.
     const DetachedExecutor* creator = nullptr;
     ::std::atomic<bool> is_session{false};   // a control-socket session: never a member of the main script's closure
-    // The child Thread this job runs as, when its launcher was one [IWireThread::Detach]; 0 on the transitional
-    // Root path. Such a job reads the Thread's own flags, so a stop has to reach it there, by Raise.
-    ::std::atomic<uint64_t> thread_rid{0};
 
     DetachedExecutor()                                   = default;
     DetachedExecutor(const DetachedExecutor&)            = delete;
@@ -1196,17 +1159,17 @@ struct DetachedRegistry
  * and for a detach issued from inside a `run` that is a STACK local
  * (RunSignalScope::local_sig): `run` is synchronous, so the frame returns as
  * soon as the child's lines are exhausted while anything it detached keeps
- * running, and every isInterrupted() from that thread afterward walked into a
- * freed frame.
+ * running, and every isInterrupted() from that thread afterward would walk
+ * into a freed frame.
  *
- * But the process root was too far. A job detached by a script a SHELL is
+ * But the process root alone is too far. A job detached by a script a SHELL is
  * running belongs to that Shell's closure -- it is one of the things "drop
  * what this script started" has to be able to reach -- and parenting past the
- * boundary put it structurally outside. closureRoot() finds the boundary if
- * the detach site is inside one; the lifetime argument survives unchanged,
- * because a closure root is a Thread entity's own context and its flags come
- * from the ROOT ARENA (ThreadBase::ensureFlag), outliving every thread that
- * can read them.
+ * boundary puts it structurally outside. closureRoot() finds the boundary if
+ * the detach site is inside one. The lifetime argument then rests on whoever
+ * marked that context closure_root: a member parents to its ADDRESS, so the
+ * context and the flags it names have to outlive every member (see
+ * SignalContext::closure_root).
  */
         const ETCS::SignalContext* closure =
             parent_sig ? parent_sig->closureRoot() : nullptr;
@@ -1255,11 +1218,22 @@ struct DetachedRegistry
         return out;
     }
 
+    // Joined outside the lock, as join_members joins: a member's last act is
+    // finish() and a member may still be creating, and both take this lock.
+    // In rounds, because a member being joined can have started another.
     void join_all()
     {
-        ::std::lock_guard<::std::mutex> lock(mutex_);
-        for (auto& e : executors_) if (e->thread.joinable()) e->thread.join();
-        executors_.clear();
+        for (;;)
+        {
+            ::std::vector<::std::thread> taken;
+            {
+                ::std::lock_guard<::std::mutex> lock(mutex_);
+                for (auto& e : executors_)
+                    if (e->thread.joinable()) taken.push_back(::std::move(e->thread));
+                if (taken.empty()) { executors_.clear(); return; }
+            }
+            for (auto& t : taken) t.join();
+        }
     }
 
     bool all_finished()
@@ -1325,10 +1299,10 @@ struct DetachedRegistry
     }
 
     /*
- * A CLOSURE'S OWN MEMBERS [2026-12-08]. A script running in a detached thread -- a `detach` job or a control-
+ * A CLOSURE'S OWN MEMBERS. A script running in a detached thread -- a `detach` job or a control-
  * socket session -- owns only what it detached, and what those detached in turn. Winding its closure up with the
- * whole-registry calls above reached every OTHER session and, through the process root, the control listener:
- * one `x.Delete()` over Lugh's socket closed and unlinked it while the daemon lived on, deaf. These ask and act
+ * whole-registry calls above would reach every OTHER session and, through the process root, the control listener.
+ * These ask and act
  * on the descendants of `root` only. Caller holds no lock; joins happen outside it, since a member being joined
  * may itself be creating.
  */
@@ -1354,29 +1328,17 @@ struct DetachedRegistry
         done_cv_.wait(lock, [&] { return members_finished_locked(root); });
     }
     /*
-     * A MEMBER THAT IS A THREAD IS TOLD AS ONE. Its body reads the Thread's own flags [detach hands it
-     * Signals()], so setting local_interrupt here never reached it. It is told by Raise, which its environment
-     * pays for. A refused raise is reported, not papered over with the registry flag the body does not read:
-     * a member whose payer is gone, or has nothing ordered, is not told. Members on the transitional Root path
-     * keep the local flag, which is what they read.
+     * A MEMBER IS TOLD BY ITS OWN FLAG. Every detached script runs on its executor's local_sig, so that flag is
+     * what its body reads: each call the script makes is handed a context whose chain walks up to it. Raising
+     * it is the whole telling: one store, which is also a crossing [SignalFlag], so a member parked on the
+     * crossing word wakes. Nothing is asked of any entity, and nothing can refuse.
      */
     size_t interrupt_members(const DetachedExecutor* root)
     {
         ::std::lock_guard<::std::mutex> lock(mutex_);
         size_t n = 0;
         for (auto& e : executors_)
-        {
-            if (!descends(e.get(), root)) continue;
-            const uint64_t rid = e->thread_rid.load(::std::memory_order_acquire);
-            if (!rid) { e->local_interrupt = 1; ++n; continue; }
-            ETCS::Entity* t = ETCS::etcs_resolve_rid_anywhere(&ETCS::EventNode::getInstance(), rid);
-            void* tp = t ? t->getInterfacePointer(ETCS::Buffer("Threaded")) : nullptr;
-            if (tp && static_cast<ETCS::IWireThread*>(tp)->Raise(ETCS::Buffer("interrupt"))) { ++n; continue; }
-            ETCS_LOG("CommandExecutor", "detached member RID:" << rid << " ('" << e->script
-                     << "') was not told to stop: " << (tp ? "its raise was refused (skin closed, payer gone, "
-                                                             "or nothing ordered to pay with)."
-                                                           : "it no longer resolves as a thread."));
-        }
+            if (descends(e.get(), root)) { e->local_interrupt = 1; ++n; }
         return n;
     }
     void join_members(const DetachedExecutor* root)
@@ -1394,16 +1356,15 @@ struct DetachedRegistry
     }
 
     /*
- * FINISHED SESSIONS ARE JOINED AND FREED [2026-12-09, measured by Lugh]. Every attach is a
- * session with its own thread; once it returned, nothing joined it until shutdown, so each kept its stack: threads
- * and fds stayed flat, but 60 sessions added 495 MB of address space and 2.2 MB resident [~8 MB reserved, ~36 kB
- * touched each], and root Lugh stood at 3.8 GB VmSize after 105. The listener reaps them as it loops.
+ * FINISHED SESSIONS ARE JOINED AND FREED. Every attach is a
+ * session with its own thread, and a returned session that nobody joins keeps its thread's stack until shutdown.
+ * The listener reaps them as it loops.
  *
- * JOINED, NOT ERASED [his review, Lugh]. The cost is the thread's stack, and join() alone frees
+ * JOINED, NOT ERASED. The cost is the thread's stack, and join() alone frees
  * it. The executor stays: a SignalContext is copied by value everywhere and is a bundle of pointers into the
  * executor's own flags (local_interrupt/terminate/user1), so an entity, a stream pair or an edge a session started
  * may hold them long after it returned -- erasing it would leave them pointing at freed memory. A kept executor
- * is a few hundred bytes; the flags stay valid for the life of the process, as before.
+ * is a few hundred bytes; the flags stay valid for the life of the process.
  *
  * Guards: only a FINISHED session, and only one whose thread was handed over (set_thread, under this same lock --
  * a session that finishes before set_thread runs is not taken). A taken thread is no longer joinable, so it is
@@ -1879,7 +1840,7 @@ inline ExecuteResult execute_command(const Command& cmd,
                 ETCS::Buffer prod_buf, cons_buf, config;
                 ::std::string payload = ETCS::substitute_name_tokens(c.payload, ctx);
                 // Buffer::write refuses an oversize string and leaves the buffer
-                // as it was -- empty here -- so an unchecked write ran the
+                // as it was -- empty here -- so an unchecked write would run the
                 // producer with NO config rather than the one written.
                 if (!prod_buf.write((r->binding.tag + "." + c.action).c_str())
                     || !cons_buf.write((cons->binding.tag + "." + c.consumer_action).c_str())
@@ -1920,8 +1881,8 @@ inline ExecuteResult execute_command(const Command& cmd,
                 ::std::string payload = ETCS::substitute_name_tokens(c.payload, ctx);
 
                 ETCS::Buffer payload_buf;
-                // As the stream case: an oversize payload used to arrive EMPTY,
-                // and the action ran with no arguments instead of failing.
+                // As the stream case: unchecked, an oversize payload would arrive EMPTY,
+                // and the action would run with no arguments instead of failing.
                 if (!payload.empty() && !payload_buf.write(payload.c_str()))
                     return {ExecuteStatus::Error, "action '" + c.action + "' on " + c.receiver
                         + ": payload is " + ::std::to_string(payload.size()) + " bytes, a work buffer holds "
@@ -1958,57 +1919,20 @@ inline ExecuteResult execute_command(const Command& cmd,
  
             ::std::string script_path = ETCS::resolve_script_path(src.origin, c.script);
             /*
- * IF THIS SCRIPT IS RUNNING UNDER A THREAD, THE JOB IS ITS CHILD.
+ * A DETACHED SCRIPT IS A CONTROL THREAD, AND THE REGISTRY IS ITS RECORD.
  *
- * A detached script IS a control thread, and a control thread is an entity --
- * so what should exist here is a child Thread of whatever is running us, not a
- * row in a registry beside the entity graph. Core cannot allocate one (ontology
- * depends on core, never the reverse), so it asks through IWireThread::Detach
- * and the leaf makes one of itself.
+ * One path, whatever is running us. The executor is the job's identity and its
+ * signal authority [local_sig, parented at create to the closure it was
+ * detached inside]; `creator` is the edge to the thread that started it, so
+ * "which jobs did this script start" is the registry's descendants of it; and
+ * the job's own Root, built on its own stack below, is what its entities hang
+ * off for as long as it runs.
  *
- * What that buys: identity is the child's RID rather than a hand-issued
- * integer, "which jobs did this shell start" is its typed-child list, and the
- * child's signal authority is its own SignalContext -- parented on the
- * ownership edge the entity graph already maintains, rather than pinned to the
- * process root at creation and unable to follow a reparent.
- *
- * THE FALLBACK IS TRANSITIONAL, not a design. A script started by
- * run_root_script still gets a bare Root, which is not an Entity and so has no
- * Thread half -- there is nothing to detach FROM. Those keep the old
- * Root-per-child path. It goes when a Root spawning a Shell is the only way a
- * script starts.
+ * Nothing is asked of the entity an execution is rooted on. A type that runs
+ * scripts is a provider's; starting, signalling and joining a control thread
+ * are the executor's, here.
  */
-            ETCS::IWireThread* parent_thread = nullptr;
-            if (ctx.root_entity
-             && ctx.root_entity.kind == ETCS::LifetimeOwner::Kind::Entity)
-            {
-                void* tp = ctx.root_entity.asEntity()
-                             .getInterfacePointer(ETCS::Buffer("Threaded"));
-                if (tp) parent_thread = static_cast<ETCS::IWireThread*>(tp);
-            }
-
-            ETCS::Entity*       child_entity = nullptr;
-            ETCS::SignalContext child_sig{};      // by value; see IWireThread
-            if (parent_thread)
-            {
-                const uint64_t kid =
-                    parent_thread->Detach(ETCS::Buffer(script_path.c_str()));
-                if (!kid)
-                    return {ExecuteStatus::Error,
-                            "detach: the running thread refused to start '"
-                            + c.script + "' (halted, or out of capacity)."};
-                child_entity = ETCS::resolve_entity_anywhere(kid);
-                if (child_entity)
-                {
-                    void* tp = child_entity->getInterfacePointer(ETCS::Buffer("Threaded"));
-                    if (tp) child_sig = static_cast<ETCS::IWireThread*>(tp)->Signals();
-                }
-                ETCS_LOG("CommandExecutor", "detach: launching " << script_path
-                         << " as child RID:" << kid);
-            }
-
             DetachedExecutor* exec = DetachedRegistry::getInstance().create(c.script, ctx.sig);
-            if (child_entity) exec->thread_rid.store(child_entity->getRID(), ::std::memory_order_release);
             uint64_t exec_id = exec->id;
             ETCS_LOG("CommandExecutor", "detach: launching " << script_path
                      << " [id:" << exec_id << "]");
@@ -2016,21 +1940,13 @@ inline ExecuteResult execute_command(const Command& cmd,
             /*
  * THE LAUNCHER READS THE SCRIPT, not the thread it launches.
  *
- * This used to open an ifstream inside the child, which is the obvious
- * shape and is wrong on the web for a reason worth writing down, because
- * the symptom names nothing:
- *
- *     null function or function signature mismatch
- *       locale::__imp::release()  <- locale::~locale  <- ~basic_streambuf
- *       <- ~basic_filebuf  <- this lambda  <- invokeEntryPoint
- *
- * A file stream carries a std::locale, and destroying one releases the
- * locale's imp -- a chain of indirect calls through the function table. A
+ * Opening an ifstream inside the child is the obvious shape and is wrong on
+ * the web. A file stream carries a std::locale, and destroying one releases
+ * the locale's imp -- a chain of indirect calls through the function table. A
  * pthread is a Worker whose table is brought up to date by
  * __emscripten_dlsync_self at entry (emscripten's invokeEntryPoint), and a
  * detach launched while module loading is still settling can reach that
- * destructor before the slots it needs agree. It faulted on roughly three
- * loads in five, always here, and never on the blocking `run` path -- which
+ * destructor before the slots it needs agree. The blocking `run` path
  * opens its stream on the thread that is already running.
  *
  * Reading here removes the stream from the child entirely. It is also the
@@ -2092,20 +2008,20 @@ inline ExecuteResult execute_command(const Command& cmd,
                               "than local, what arrived is probably not the file."};
             }
 
-            // Deliberately NOT capturing ctx.root_entity for the child. The
-            // old version handed the parent's Root straight to the child --
-            // meaning every detached script sharing one parent fought over
+            // Deliberately NOT capturing ctx.root_entity for the child.
+            // Handing the parent's Root straight to the child would mean
+            // every detached script sharing one parent fights over
             // that ONE Root's single module_ slot, and attachModule's
-            // already-bound guard silently dropped any second, DIFFERENT
-            // module request. Whichever detached sibling ran first won the
-            // shared root and the others got nothing. Each detached thread
-            // now constructs its OWN fresh Root, and binds "root" to THAT
+            // already-bound guard silently drops any second, DIFFERENT
+            // module request: whichever detached sibling ran first wins the
+            // shared root and the others get nothing. Each detached thread
+            // constructs its OWN fresh Root, and binds "root" to THAT
             // Root's RID.
             /*
  * THE ONE PLACE A FAILED DETACH CAN STILL BE ANSWERED TO THE CALLER.
  *
- * ::std::thread throws when the platform refuses, and this was unguarded -- so
- * a detach that could not get a thread unwound out of the executor instead of
+ * ::std::thread throws when the platform refuses. Unguarded, a detach that
+ * could not get a thread would unwind out of the executor instead of
  * failing the statement. The launching script then has no result to read and
  * carries on as though the job were running, which for a frame pump means a
  * black page and a runtime that is otherwise working perfectly.
@@ -2121,32 +2037,19 @@ inline ExecuteResult execute_command(const Command& cmd,
             try
             {
             child_thread = ::std::thread([script_path, child_names, exec,
-                                      child_entity, child_sig,
                                       source = ::std::move(source)]() mutable
             {
                 tl_detached_self = exec;
                 ::std::istringstream in(::std::move(source));
-                // The child Thread entity is this job's root when there is
-                // one: everything the script spawns is then owned by the job
-                // that ran it, which is what makes a session's history a
-                // subtree rather than a flat list. The Root is the fallback.
-                ETCS::Root detached_root(child_entity ? child_sig : exec->local_sig);
+                // This job's own Root, for exactly as long as the job runs,
+                // and its own signals: the executor's, which the registry
+                // keeps until the job is joined.
+                ETCS::Root detached_root(exec->local_sig);
 
                 ExecutionContext child_ctx;
-                if (child_entity)
-                {
-                    child_names["root"] = NameBinding{child_entity->getRID(), "", ""};
-                    // Address of the thread's OWN copy, so nothing here points
-                    // into a frame or a shell that can go away underneath it.
-                    child_ctx.sig         = &child_sig;
-                    child_ctx.root_entity = child_entity;
-                }
-                else
-                {
-                    child_names["root"] = NameBinding{detached_root.getRID(), "", ""};
-                    child_ctx.sig         = &exec->local_sig;
-                    child_ctx.root_entity = &detached_root;
-                }
+                child_names["root"]   = NameBinding{detached_root.getRID(), "", ""};
+                child_ctx.sig         = &exec->local_sig;
+                child_ctx.root_entity = &detached_root;
                 child_ctx.names   = child_names;
                 child_ctx.is_root = false;   // never publishes globals
  
@@ -2232,7 +2135,7 @@ inline ExecuteResult execute_command(const Command& cmd,
  * and dissolve_closure would then walk a set that no longer describes the
  * closure. The scene scripts are exactly that shape: they spawn under an
  * `anchor` they were handed, so cascading covers them, and a script that
- * spawns under its own root is the case that was silently unrecorded.
+ * spawns under its own root is the case that would go silently unrecorded.
  *
  * Safe because `run` is BLOCKING. The caller cannot be doing anything else
  * with these RIDs while the child holds them, and by here the child is done.
@@ -2303,19 +2206,18 @@ inline ExecuteResult execute_command(const Command& cmd,
 /*
  * dissolve_closure -- delete everything this execution created.
  *
- * The teardown ExecutionContext::owned_ never had. That set has always been
- * the record of what a script brought into being; it was read in exactly one
- * place, as a liveness probe, and its own comment called itself "provenance,
- * not a sweep". Which was right while nothing could end a closure: a script
- * that finishes normally SHOULD leave its entities standing -- that is what
- * `etcs script.etcs` plus a drain is -- so a sweep on completion would be
- * wrong. A closure that is ENDED is the case that had no answer.
+ * The teardown of ExecutionContext::owned_. That set is the record of what a
+ * script brought into being, and its own comment calls it "provenance, not a
+ * sweep". That holds for a script that finishes normally: it SHOULD leave its
+ * entities standing -- that is what `etcs script.etcs` plus a drain is -- so
+ * a sweep on completion would be wrong. A closure that is ENDED is the case
+ * this is for.
  *
  * CASCADING, and that reaches past the set on purpose. deleteEntity(e, true)
  * takes the whole subtree, including children some other execution spawned
  * underneath one of ours -- because once the node they hang off is gone there
  * is nothing left that owns them, and leaving them is how the resident scene
- * graph in a closed window survived.
+ * graph in a closed window survives.
  *
  * Order does not matter, so the unordered set stays as it is: a parent deleted
  * first takes its children with it, and their RIDs then fail to resolve on
@@ -2455,7 +2357,7 @@ inline bool run_script(::std::istream& in,
  *               command line, a terminate. SignalContext::raiseClosure is
  *               how a work function says this; raising *ctx.interrupt says
  *               something else entirely (it ends the CALL) and cannot
- *               reach past the frame, which is why the cross used to
+ *               reach past the frame: a cross that raised it would
  *               close a window while the frame edge drawing into it kept
  *               running.
  *
@@ -2467,29 +2369,30 @@ inline bool run_script(::std::istream& in,
  *               moved on to unmaking what it made, and `main.Delete()`
  *               three lines later is the one that faults.
  *
- * Neither ends THIS script -- the remaining lines are its own teardown and
- * must still run. Stopping is a separate question, answered by lost_rid
- * just below: winding up the closure is what a script does, being unable
- * to name a receiver it depends on is what stops it.
+ * A dissolved closure does not end THIS script -- the remaining lines are
+ * its own teardown and must still run. Stopping is a separate question,
+ * answered by lost_rid just below: winding up the closure is what a script
+ * does, being unable to name a receiver it depends on is what stops it. A
+ * signalled closure is swept and then stopped (SIGNALLED ONLY, below).
  *
  * Once, hence closure_ended. A closure that has been wound up is over; a
  * `detach` after it opens a new set rather than rejoining a dead one.
  *
  * The signal already reaches the members: DetachedRegistry::create parents
- * every detached local_sig to the process root, ACTIVE edge, precisely so
- * a detached script sits inside the closure of the entry-point script that
- * started it. What was missing was raising it where they could see it, and
- * then waiting for them to notice.
+ * every detached local_sig to its closure root, or to the process root when
+ * there is none, ACTIVE edge, precisely so a detached script sits inside the
+ * closure of the entry-point script that started it. What is done here is
+ * raising it where they can see it, and then waiting for them to notice.
  *
  * WHICH OF THE TWO IS ASKED DEPENDS ON THE DETACHED MEMBERS, and only that.
  * A raise is two atomic loads, so it is asked at every line whether or not
  * anything is detached -- a signalled closure with nothing detached is still
- * a closure that ended, and letting it run on was the same gap one arm
- * shorter. The dissolved test is a resolve per owned RID, so it is asked
+ * a closure that ended, and must not run on. The dissolved test is a resolve
+ * per owned RID, so it is asked
  * only while the closure actually HAS live detached members: a script with
  * nothing detached can invalidate whatever it likes for free, which is also
- * the only case the old "provenance, not a sweep" note (Command.h) was
- * protecting.
+ * the only case the "provenance, not a sweep" note (Command.h)
+ * protects.
  *
  * Winding up is likewise conditional on there being members to wind up, and
  * waits on each member's end as a wake (DetachedRegistry::finish), with no
@@ -2500,8 +2403,8 @@ inline bool run_script(::std::istream& in,
         if (ctx.is_root && !closure_ended)
         {
             // Inside a detached thread [a socket session, a `detach` job] the closure is THIS thread's: only what it
-            // detached counts, and only that is wound up [2026-12-08: the whole registry included every other
-            // session, and the root interrupt reached the control listener].
+            // detached counts, and only that is wound up [the whole registry includes every other
+            // session, and the root interrupt reaches the control listener].
             DetachedExecutor* const self_exec = tl_detached_self;
             DetachedRegistry& reg = DetachedRegistry::getInstance();
             const bool detached = self_exec ? !reg.members_finished(self_exec) : !reg.main_members_finished();
@@ -2551,11 +2454,11 @@ inline bool run_script(::std::istream& in,
                 }
 
                 /*
- * AND THEN DELETE WHAT THE CLOSURE MADE, which is the half that did not exist.
+ * AND THEN DELETE WHAT THE CLOSURE MADE.
  *
  * Winding up the detached members stops THREADS, and only threads. It leaves
  * every entity the script spawned standing, with nothing left that names them
- * -- which is exactly the state a signalled script used to end in: the window
+ * -- the state a signalled script would otherwise end in: the window
  * gone, the jobs joined, and a scene graph still resident with no closure
  * around it. Unconditional, because entities are what a closure holds whether
  * or not it ever detached anything.
@@ -2572,8 +2475,7 @@ inline bool run_script(::std::istream& in,
                              << " dissolved -- " << gone << " entit"
                              << (gone == 1 ? "y" : "ies") << " deleted.");
                     /*
- * And stop. A signalled closure running its remaining lines was the other
- * half of the same gap: the members were told to stop, the entities are now
+ * And stop. The members were told to stop, the entities are now
  * gone, and the next line would be executing against a closure that no longer
  * exists. Vanished is what that already means everywhere else in this file.
  */
@@ -2652,7 +2554,7 @@ inline bool run_root_script(const ::std::string& path,
 // and invoking whole scripts, not hand-typing trace lines -- and the strict
 // grammar, which refuses anything it cannot resolve statically, is exactly
 // wrong for exploration. Keeping the two surfaces separate is what lets the
-// script language be as strict as it now is without making the interactive
+// script language be as strict as it is without making the interactive
 // one painful.
 //
 // SO_RCVTIMEO on the LISTENING fd makes accept() return EAGAIN periodically
@@ -2683,7 +2585,10 @@ inline void run_control_listener(const ::std::string& path, SignalContext& sig)
     // EADDRINUSE even though nothing holds it.
     ::unlink(path.c_str());
  
-    int lfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    // The listener and its sessions are the executor's own [CoreOwned.h]:
+    // made here, closed here and in run_control_session.
+    int lfd = -1;
+    { ETCS::CoreOwned mine; lfd = ::socket(AF_UNIX, SOCK_STREAM, 0); }
     if (lfd < 0)
     {
         ::std::cerr << "[CommandExecutor] control listener: socket() failed: "
@@ -2743,12 +2648,13 @@ inline void run_control_listener(const ::std::string& path, SignalContext& sig)
         // Read before accept(), so a handle released between a failed accept
         // and the wait below still wakes it.
         const uint64_t released_seen = ETCS::SandboxRegistry::get().releases();
-        int cfd = ::accept(lfd, nullptr, nullptr);
+        int cfd = -1;
+        { ETCS::CoreOwned mine; cfd = ::accept(lfd, nullptr, nullptr); }
         if (cfd < 0)
         {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
-            // OUT OF DESCRIPTORS IS A STATE, NOT AN END [2026-12-08: Lugh hit EMFILE, broke here, and closed and
-            // unlinked its control socket while the daemon lived on -- unreachable]. Keep the socket and wait for
+            // OUT OF DESCRIPTORS IS A STATE, NOT AN END: breaking here would close and unlink the control socket
+            // while the daemon lives on, unreachable. Keep the socket and wait for
             // a handle to come back: the next close anywhere in the process wakes this (SandboxRegistry), a
             // session's own close among them. Said once per run of failures.
             if (errno == EMFILE || errno == ENFILE)
@@ -2812,8 +2718,8 @@ inline void wait_for_environment_drain(SignalContext& sig)
 // has exited and been joined.
 //
 // Call exactly once, at real process shutdown, AFTER the root script's own
-// lines are exhausted -- never from inside run_script. Calling it there was
-// the original bug: it made a root script block on its own detached children
+// lines are exhausted -- never from inside run_script. Calling it there
+// would make a root script block on its own detached children
 // before ever returning, defeating the entire point of `detach`.
 //
 // Writes g_sig_term directly rather than through any one ctx.sig --
@@ -2867,9 +2773,9 @@ inline void shutdown_detached_executors()
 /*
  * ANSI OR NOT IS A RUNTIME FACT, NOT A BUILD ONE.
  *
- * These were #ifdef ETCS_REPL_SHELL, which was wrong in both directions: a
- * drain build at a terminal printed no colour, an interactive build piped to a
- * file wrote escape bytes into it. Whether stdout is a terminal is the only
+ * An #ifdef ETCS_REPL_SHELL here would be wrong in both directions: a
+ * drain build at a terminal prints no colour, an interactive build piped to a
+ * file writes escape bytes into it. Whether stdout is a terminal is the only
  * question, and it is only answerable at runtime.
  *
  * One isatty() at first use, cached, overridable. Each DSO gets its own copy of
@@ -2886,7 +2792,7 @@ inline bool& color_enabled()
     /*
      * ON in the browser, and the HTML terminal renders the escapes.
      *
-     * It was off here on the grounds that a page is not a VT100, which is true
+     * That a page is not a VT100 is true
      * of the ELEMENT and beside the point for the QUESTION. The alternative to
      * emitting ANSI is a second colouring mechanism for the web -- some other
      * channel carrying which span is a RID and which is a warning -- and then
@@ -3038,23 +2944,21 @@ inline ::std::string repl_notice_json()
 }
 
 // Output helpers. ETCS_LOG already follows ETCS::log_sink; these are for the
-// handful of places that wrote to cout/cerr directly, which under a session
-// would have gone to the SERVER's console rather than to whoever typed the
+// handful of places that write directly: cout/cerr under a session
+// would go to the SERVER's console rather than to whoever typed the
 // command. thread_local sink, so a local terminal is unaffected and two
 // concurrent sessions never cross-talk.
 inline ::std::ostream& repl_out() { return ETCS::log_sink ? *ETCS::log_sink : ::std::cout; }
 inline ::std::ostream& repl_err() { return ETCS::log_sink ? *ETCS::log_sink : ::std::cerr; }
 
 /*
- * A REPLY IS NOT A LOG LINE, and until the destination became switchable
- * nothing had to say so.
+ * A REPLY IS NOT A LOG LINE.
  *
- * These two were the same stream, which was harmless while the log had exactly
- * one place to go. The moment `log file` existed it stopped being harmless: the
- * shell answered `jobs` into logs/etcs.log and left the person who typed it
- * looking at a bare prompt. The output they asked to move is the PROVIDERS'
- * chatter, and their own command's answer is the one thing that must never
- * follow it.
+ * The log's destination is switchable (`log file`), and a reply sent as a log
+ * line would follow it: the shell would answer `jobs` into logs/etcs.log and
+ * leave the person who typed it looking at a bare prompt. The output they
+ * asked to move is the PROVIDERS' chatter, and their own command's answer is
+ * the one thing that must never follow it.
  *
  * So the shell's replies go to repl_out() unconditionally -- which still
  * honours log_sink, because a session that borrowed this shell is the one
@@ -3085,13 +2989,11 @@ namespace fs = ::std::filesystem;
 /*
  * PROCESS SIGNAL MACHINERY, WHICH IS NOT TERMINAL MACHINERY.
  *
- * Both of these spent their whole life inside the tty guard, next to raw mode
- * and history, and neither has anything to do with a terminal: they read and
+ * Neither of these has anything to do with a terminal: they read and
  * write g_sig_int/g_sig_term/g_sig_usr1, which are core/SignalContext.h
- * globals set by the process signal handler. The guard was wrong twice over --
- * it put them somewhere a drain build could not reach, and the file's own
- * comment claimed "the navigator does not reference any of it" while the
- * action loop called both.
+ * globals set by the process signal handler. They sit outside any tty guard,
+ * where a drain build can reach them, because the navigator's action loop
+ * calls both.
  *
  * They exist to name an ordering once. These are ETCS::SignalFlag
  * (::std::atomic), so `g_sig_int = 0` compiles as a seq_cst store and
@@ -3118,12 +3020,12 @@ inline bool repl_sigint_raised()
  * for the console and wrong for a socket session: g_sig_int is the PROCESS's
  * interrupt, and a session thread clearing it is swallowing somebody else's.
  *
- * It was hidden behind #ifdef ETCS_REPL_SHELL, which meant an interactive build
- * serving a remote session had the bug and a drain build serving the same
- * session did not -- the same surface behaving differently by build flag, which
- * is exactly what this whole split is for removing. thread_local because the
- * question is per-driver: the console loop runs on main, every session gets its
- * own thread.
+ * A runtime fact, not #ifdef ETCS_REPL_SHELL: behind the build flag an
+ * interactive build serving a remote session would have the bug and a drain
+ * build serving the same session would not -- the same surface behaving
+ * differently by build flag, which is exactly what this whole split is for
+ * removing. thread_local because the question is per-driver: the console loop
+ * runs on main, every session gets its own thread.
  */
 inline thread_local bool repl_owns_console = false;
 
@@ -3392,20 +3294,16 @@ inline ReplLineSource repl_shell_line_source(ETCS::Entity* shell, ETCS::SignalCo
 // ---------------------------------------------------------------------------
 // Navigation. ETCS_LOADER only -- it reads LoaderStream::module_registry and
 // the live entity graph, neither of which a module host has. The terminal it
-// is driven by is no longer part of this question.
+// is driven by is not part of this question.
 // ---------------------------------------------------------------------------
 #ifdef ETCS_LOADER
 
 
 // Names published by the ROOT SCRIPT, filtered to one module.
 //
-// This replaces what used to read PersistentNames, and shows strictly less,
-// on purpose. PersistentNames accumulated every name every script had ever
-// bound, at any depth, for the life of the process -- so this display was a
-// history of everything anyone had ever called anything. GlobalNames holds
-// only the names the root script itself introduced, which is the only set a
-// navigator can meaningfully offer: they are exactly the names any script in
-// the tree can reach by `attach` or `ensure`.
+// GlobalNames holds only the names the root script itself introduced, which
+// is the only set a navigator can meaningfully offer: they are exactly the
+// names any script in the tree can reach by `attach` or `ensure`.
 //
 // Liveness is verified here rather than trusted -- nothing prunes an entry
 // when its entity dies, so a name whose target is gone is skipped instead of
@@ -3415,15 +3313,11 @@ repl_live_globals_for_module(const ::std::string& mod_name)
 {
     ::std::vector<::std::pair<::std::string, ETCS::NameBinding>> out;
     /*
- * THROUGH THE ACCESSOR, and this one mattered more than a failed read.
- *
- * It did ridMap.find() on a hand-built "<module>:<tag>" key. That key has not
- * existed since the origin prefix was collapsed, so the find missed every time
- * -- and the else branch here does not merely skip the entry, it FORGETS the
- * binding. Every global name in a module was retracted as dead on the first
- * navigator visit, with the entity alive the whole time. A raw find on a
- * composed key asserts the storage layout; etcs_ridmap_row asks the question
- * this code means, which is "does that list still hold this RID".
+ * THROUGH THE ACCESSOR, and here a miss costs more than a failed read: the
+ * else branch does not merely skip the entry, it FORGETS the binding. A raw
+ * ridMap.find() on a hand-built "<module>:<tag>" key asserts the storage
+ * layout; etcs_ridmap_row asks the question this code means, which is "does
+ * that list still hold this RID".
  */
     ETCS::EventNode* node = &ETCS::EventNode::getInstance();
     for (auto& [name, b] : ETCS::GlobalNames::getInstance().snapshot())
@@ -3450,7 +3344,7 @@ repl_live_globals_for_module(const ::std::string& mod_name)
 // scripts) would leak `self` into every tree launched afterward.
 //
 // The selected entity is bound under a fixed name so the Command values below
-// have a receiver to carry -- every command now names one, and the navigator
+// have a receiver to carry -- every command names one, and the navigator
 // is not exempt just because a menu makes the target obvious.
 inline ETCS::ExecutionContext repl_nav_context(const ::std::string& mod_name,
                                                const ::std::string& tag_name,
@@ -3504,7 +3398,7 @@ inline void repl_shell_print_dir(::std::vector<::std::string>& mods,
 }
 
 // Every module loaded anywhere in the process, whether or not its .so is in
-// the current directory -- a module started by a detached script was
+// the current directory -- a module started by a detached script is
 // otherwise reachable only by typing its name blind. Root level only: a
 // module you can jump to belongs above any single entity.
 //
@@ -3573,21 +3467,20 @@ inline void repl_nav_cd(::std::string& input)
  * STANDING IN.
  *
  * It matters most exactly at a prompt: a prompt sharing stdout with a frame
- * loop's logging is a prompt you cannot read, and the answer used to be a
- * rebuild. Then it became `log file`, which moved EVERY loaded module's lines
- * at once -- and that is the trade this replaces, because the thing drowning
+ * loop's logging is a prompt you cannot read. Moving EVERY loaded module's
+ * lines at once is the wrong default, because the thing drowning
  * the prompt is one module and silencing all of them to be rid of it takes
  * away the output you were actually reading.
  *
- * The flag was already per-binary (ETCS::log_to_file, Log.h); only the verb
- * was global. `here` is what closes that gap: empty at the Root prompt, which
+ * The flag is per-binary (ETCS::log_to_file, Log.h), and `here` is what
+ * makes the verb per-binary too: empty at the Root prompt, which
  * means the LOADER's own flag, and the module's name inside a module, which is
  * the navigator's own position doing the addressing rather than the operator
  * retyping it.
  *
  *   log                  what every binary is doing right now
  *   log file | term      the one you are in
- *   log all file | term  every one of them, the old behaviour, still spelled
+ *   log all file | term  every one of them
  *   log <module> file    one by name, from anywhere
  *
  * Returns true if the line WAS a log command, so each loop can `continue`.
@@ -3634,8 +3527,8 @@ inline bool repl_handle_log(const ::std::string& line, const ::std::string& here
             return true;
         }
 
-        // ENUMERATED, not generalised. One answer described every binary only
-        // while one verb moved them together; it no longer does.
+        // ENUMERATED, not generalised. Each binary's destination moves on its
+        // own, so no one answer describes them all.
         //
         // The COLOR_* macros are ternaries rather than string literals (they
         // ask isatty), so they cannot be juxtaposed into one -- this is built
@@ -3735,18 +3628,12 @@ inline void repl_shell_action_loop(ETCS::Entity* e, ETCS::Root& nav_root,
     // RID is the stable identity; the pointer is not.
     const ETCS::RID target_rid = e->getRID();
 
-    // Replaces the old still_alive() bool -- returning the pointer means a
+    // A pointer, not a bool -- returning the pointer means a
     // caller can't keep using the stale one after a successful check.
     /*
- * THE SINGLE RE-RESOLUTION POINT, and it was answering null for everything.
- *
- * A raw ridMap.find() on "<module>:<tag>" -- a key the origin collapse removed
- * -- so every action menu reported "destroyed while awaiting input" and dropped
- * back to an instance list that still showed the entity live one line later.
- * Two liveness answers from two different lookups, one of them asserting a
- * layout instead of asking a question. Seen exactly that way in the wasm shell:
- * spawn a Window, press enter, get told it was destroyed, see it listed as
- * active immediately below.
+ * THE SINGLE RE-RESOLUTION POINT. A raw ridMap.find() on "<module>:<tag>"
+ * here would assert a storage layout instead of asking a question, and a
+ * miss reports a live entity as destroyed.
  */
     auto resolve_self = [&]() -> ETCS::Entity*
     {
@@ -3982,8 +3869,8 @@ inline void repl_shell_action_loop(ETCS::Entity* e, ETCS::Root& nav_root,
         }
 
         // kill <label> [index] -- built here rather than routed through
-        // parse_line. The navigator's input is not the script grammar and no
-        // longer pretends to be: `kill Listen` is a menu command against the
+        // parse_line. The navigator's input is not the script
+        // grammar: `kill Listen` is a menu command against the
         // current selection, while a script writes `<name>.kill(Listen)`
         // because a script has a name and this menu has a selection. What is
         // shared is execute_command -- the behavior -- not the syntax.
@@ -4362,8 +4249,8 @@ inline void repl_shell_tag_loop(const ::std::string& mod_name, ETCS::Root& nav_r
 // under a session, which is correct: that is where its scripts and modules
 // live, and a remote operator wanting to run one wants to see them.
 //
-// `jobs` and `signal` live HERE and nowhere else now. They were briefly also
-// script verbs, which was always wrong: a script launches work with
+// `jobs` and `signal` live HERE and nowhere else. They are not
+// script verbs: a script launches work with
 // detach/run, it does not administer it afterward. Administration is what a
 // prompt is for.
 inline void repl_shell_loop_with(ETCS::SignalContext& sig, ReplLineSource& in)
@@ -4404,8 +4291,8 @@ inline void repl_shell_loop_with(ETCS::SignalContext& sig, ReplLineSource& in)
 
         if (repl_handle_log(mod_input, "")) continue;
 
-        // handles: the runtime's own open handles, grouped by kind and origin [2026-12-08: Lugh ran out of
-        // descriptors and nothing could say which]. A control operation, like jobs -- not a script line.
+        // handles: the runtime's own open handles, grouped by kind and origin. A control operation, like
+        // jobs -- not a script line.
         if (mod_input == "handles")
         {
             const ::std::string snap = ETCS::SandboxRegistry::get().snapshot();
@@ -4473,12 +4360,12 @@ inline void repl_shell_loop_with(ETCS::SignalContext& sig, ReplLineSource& in)
             continue;
         }
 
-        // Terminal-only, and now RUNTIME-only: the attach relay borrows this
+        // Terminal-only, and decided at RUNTIME: the attach relay borrows this
         // process's own line editor, which a session driving us does not have
         // to lend. It lives in the Shell provider for exactly that reason, so
         // the verb exists when a terminal is bound and not otherwise -- which
-        // is a better answer than the old #ifdef gave, because an interactive
-        // build serving a socket session used to offer it and then relay the
+        // is a better answer than an #ifdef gives, because an interactive
+        // build serving a socket session would offer it and then relay the
         // console it was not holding.
         if (mod_input.rfind("attach ", 0) == 0)
         {
@@ -4595,7 +4482,7 @@ inline void repl_shell_loop_with(ETCS::SignalContext& sig, ReplLineSource& in)
                 }
 
                 // Resolved HERE, not deferred. A binding carries its
-                // Module::Tag now (action lines no longer state one), and a
+                // Module::Tag (action lines do not state one), and a
                 // bare RID is the one place that pair is not already known --
                 // so it is recovered from the entity itself, which also
                 // settles liveness at capture time.
@@ -4677,10 +4564,8 @@ inline void repl_shell_loop_with(ETCS::SignalContext& sig, ReplLineSource& in)
 // Installed into ETCS::g_session_navigator by shell_startup() and handed EVERY
 // accepted control session, immediately.
 //
-// It used to be reached only when a session typed `shell`, because the default
-// was a line interpreter running raw .etcs through parse_line. That default is
-// gone: the strict grammar is for files, and a prompt is for navigating. So
-// there is no mode to select any more -- connect and you are in the navigator.
+// The strict grammar is for files, and a prompt is for navigating. So
+// there is no mode to select -- connect and you are in the navigator.
 //
 // Output accumulates into a LogSinkGuard-backed buffer and is flushed at
 // exactly the moment input is requested, which is what a terminal does
@@ -4698,8 +4583,8 @@ inline void repl_session_navigator(int fd, ETCS::SignalContext& sig)
     ::std::ostringstream sink_buf;
     ::std::string accum;
 
-    // MSG_NOSIGNAL as well as the process-wide SIG_IGN in shell_startup: belt
-    // and braces, and it keeps the guarantee local to the call rather than
+    // MSG_NOSIGNAL, because there is no process-wide SIGPIPE policy (see
+    // shell_startup): it keeps the guarantee local to the call rather than
     // dependent on startup order.
     auto send_all = [fd](const ::std::string& s) -> bool
     {
@@ -4788,7 +4673,7 @@ inline void shell_startup()
 }
 
 /*
- * WHAT -DETCS_REPL_SHELL MEANS NOW.
+ * WHAT -DETCS_REPL_SHELL MEANS.
  *
  * A LOADER flag and nothing else: "this binary should give the operator a
  * terminal". It selects no code -- the terminal is a provider either way -- so
@@ -4804,10 +4689,10 @@ inline void shell_startup()
  * listener -- the headless build's substitute for stdin.
  *
  * Either branch runs shutdown_detached_executors() and
- * PendingUnloadRegistry::join_all() exactly once before returning. The join
- * fixes a reproduced SIGSEGV: main() returning let process exit race a module's
- * still-in-flight RequestUnload recheck, and its dlclose, against that module's
- * own running workers.
+ * PendingUnloadRegistry::join_all() exactly once before returning. Without the
+ * join, main() returning lets process exit race a module's still-in-flight
+ * RequestUnload recheck, and its dlclose, against that module's own running
+ * workers.
  */
 inline int drive_main_loop_then_exit(ETCS::SignalContext& ctx, int code,
                                      const ::std::string& control_socket = "")
@@ -4900,8 +4785,7 @@ inline int drive_main_loop_then_exit(ETCS::SignalContext& ctx, int code,
              << (void*)shell);
 
 #ifdef ETCS_REPL_SHELL
-    // ONE LOADER, BOTH FLAGS [batch item 10, 2026-12-10; failure mode 20: the interactive build ignored
-    // --listen, so a prompt-and-socket loader did not exist and testers could not run as deployed]. With a socket,
+    // ONE LOADER, BOTH FLAGS: the interactive build honours --listen too. With a socket,
     // the control listener serves on its own thread beside the prompt, as the daemon build serves it alone.
   #ifdef __linux__
     if (!control_socket.empty())

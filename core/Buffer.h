@@ -38,8 +38,8 @@ inline ::std::string getCurrentModulePath() {
      * dladdr resolves through the dynamic linker's record of which .so a symbol
      * came from, and under emscripten every module shares the loader's address
      * space and its EventNode -- so there is no per-module file to name and the
-     * lookup has nothing to answer with. It returned the not-found string, which
-     * then prefixed every log line in the page.
+     * lookup has nothing to answer with. It would return the not-found string,
+     * which would then prefix every log line in the page.
      */
     return "WASM";
 #elif defined(_WIN32)
@@ -277,8 +277,8 @@ struct alignas(8) TBuffer  // C-style TBuffer struct, cross DLL info transfer
         // Maintain the string-side invariant (buf[written] == '\0'
         // whenever there is room) so c_str()/operator const char*/
         // ostream<< read the CURRENT extent instead of stale bytes from
-        // whatever was written before. Capacity semantics unchanged: a
-        // raw fill may still use all N bytes, in which case there is no
+        // whatever was written before. This costs no capacity: a
+        // raw fill may use all N bytes, in which case there is no
         // terminator -- exactly like the string writers at their own
         // limit.
         if (written < bufsize) buf[written] = '\0';
@@ -444,16 +444,13 @@ inline TBuffer<N>& operator>>(TBuffer<N>& b, T& val)
 template<size_t N, size_t M>
 inline TBuffer<N>& operator>>(TBuffer<N>& src, TBuffer<M>& dest)
 {   // Move the REMAINING bytes (from read_offset) into dest, as bytes.
-    // The old body copied from the START of src -- re-delivering tokens
-    // already extracted -- and routed through write(), which is
-    // strlen-bounded, so any embedded NUL truncated the copy at byte
-    // zero. This now does what the comment always said.
+    // Not from the START of src, so tokens already extracted are not
+    // delivered again; and through writeRaw(), not write(), which is
+    // strlen-bounded and would truncate the copy at the first embedded
+    // NUL.
     //
-    // One flagged behavior change: src is CONSUMED (read_offset advanced
-    // to written), matching every other >> extractor and the "move" in
-    // the comment. The old code left src untouched -- if any call site
-    // relied on tee-into-dest-then-keep-extracting-from-src, it will
-    // surface here immediately rather than silently. No trailing space
+    // src is CONSUMED (read_offset advanced to written), matching every
+    // other >> extractor and the "move" above. No trailing space
     // is appended: this is a byte move, and extraction from dest is
     // delimiter-skipping and bounded by written either way.
     if (src.read_offset < src.written)
@@ -602,8 +599,8 @@ inline TBuffer<N>& operator<<(TBuffer<N>& buf, const bool& val) {
 template<size_t N, size_t M>
 inline TBuffer<N>& operator<<(TBuffer<N>& b, const TBuffer<M>& val) 
 {
-    // Append the WRITTEN prefix as bytes: the old c_str() route was
-    // strlen-bounded and silently dropped everything past an embedded
+    // Append the WRITTEN prefix as bytes: a c_str() route would be
+    // strlen-bounded and silently drop everything past an embedded
     // NUL. The trailing space stays -- every token-forming << appends
     // its own delimiter, so dropping it would merge this buffer's first
     // token into the previous one's tail.

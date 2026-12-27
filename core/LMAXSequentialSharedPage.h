@@ -148,11 +148,11 @@ struct LMAXSequentialSharedPage : ProducerLiveness
         // tryAdvancePublisher reads frame->ready on slot 0 before anything
         // has ever been written to it.
         //
-        // This was benign while the arena handed out fresh zeroed mmap
-        // pages. With entity outer-shell reclamation and the free-list, a
-        // ring can now land on recycled memory, where `ready` reads as
-        // garbage-true and the `frame->sequence != next` lap guard is the
-        // only thing left standing between that and a bad publish.
+        // Fresh zeroed mmap pages cannot be assumed: with entity outer-shell
+        // reclamation and the free-list, a ring can land on recycled
+        // memory, where `ready` reads as garbage-true and the
+        // `frame->sequence != next` lap guard is the only thing left
+        // standing between that and a bad publish.
         //
         // Constructing LBuffer (not just the frame) also settles the
         // lifetime question in write(): LBuffer is trivially COPYABLE, but
@@ -217,12 +217,12 @@ struct LMAXSequentialSharedPage : ProducerLiveness
 
         // Clear the ready flag FIRST, then fill the fields, then release.
         //
-        // The original ordering wrote frame->sequence and friends before
-        // re-clearing ready. markConsumed() had already cleared it, so this
-        // worked — but only incidentally, and it left a window where the
-        // fields were new while the flag had not been re-cleared, with the
-        // lap guard as the sole defence. Clearing first makes the invariant
-        // structural: ready==true implies every field below is visible.
+        // Writing frame->sequence and friends before re-clearing ready would
+        // work only incidentally (markConsumed() has already cleared it),
+        // and it would leave a window where the fields are new while the
+        // flag has not been re-cleared, with the lap guard as the sole
+        // defence. Clearing first makes the invariant structural:
+        // ready==true implies every field below is visible.
         frame->ready.store(false, ::std::memory_order_relaxed);
 
         frame->sequence     = seq;
@@ -311,9 +311,9 @@ struct LMAXSequentialSharedPage : ProducerLiveness
         tombstoned.store(true, ::std::memory_order_release);
     }
 
-    // shutdown() and tombstone() were byte-identical — a false difference
-    // between causally identical operations. Kept as a forwarder so existing
-    // call sites still compile; collapse the call sites and delete it.
+    // shutdown() and tombstone() are causally identical operations, so this
+    // is only a forwarder, kept so existing call sites still compile;
+    // collapse the call sites and delete it.
     void shutdown()
     {
         tombstone();

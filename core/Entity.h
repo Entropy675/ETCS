@@ -6,9 +6,10 @@
 #include "ArenaAllocator.h"
 #include "MemoryArena.h"
 #include "RIDList.h"
+#include "CoreOwned.h"
 /*
  * EventNode.h - needed for AddTagEvent (addTag<T>, below), EntityUnloadEvent
- * (operator delete, below), and for the EventNode::ridMap access in
+ * (tagModifyBody, below), and for the EventNode::ridMap access in
  * ~Entity()'s module-registry cleanup.
  *
  * This is safe DESPITE EventNode.h -> EventStream.h -> ETCS_API.h ->
@@ -40,10 +41,9 @@ inline HASH_TYPE GenerateEnvironmentSignature(const ETCS::Buffer& uniqueName);
  * -----------------------------------------------------------------------
  * generateRID<Derived>() - process-wide, per-(module,tag)-type unique RID
  * generator. A free function template at namespace scope, NOT a member
- * of Entity (it used to be a protected static member template; moved out
- * so Root -- which no longer derives from Entity -- can still reach it
+ * of Entity, so Root -- which does not derive from Entity -- can reach it
  * directly, the same way every real ontology leaf type already does via
- * WIRE_TYPE_IDENTITY's own macro expansion).
+ * WIRE_TYPE_IDENTITY's own macro expansion.
  *
  * Deliberately NOT marked `static`: this is a template, and non-static
  * free function templates already get the same weak/"vague" linkage a
@@ -71,9 +71,7 @@ inline HASH_TYPE GenerateEnvironmentSignature(const ETCS::Buffer& uniqueName);
  * image: natively RTLD_LOCAL would keep the copies apart even without it,
  * but under wasm dylink hidden is the ONLY thing that does -- a
  * default-visibility definition is reached through the GOT and resolves to
- * the loader's copy, seed and counter both. This was already true of the
- * original member-template version and is unaffected by moving it out of
- * Entity.
+ * the loader's copy, seed and counter both.
  */
 template<typename Derived>
 inline uint64_t generateRID()
@@ -185,7 +183,7 @@ public:
  * (DynamicLoader.h) is what turns a vacant one into a real anchor, a
  * proxy, or the target of a hand-off - see Module's own definition
  * (Bundles.h) for the full reasoning on why it lives there and why
- * it's a direct member now rather than something separately
+ * it's a direct member rather than something separately
  * allocated. Constructed with *this as its owner below - see
  * Module's own constructor for why hosting_entity is mandatory.
  */
@@ -230,12 +228,12 @@ private:
  * DestructorRecord were allocated from. NOT the same thing as
  * local_arena_ (which is this entity's own content arena, allocated
  * FROM owning_arena_), and NOT reliably the same as
- * parent_->getArena() any more.
+ * parent_->getArena().
  *
- * It always was for a freshly-addTag'd child: addTag<T> constructs it
+ * It is for a freshly-addTag'd child: addTag<T> constructs it
  * via getArena().allocate<T>() on the parent, so the parent's own
- * local_arena_ held both the object and its record, and inferring the
- * one from the other was correct by construction. reparentChildrenTo
+ * local_arena_ holds both the object and its record, and inferring the
+ * one from the other is correct by construction. reparentChildrenTo
  * breaks that inference -- deliberately, and correctly. Under this
  * codebase's nesting schema a reparented child's storage genuinely
  * does NOT move: its record stays on the dying entity's local_arena_,
@@ -260,15 +258,13 @@ private:
  * Allocated from the appropriate PARENT arena based on how this entity
  * is being constructed - see s_pending_parent_arena_ below. A root
  * entity (no parent) draws from the module-wide MemoryArena::getInstance()
- * singleton, exactly as before. A CHILD entity (created via addTag<T>)
- * now draws from its PARENT's own local_arena_ instead - this is the
- * fix for the bug where addTag<T>-created children were previously
- * allocated from the module-wide singleton regardless of parentage,
- * meaning a parent's arena teardown could never reach (or correctly
- * cascade-clean) its own children's memory. Now a child's ENTIRE
- * footprint - its own outer object AND this local_arena_ - lives
- * inside its parent's arena, so evoking the parent's arena tree
- * reaches everything in one place.
+ * singleton. A CHILD entity (created via addTag<T>) draws from its
+ * PARENT's own local_arena_ instead - with children allocated from
+ * the module-wide singleton regardless of parentage, a parent's
+ * arena teardown could never reach (or correctly cascade-clean) its
+ * own children's memory. A child's ENTIRE footprint - its own outer
+ * object AND this local_arena_ - lives inside its parent's arena, so
+ * evoking the parent's arena tree reaches everything in one place.
  *
  * It is NOT resettable on its own: tags, flags_, interface_pointers_ and
  * typed_children_ all allocate from it, so a reset would free this
@@ -285,14 +281,14 @@ private:
  * NOTE: exclusively an Entity concept. Root (below) has no local_arena_ at
  * all -- it never has typed children, tags or flags_, so there is nothing
  * for a sub-arena to back. See Root's own comment for the leak that field
- * caused while Root still inherited Entity.
+ * would cost a Root that inherited Entity.
  * ---------------------------------------------------------------------
  */
     MemoryArena*                        local_arena_;
     /*
  * Module dispatch table. Populated exclusively by the ETCS_LOADER-gated
- * addTag(tag, bundle, child) overload below - this is what call() reads
- * via tags[tag_type].bundle->(...). bundle is now a pointer (see
+ * addTag(bundle, child) overload below - this is what call() reads
+ * via tags[tag_type].bundle->(...). bundle is a pointer (see
  * TagEntry above) rather than an owned copy.
  */
     ArenaMap<ETCS::Buffer, TagEntry>    tags;
@@ -316,7 +312,7 @@ private:
  */
     ArenaMap<ETCS::Buffer, void*>       interface_pointers_;
     /*
- * Typed children - addTag<T>(tag, ...). One RIDList<T*> per distinct
+ * Typed children - addTag<T>(args...). One RIDList<T*> per distinct
  * tag string, type-erased via RIDListHandle so a single map can hold
  * heterogeneous T's. Lives in local_arena_, so it's torn down with the
  * entity rather than the global arena.
@@ -472,11 +468,10 @@ private:
     /*
  * -----------------------------------------------------------------------
  * s_pending_parent_arena_ - the mechanism that lets Entity()'s own
- * (parameterless, unchanged-signature) constructor decide where
- * local_arena_ comes from, without requiring every concrete ontology
- * leaf type's constructor to be rewritten to accept and forward an
- * arena parameter through their own init lists (which would touch
- * code well outside this file). addTag<T> below sets this to the
+ * (parameterless) constructor decide where local_arena_ comes from,
+ * without requiring every concrete ontology leaf type's constructor
+ * to accept and forward an arena parameter through their own init
+ * lists. addTag<T> below sets this to the
  * PARENT'S arena immediately before constructing the child, and
  * restores whatever it was beforehand immediately after - a save/
  * restore pair rather than a blind reset, so nested/reentrant
@@ -505,8 +500,8 @@ public:
  * tearing down a member's own backing arena from the body always
  * runs too early, before that member's own Entity-inherited fields
  * (tags/flags_/interface_pointers_, all living in that same arena)
- * have safely destructed themselves -- a real, reproduced SIGSEGV
- * this session traced to exactly that ordering.
+ * have safely destructed themselves, and they then destruct on
+ * freed memory.
  *
  * Returns the PREVIOUS value, matching addTag<T>'s own save/restore
  * discipline exactly -- callers pass this back to a second call to
@@ -560,29 +555,28 @@ public:
     { local_arena_->markOwned(); }
     /*
  * -----------------------------------------------------------------------
- * ~Entity() - pure, ordinary cleanup now. Both the child-reparenting
- * and the module-election/unload-request logic that used to live
- * here have moved to MemoryArena's own run_entity_delete callback
- * (see registerDtor<T>'s own comment, MemoryArena.h), which runs
- * BEFORE this destructor ever executes at all -- triggered via
- * MemoryArena::deleteEntity(), not via this function's own body.
- * That's the actual fix for a real, structural problem: an arena-
+ * ~Entity() - pure, ordinary cleanup. The child-reparenting and the
+ * module-election/unload-request logic live in MemoryArena's own
+ * run_entity_delete callback (see registerDtor<T>'s own comment,
+ * MemoryArena.h), which runs BEFORE this destructor ever executes at
+ * all -- triggered via MemoryArena::deleteEntity(), not via this
+ * function's own body. The reason is structural: an arena-
  * resident (non-stack) entity's destructor only ever runs when
  * something explicitly walks the arena's own dtor records and calls
  * it (evokeDestructor) -- nothing does that "naturally" the way
  * stack unwinding calls a stack-allocated Root's destructor for
- * free. Putting decision logic (search for a survivor, reparent
- * children) INSIDE this destructor meant it would only ever run
- * whenever something ELSE happened to trigger this destructor in the
- * first place -- often far too late (e.g. only at the whole arena's
- * own final teardown), and in the specific case of reparenting/
- * reclamation logic that itself touched the SAME arena's own dtor
- * chain that a bulk teardown walk might currently be mid-iteration
- * over, genuinely unsafe regardless of timing. Moving it to the
- * arena's own explicit deletion entry point means it's decided once,
- * synchronously, by the one thing that actually controls whether
- * this destructor runs at all -- never re-entered from inside a
- * teardown walk over the same structure.
+ * free. Decision logic (search for a survivor, reparent children)
+ * INSIDE this destructor would only ever run whenever something ELSE
+ * happened to trigger this destructor in the first place -- often
+ * far too late (e.g. only at the whole arena's own final teardown),
+ * and in the specific case of reparenting/reclamation logic that
+ * itself touches the SAME arena's own dtor chain that a bulk
+ * teardown walk might currently be mid-iteration over, genuinely
+ * unsafe regardless of timing. At the arena's own explicit deletion
+ * entry point it's decided once, synchronously, by the one thing
+ * that actually controls whether this destructor runs at all --
+ * never re-entered from inside a teardown walk over the same
+ * structure.
  */
     virtual ~Entity()
     {
@@ -607,8 +601,7 @@ public:
  * `this` once more before its own next isInterrupted() check.
  * Same, already-accepted property every other volatile
  * sig_atomic_t signal in this codebase already has (a cross-
- * thread signal-handler-safety primitive, not ::std::atomic) --
- * not a new weakness this introduces.
+ * thread signal-handler-safety primitive, not ::std::atomic).
  * Last resort only. By the time this runs the destructor has already
  * begun, so signalling here cannot prevent a concurrent scope from
  * touching a half-destroyed object -- there is nobody left to wait.
@@ -653,16 +646,16 @@ public:
  * than from operator delete -- which runs after this destructor
  * completes, i.e. after the object's lifetime has formally ended. Any
  * read through the object at that point is indeterminate (GCC 14
- * diagnoses it directly), and it stopped being merely formal once
- * reclaimEntity began zeroing the shell and returning it to the free
- * list: those bytes can be a DIFFERENT live entity by then, so
+ * diagnoses it directly), and that is not merely formal:
+ * reclaimEntity zeroes the shell and returns it to the free
+ * list, so those bytes can be a DIFFERENT live entity by then, and
  * forget() would unlink someone else's record from someone else's
  * arena.
  *
- * Same conditions the old operator delete applied -- only a CHILD's
- * record is ours to unlink (a root's belongs to whatever spawned it),
- * and forget() rather than evokeDestructor() because the destructor is
- * running right now and must never be invoked twice.
+ * Only a CHILD's record is ours to unlink (a root's belongs to
+ * whatever spawned it), and forget() rather than evokeDestructor()
+ * because the destructor is running right now and must never be
+ * invoked twice.
  *
  * Idempotent by construction: forget() on an already-unlinked record
  * returns false and does nothing, so the reclaim paths (which unlink
@@ -697,9 +690,8 @@ public:
     }
     EntityLocale getLocale() { return locale; }
     /*
- * Entity-local arena. Was a proxy straight through to the global
- * singleton; now instance-scoped, and (per the fix above) drawn from
- * whichever arena was appropriate for how this entity was constructed.
+ * Entity-local arena: instance-scoped, drawn from whichever arena was
+ * appropriate for how this entity was constructed.
  */
     MemoryArena& getArena()              { return *local_arena_; }
     /*
@@ -803,8 +795,7 @@ public:
  * the module happens to be vacant when attachModule runs against it
  * - the same, uniform first-attach logic regardless of which kind
  * of ancestor it turns out to be. Always returns a genuine Entity* --
- * Root (standalone, below) was never part of this chain, even before
- * it stopped inheriting Entity.
+ * Root (standalone, below) is not part of this chain.
  */
     Entity* getRootAncestor()
     {
@@ -860,7 +851,7 @@ public:
  *
  * Acquired at the emit site rather than resolved by whichever EventNode
  * services it -- see DLInEvent::tagmodify_mask (EventNode.h) for why that
- * lookup silently returned nothing on the loader's side.
+ * lookup silently returns nothing on the loader's side.
  * -----------------------------------------------------------------------
  */
     // Returns whether this call is the one that put the flag on -- the
@@ -910,8 +901,8 @@ public:
  * hand back a type-erased RID when a fully-typed pointer is strictly
  * more useful and no less safe.
  *
- * Construction itself happens on the CALLING thread - unchanged from
- * before. Only the REGISTRATION (typed_children_ insertion, module-
+ * Construction itself happens on the CALLING thread. Only the
+ * REGISTRATION (typed_children_ insertion, module-
  * level RIDList registration) is serialized through the loader's
  * single ordering thread via AddTagEvent, preserving the existing
  * global concurrent creation ORDER guarantee for that bookkeeping.
@@ -962,7 +953,7 @@ public:
  * real dispatch entries) - inserted with NO bundle and NO child,
  * purely so hasTag(Buffer("Wrapper"))-style family-membership checks
  * (see MirrorBuffer.h's own wrap-chain resolution, DynamicLoader.h)
- * can tell "this concrete leaf type also IS-A Wrapper_/Parser_/etc"
+ * can tell "this concrete leaf type also IS-A Wrapper_/Gate_/etc"
  * apart from an ordinary dispatch tag, without needing a real
  * ModuleBundle to exist at all. Entity::call()'s own null-bundle
  * guard already handles a bare marker safely if something ever DOES
@@ -1002,9 +993,8 @@ public:
  * globally unique (seeded by module+tag+atomic counter at generation
  * time), so there's exactly one bucket that can ever contain a given
  * RID - no need for the caller to separately track and pass which tag
- * it was registered under. This is also why parent_tag_ no longer
- * exists as a stored member: it had no other use once this stopped
- * needing it.
+ * it was registered under. This is also why a child stores no
+ * parent tag.
  * -----------------------------------------------------------------------
  */
     // The child's half of removeTypedChild, so a caller holding only the child
@@ -1034,7 +1024,7 @@ public:
  * getTypedChildren(out) - read-only enumeration of this entity's own
  * addTag<T> children as (tag, RID) pairs, in addTag call order
  * (typed_child_order_). Same walk shape reparentChildrenTo already
- * uses; added so a caller (the navigator's own parent/child walk)
+ * uses; exists so a caller (the navigator's own parent/child walk)
  * can inspect what's actually live without touching typed_children_
  * directly.
  */
@@ -1064,7 +1054,7 @@ public:
  * from here: children of different concrete types live in different lists,
  * and two unrelated leaf types have no comparison between them -- that is
  * what makes operator< on the leaf a safe thing to require in the first
- * place. Tags come out in first-attachment order, as they always have.
+ * place. Tags come out in first-attachment order.
  *
  * A caller that needs one order over a MIXED set has to supply the relation
  * that spans them, which means a scalar every member can answer rather than
@@ -1150,13 +1140,19 @@ public:
     }
     /*
  * Takes the BARE label ("Listen"), not a prefixed key -- the shared
- * "active_scope_<label>" flag string is ScopeTag's own business now, and
+ * "active_scope_<label>" flag string is ScopeTag's own business, and
  * the registry has no reason to store the prefix on every entry.
  */
     Scope::Registration registerScope(const ::std::string& label, const SignalContext& ctx)
     {
         ::std::lock_guard<::std::mutex> lock(m_tagMutex);
-        return scope_.registerContext(label, ctx);
+        Scope::Registration reg = scope_.registerContext(label, ctx);
+        // A body that starts on a retiring entity is born told to stop. The
+        // retire stores retiring_ and then interrupts under this same lock, so
+        // a registration lands before that interrupt and is reached by it, or
+        // after it and sees retiring_ here: no body runs untold.
+        if (retiring_.load(::std::memory_order_seq_cst)) scope_.interruptAll();
+        return reg;
     }
     /*
  * (label, index) -- one specific in-flight call. The fine-grained
@@ -1258,13 +1254,8 @@ public:
  */
         if (!newParent || newParent == this) return;
         /*
- * BOTH locks, held together for the whole migration. The old body
- * only took this entity's own, which was sufficient only because it
- * never touched newParent's state at all -- it just rewrote
- * child->parent_ and left the child sitting in a typed_children_
- * list belonging to an entity that was about to be destructed. Now
- * that the child genuinely moves between two maps, a single lock
- * can't cover it.
+ * BOTH locks, held together for the whole migration: the child
+ * genuinely moves between two maps, so a single lock can't cover it.
  *
  * Nested acquisition is safe here because this is the ONLY site in
  * this class that ever holds two entity locks at once -- a lock
@@ -1401,22 +1392,22 @@ public:
  * separately-passed tag parameter. Every real call site (
  * ModuleBundle::operator()(), attachModule, addTagImpl) already
  * calls setModuleSource() with this exact same tag value immediately
- * before calling this, so requiring it again here was pure redundancy:
+ * before calling this, so requiring it again here would be pure redundancy:
  * the entity itself already knows its own contract tag by the time
  * this runs.
  *
  * bundle is taken BY REFERENCE and its ADDRESS stored - the reference
  * must be to the entry living inside the owning Module's (persistent,
  * shared) type_catalog. Passing a stack-local or any other copy here
- * is a bug by construction: TagEntry::bundle is a non-owning pointer
- * now, not an owned value.
+ * is a bug by construction: TagEntry::bundle is a non-owning pointer,
+ * not an owned value.
  * -----------------------------------------------------------------------
  */
     void addTag(ModuleBundle& bundle, ETCS::Entity* child = nullptr)
     {
         ::std::lock_guard<::std::mutex> lock(m_tagMutex);
     /*
- * Overwriting assignment, NOT emplace -- addTypeTag (below) can
+ * Overwriting assignment, NOT emplace -- addTypeTag (above) can
  * already have inserted a BARE marker (TagEntry{}, null bundle)
  * under this exact same key, for any concrete type whose own
  * supertype family name happens to coincide with its own contract
@@ -1426,10 +1417,9 @@ public:
  * .h's own "typedef GLFWWindow Window;" means source_tag here is
  * ALSO "Window"). emplace() silently no-ops on a duplicate key,
  * meaning the bare marker -- inserted first, during construction --
- * would permanently win, leaving tags[tag].bundle null forever: a
- * real, reproduced SIGSEGV this session traced to exactly that (a
- * stream dispatch call reading a null bundle pointer with no
- * guard). The real, dispatch-capable bundle must always take
+ * would permanently win, leaving tags[tag].bundle null forever, so
+ * nothing could be dispatched through that key. The real,
+ * dispatch-capable bundle must always take
  * precedence over a marker that only ever existed to make
  * hasTag(Buffer("Wrapper"))-style family checks possible before a
  * real bundle existed at all.
@@ -1497,18 +1487,13 @@ public:
  * call() overload already has inline (its own "!!! tags[...].bundle
  * is NULL" check), factored out here so every OTHER call() overload
  * that dispatches through tags[tag].bundle shares one implementation
- * instead of each repeating (or, as it turned out, NOT repeating)
- * the identical check by hand.
+ * instead of each repeating the identical check by hand.
  *
  * Returns nullptr, having already logged why, if tag_type isn't in
  * tags at all, or IS present but its own .bundle is null -- the
  * second case is exactly what a bare addTypeTag(Buffer) marker
  * looks like before a real ModuleBundle is ever attached under the
- * same key (see that method's own comment) -- and what a real,
- * reproduced SIGSEGV this session traced to: both untyped stream
- * call() overloads below (and the templated one) were calling
- * (*tags[tag_type].bundle)(...) directly, with NO check at all,
- * unlike this plain overload. Dispatching through a null bundle
+ * same key (see that method's own comment). Dispatching through a null bundle
  * pointer crashes INSIDE ModuleBundle::operator()() itself, where
  * `this` is already null/garbage by the time anything in there
  * could check for it -- the guard has to live at the CALL site,
@@ -1566,12 +1551,11 @@ public:
  * ================= THE DELETE GATE =================================
  *
  * THE DELETE EVENT IS THE AUTHORITY ON THIS ENTITY'S LIFETIME, and these
- * are what let it be one. Before them a resolve handed back a bare pointer
- * with no interval attached: re-resolving every frame made a composed
- * reference safe against a delete that had ALREADY happened, and could not
- * make it safe against one happening now, because there was no span over
- * which the answer stayed true. Surface::RecomposeBound resolved its compose
- * root, and destroyImpl freed the tree while the walk was still in it.
+ * are what let it be one. Without them a resolve hands back a bare pointer
+ * with no interval attached: re-resolving every frame makes a composed
+ * reference safe against a delete that has ALREADY happened, and cannot
+ * make it safe against one happening now, because there is no span over
+ * which the answer stays true.
  *
  * Three states, and the ordering thread is what moves between them:
  *
@@ -1780,9 +1764,9 @@ public:
  * acceptable as const char second param indicates return value is not needed.
  */
     // Forwards only. The Buffer& overload makes every check (tag present,
-    // bundle non-null, not a stream) in order; the old pre-checks here used
-    // tags[tag_type] (operator[] inserts on a miss) and dereferenced a bundle
-    // that is null for a bare type-tag marker.
+    // bundle non-null, not a stream) in order; a pre-check here through
+    // tags[tag_type] would insert on a miss (operator[]) and dereference a
+    // bundle that is null for a bare type-tag marker.
     void call(const char* conjugateAction, const char* data = "", SignalContext ctx = {})
     {
         // Buffer's ctor leaves an oversize string EMPTY; dispatching that would
@@ -2108,9 +2092,12 @@ public:
         ETCS::SharedPage* page = ETCS::SharedPage::allocate(getArena(), getRID());
         ETCS::MirrorBuffer producer(config, ctx);
         ETCS::MirrorBuffer consumer(config, ctx);
-        ETCS::MirrorBuffer::makePair<ETCS::StrategyPipe, ETCS::SharedPage>(
-            producer, consumer, page,
-            producer_entity->getRID(), getRID(), producer_entity);
+        {   // core's own pair for this call, torn down below [CoreOwned.h]
+            ETCS::CoreOwned mine;
+            ETCS::MirrorBuffer::makePair<ETCS::StrategyPipe, ETCS::SharedPage>(
+                producer, consumer, page,
+                producer_entity->getRID(), getRID(), producer_entity);
+        }
         /*
  * No compile-time types, so no tag mask -- TagModifyEvent's fail-shut
  * substitution gives these scopes all(). The MODULE mask is still
@@ -2132,8 +2119,7 @@ public:
  * trampoline exists. This lambda captures producer_entity raw and may not
  * be picked up by a worker for a while; the consumer can finish, the pair
  * can tear down, the script can Delete that entity, and only then does a
- * worker start this and call safeBundleFor on freed tags. Reproduced
- * exactly that way, in ETCS::Entity::safeBundleFor, off closure_probe.
+ * worker start this and call safeBundleFor on freed tags.
  *
  * Two nested raises, one drop each: this one covers DISPATCH (enqueue ->
  * trampoline returns), the trampoline's own covers the BODY. The body's
@@ -2159,20 +2145,19 @@ public:
             }
         });
         /*
- * "This call returned" used to mean only "the CONSUMER half finished".
- * The produce body kept running on a pool worker afterwards, still
- * holding `self`, and nothing anywhere could tell. For a script edge that
- * is a live crash: the closure drain (run_script) joins the detached
- * script the moment the consumer returns, the next line Deletes the
- * entity, and the produce body is still calling into it -- reproduced as
- * a SIGSEGV inside ProduceFrames on scripts/closure_probe.etcs.
+ * "This call returned" has to mean more than "the CONSUMER half finished".
+ * The produce body keeps running on a pool worker afterwards, still
+ * holding `self`, and without the wait below nothing anywhere can tell.
+ * For a script edge that is a live crash: the closure drain (run_script)
+ * joins the detached script the moment the consumer returns, the next
+ * line Deletes the entity, and the produce body is still calling into it.
  *
- * NOT the enqueue's future, which is the trap this first fell into: the
- * task enqueued below runs the module's produce TRAMPOLINE, and that
- * trampoline enqueues the actual body onto the MODULE's own pool and
- * returns. Its future is ready almost immediately and says nothing about
- * the body. The flag on the shared page is what the body itself raises
- * and clears (SharedPage::producers_live).
+ * NOT the enqueue's future: the task enqueued above runs the module's
+ * produce TRAMPOLINE, and that trampoline enqueues the actual body onto
+ * the MODULE's own pool and returns. Its future is ready almost
+ * immediately and says nothing about the body. The flag on the shared
+ * page is what the body itself raises and clears
+ * (SharedPage::producers_live).
  *
  * Order is load-bearing. The wait comes AFTER the consumer returns (which
  * is what stops draining the pipe, so a blocked producer can make
@@ -2196,9 +2181,8 @@ public:
  * Surface::ConsumeFrames returns when its surface retires, and no
  * interrupt is raised anywhere. The producer is then blocked in
  * flushStaged waiting for pipe space that only a reader frees, with
- * nothing to observe: it waited out the whole deadline below and got
- * torn down mid-write, which is where the tombstoned-page write came
- * from.
+ * nothing to observe, while the wait below is for that very body to
+ * leave.
  *
  * closeRead makes the reader's departure a fact on the transport, so
  * the next write fails EPIPE and the body leaves through its own
@@ -2314,9 +2298,12 @@ public:
         Page* page = allocatePage<Strategy, Page>(getRID());
         ETCS::MirrorBuffer producer(config, ctx);
         ETCS::MirrorBuffer consumer(config, ctx);
-        ETCS::MirrorBuffer::makePair<Strategy, Page>(
-            producer, consumer, page,
-            producer_entity->getRID(), getRID(), producer_entity);
+        {   // core's own pair for this call, torn down below [CoreOwned.h]
+            ETCS::CoreOwned mine;
+            ETCS::MirrorBuffer::makePair<Strategy, Page>(
+                producer, consumer, page,
+                producer_entity->getRID(), getRID(), producer_entity);
+        }
         /*
  * Both halves right after makePair: the only site where ProducerTag and
  * ConsumerTag are both known, and makePair's three specializations
@@ -2371,8 +2358,7 @@ public:
     {
         const char* raw = key.c_str();
         // Bounded by written: the action length below is computed from it, so
-        // a dot past it would underflow. "Tag." (empty action) is malformed too
-        // -- the old end check compared against one past the dot's position.
+        // a dot past it would underflow. "Tag." (empty action) is malformed too.
         const char* dot = static_cast<const char*>(::std::memchr(raw, '.', key.written));
         if (!dot || dot == raw || dot + 1 == raw + key.written)
             throw ::std::runtime_error(::std::string("Invalid component key format. Expected 'tag_type.action'. Received: ") + raw);
@@ -2398,13 +2384,12 @@ public:
  *
  * NOTE: this operator new/delete pair is effectively vestigial for
  * the ACTUAL entity-creation paths in this codebase (_make_##Name via
- * ETCS_TAG_DECLARE, and now addTag<T>, both go through
+ * ETCS_TAG_DECLARE, and addTag<T>, both go through
  * MemoryArena::allocate<T>() directly, never an ordinary new-expression
  * on a concrete leaf type) - they exist for standard-conformance and
- * the unlikely case of direct construction. operator delete's real
- * logic below is what actually matters, and applies REGARDLESS of
- * which allocation path was used, since it triggers on ordinary
- * `delete` of ANY Entity-derived pointer.
+ * the unlikely case of direct construction. operator delete below is a
+ * no-op; what an ordinary `delete` of ANY Entity-derived pointer needs
+ * is done by ~Entity(), REGARDLESS of which allocation path was used.
  */
     void* operator new(size_t size)
     {
@@ -2418,17 +2403,13 @@ public:
     void operator delete(void* ptr, void* place)    { (void)ptr; (void)place; }
     /*
  * -----------------------------------------------------------------------
- * operator delete - child case only now. Root-case module-transfer-or-
- * vacate logic moved into ~Entity()'s own body (see its comment for why:
- * operator delete runs strictly AFTER the complete object, including
- * module_, has already been destroyed - too late to read module_'s
- * fields at all). What's left here is exactly the child-target
- * bookkeeping this always needed regardless: the destructor has already
- * run (unconditionally, by C++ semantics, by the time operator delete
- * is ever reached) - so a CHILD's own outer record on parent_'s arena
- * must be unlinked now via forget() (NOT evokeDestructor - the
- * destructor must never run twice), or the parent's eventual full arena
- * sweep would call it again: undefined behavior, not merely
+ * operator delete - a no-op. The destructor has already run
+ * (unconditionally, by C++ semantics, by the time operator delete
+ * is ever reached), and ~Entity() is what unlinks a CHILD's own outer
+ * record via forget() (NOT evokeDestructor - the destructor must never
+ * run twice) -- see its comment for why there and not here. Without
+ * that unlink the parent's eventual full arena sweep would call the
+ * destructor again: undefined behavior, not merely
  * theoretical (GLFWWindow::~GLFWWindow(), for one, is not idempotent).
  *
  * Deliberately does NOT touch local_arena_ here - that is the "coyote
@@ -2437,13 +2418,12 @@ public:
  * entity's local_arena_, which itself remains reachable through
  * parent_'s arena until something explicitly reaches in (a targeted
  * EntityUnloadEvent on this entity or one of its ancestors, or the
- * eventual cascade when parent_'s own root ancestor is unloaded). A
- * no-op here would leave a double-destruction bug; reaching into
- * local_arena_ here would forfeit that deliberately-preserved window.
+ * eventual cascade when parent_'s own root ancestor is unloaded).
+ * Reaching into local_arena_ here would forfeit that
+ * deliberately-preserved window.
  *
- * Root is no longer an Entity at all, so this operator delete is
- * never invoked for one -- there is nothing left to special-case for
- * that.
+ * Root is not an Entity, so this operator delete is never invoked
+ * for one.
  * -----------------------------------------------------------------------
  */
     void operator delete(void* ptr)
@@ -2486,10 +2466,9 @@ public:
  *
  * Declared LAST among the virtuals deliberately: it APPENDS a vtable
  * slot rather than shifting any existing one, so a binary built
- * against the older header mis-dispatches nothing -- it simply never
- * calls this. (That does NOT make a mixed build safe: EventStream's
- * own layout changed in the same epoch, which is a separate and
- * fatal skew. Everything still has to be rebuilt together.)
+ * against a header without it mis-dispatches nothing -- it simply never
+ * calls this. (That does NOT make a mixed build safe. Everything
+ * still has to be rebuilt together.)
  *
  * Returns by reference into a function-local static so there is
  * exactly one empty mask in the program rather than one per call.
@@ -2506,8 +2485,9 @@ public:
  * settled, so what ModuleProxy's buffer admits against on a first pass.
  *
  * Empty here, like myTagMask: a type with no tag block has nothing to close
- * over, and TagModifyEvent substitutes all() -- keeping the fail-shut
- * decision in the one place that already makes it.
+ * over, and whoever asks for an ordering mask substitutes all() -- keeping
+ * the fail-shut decision in the two functions that ask (etcs_target_mask and
+ * etcs_emit_mask, below).
  *
  * noteAcquires records an acquisition, and is called only from
  * addTagTrampoline<T>, the single site where either direction of a typed
@@ -2544,19 +2524,15 @@ public:
     /*
  * mySelf() looks up by getSourceTag() -- the CONTRACT tag (e.g.
  * "LocalDatabase") tags is actually keyed by (see addTag(ModuleBundle&,
- * Entity*)'s own comment: "tags.emplace(source_tag, ...)"), NOT
+ * Entity*)'s own comment), NOT
  * myTagBuffer()/myTag() (the CONCRETE type's own identity, e.g.
  * "SqliteLocalDatabase"). Those two are only the same string for a
  * type that implements its own eponymous contract; for any type
  * implementing a DIFFERENT contract than its own name, myTagBuffer()
- * is simply the wrong key -- operator[] on it silently default-
- * constructs a fresh, empty TagEntry (bundle == nullptr) that this
- * then dereferences, rather than finding the real one. .find() here,
- * with an explicit throw on a miss, fails loudly instead -- ArenaMap's
- * own definition isn't visible in any file this codebase currently
- * has on hand, and .find() (unlike .at(), which has no precedent
- * anywhere in this file) is already confirmed working elsewhere in
- * this same class.
+ * is simply the wrong key -- operator[] on it would silently default-
+ * construct a fresh, empty TagEntry (bundle == nullptr) for this
+ * to dereference, rather than finding the real one. .find() here,
+ * with an explicit throw on a miss, fails loudly instead.
  */
     const ModuleBundle& mySelf()
     {
@@ -2692,11 +2668,10 @@ private:
  * foundational-name check below (a scope key can never collide
  * with myTag()/getSourceTag() anyway, but this ordering makes
  * the precedence explicit rather than incidental). A hit means
- * `key` names one specific, currently-in-flight stream call's
- * own "active_scope_<label>_<guard-address>" flag -- see
- * ScopeTag's own comment (Bundles.h) for why that's the exact
- * string both scope_'s own registry and this flag are keyed by.
- * Interrupts THAT ONE call's own SignalContext and returns
+ * `key` names the "active_scope_<label>" flag shared by every
+ * currently-in-flight stream call carrying that label -- see
+ * ScopeTag's own comment (Bundles.h). Interrupts the
+ * SignalContext of every one of those calls and returns
  * immediately -- deliberately does NOT touch flags_ or scope_
  * itself here; the actual removal from BOTH happens only in
  * ScopeTag's own destructor, whenever the interrupted work
@@ -2748,7 +2723,7 @@ private:
  * A BARE IS-A MARKER IS NOT REMOVABLE, and this is the other half of
  * addTag(Buffer)'s lowercase-only rule. That rule already makes such a marker
  * impossible to CREATE at runtime -- addTypeTag runs only from
- * ETCS_MAKE_INSTANCE's generated constructor -- but removal reached it,
+ * ETCS_MAKE_INSTANCE's generated constructor -- but removal would reach it,
  * because this lookup finds `tags` before falling through to flags_ and the
  * foundational-name check above only covers myTag()/getSourceTag().
  *
@@ -2757,8 +2732,7 @@ private:
  * desynchronise hasTag from what the entity actually IS, so a
  * hasTag("Wrapper")-style membership check (MirrorBuffer's wrap-chain
  * resolution, verify_tag, a `requires` bracket) starts answering no about a
- * type that fulfils it. Measured: removeTag returned true, hasTag went false,
- * getInterfacePointer stayed non-null.
+ * type that fulfils it.
  *
  * Identified structurally rather than by case -- null bundle AND null child is
  * exactly what addTypeTag inserts, and exactly what a dispatch entry or an
@@ -2796,9 +2770,8 @@ private:
  * captured as a plain function pointer (AddTagEvent::Trampoline) with T
  * fully erased from the event's own type, and invoked later on the
  * loader's ordering thread - see AddTagEvent in EventNode.h and
- * addTagImpl in DynamicLoader.h. UNCHANGED by the arena-allocation fix
- * above - child is already fully constructed (now correctly, from
- * parent's arena) by the time this runs; this function only ever
+ * addTagImpl in DynamicLoader.h. The child is already fully
+ * constructed by the time this runs; this function only ever
  * handles bookkeeping, never construction.
  *
  * Deliberately never casts `child` to T* anywhere. Many ontology leaf
@@ -2816,7 +2789,7 @@ private:
  * handle exists (fresh or already-present), nothing below touches T
  * again.
  *
- * Because every addTag<T> call across the whole process is now
+ * Because every addTag<T> call across the whole process is
  * serialized through the loader's single ordering thread, this body
  * runs with an implicit mutual-exclusion guarantee against every OTHER
  * addTag<T> call, on any type, from any module - it does not need its
@@ -2928,7 +2901,7 @@ template<typename T>
      * Same acquisition, second consumer. noteAcquires above widens the
      * TYPE's closure for the life of the process; this widens only the
      * frame of the invocation that actually made the acquisition, which
-     * is what the ordering mask should have been all along
+     * is what the ordering mask should be
      * (Bundles.h::CausalEdgeFrame).
      *
      * BOTH directions, because a reference is an edge either way: the
@@ -2947,11 +2920,10 @@ template<typename T>
  * Entity is complete. Same out-of-line split Module's own
  * validateManifest/etc. and LifetimeOwner's own getRID/etc. already use.
  *
- * ctx is threaded through now (was a 2-arg (entity, label) ctor) -- see
- * Scope's own comment (Bundles.h) for why the whole point of this type is
- * to make each in-flight call's own SignalContext reachable from
- * ~Entity()'s own interrupt sweep, which needs an actual ctx to register,
- * not just a flag string.
+ * ctx is threaded through -- see Scope's own comment (Bundles.h) for why
+ * the whole point of this type is to make each in-flight call's own
+ * SignalContext reachable from ~Entity()'s own interrupt sweep, which
+ * needs an actual ctx to register, not just a flag string.
  */
 inline ETCS::ScopeTag::ScopeTag(ETCS::Entity* entity, const char* label,
                                  const ETCS::SignalContext& ctx,
@@ -2969,17 +2941,17 @@ inline ETCS::ScopeTag::ScopeTag(ETCS::Entity* entity, const char* label,
         conjugate_key = entity->myConjugateKey();
     }
     /*
- * "active_scope_Listen" -- no guard address anymore. The address made
- * every instance's flag unique, which meant the flag could only ever
- * express the fine-grained target, and expressed it as an unreadable
- * string no shell user could type. The label alone is now a genuine flag
+ * "active_scope_Listen" -- the label alone, no guard address. An address
+ * would make every instance's flag unique, so the flag could only ever
+ * express the fine-grained target, and express it as an unreadable
+ * string no shell user could type. The label alone is a genuine flag
  * (a boolean fact: is a Listen running), shared by every concurrent
- * instance, and the per-instance targeting moved to a real interface that
+ * instance, and the per-instance targeting is a real interface that
  * can carry an index.
  */
     tag = ETCS::Buffer((::std::string(kPrefix) + label).c_str());
     /*
- * Register BEFORE addTag, same reversal as before: registerScope is a
+ * Register BEFORE addTag: registerScope is a
  * plain locked insert on THIS thread; addTag fires a blocking
  * TagModifyEvent through an ordering thread. Doing the cheap local one
  * first closes the window where anyActive() reports false for a scope
@@ -3038,7 +3010,7 @@ ETCS::EventNode* etcs_loader_event_node();   // defined in DynamicLoader.h
  * stripped once, here, and nothing downstream sees a prefix. That is the whole
  * of what "the origin prefix adds no info" means, and it is true of the KEY;
  * see EventNode::ridMirror for the part of the distinction that is real and
- * where it moved to.
+ * where it lives.
  */
 inline ETCS::Buffer etcs_bare_family_key(const ETCS::Buffer& key)
 {
@@ -3120,17 +3092,12 @@ inline ETCS::RIDListHandle* etcs_ridmap_named(ETCS::EventNode* owner,
  * NO MIRROR BUCKET AT ALL MEANS THERE IS ONLY ONE IMAGE, so this image is that
  * module -- and the own map is the answer whatever the qualifier says.
  *
- * THIS IS THE COLLAPSED BUILD, and getting it wrong is what a single address
- * space does to an assumption built on several. A mirror row is how a SEPARATE
- * image announces a list; under emscripten (and the kernel path later) the
- * module's EventNode IS the loader's, registerLoader detects the identity and
- * skips the absorb, so every module's list sits in ridMap and ridMirror is
- * empty. Asking for "WindowProvider:Window" then looked for a mirror row tagged
- * WindowProvider, found no mirror whatsoever, and refused -- with the list
- * sitting in the very map it had just declined to read. Every QUALIFIED lookup
- * in the browser failed that way, which is a whole class of them: a shell
- * re-resolving the entity it is standing on, a global name being checked for
- * liveness, a bound entity being reached by conjugate key.
+ * THIS IS THE COLLAPSED BUILD. A mirror row is how a SEPARATE image announces
+ * a list; under emscripten (and the kernel path later) the module's EventNode
+ * IS the loader's, registerLoader detects the identity and skips the absorb,
+ * so every module's list sits in ridMap and ridMirror is empty. A qualified
+ * lookup that insisted on a mirror row would refuse there, with the list
+ * sitting in the very map it declined to read.
  *
  * In a multi-image build this fires only when nothing mirrored the name, where
  * the own map is the sole candidate anyway -- so the rule is not a special case
@@ -3147,10 +3114,9 @@ inline ETCS::RIDListHandle* etcs_ridmap_named(ETCS::EventNode* owner,
  * In a LOADER build the loader's own ridMap has a row for every family in
  * ontology.h, because ETCS_SUPERTYPE_BASE publishes one wherever the header is
  * included -- and every one of them is EMPTY, since nothing is ever constructed
- * in the loader's own image. Preferring the own map therefore shadowed the
- * mirror with an empty list: a live-count for a family read 0 with entities in
- * it, and this helper reported a multi-provider family as unambiguous. Caught by
- * FamilyMirrorTesterLoader asserting the refusal below.
+ * in the loader's own image. Preferring the own map would therefore shadow the
+ * mirror with an empty list: a live-count for a family would read 0 with
+ * entities in it, and a multi-provider family would pass as unambiguous.
  *
  * So: one publisher is an answer, several is the ambiguity this refuses rather
  * than guesses, and none means nobody but possibly this image has the name.
@@ -3171,7 +3137,7 @@ inline ETCS::RIDListHandle* etcs_ridmap_named(ETCS::EventNode* owner,
  * that published the name.
  *
  * The RID is what makes a single answer possible where the name alone cannot
- * give one. Nine providers publish "Deletable"; exactly one of their lists
+ * give one. Every provider publishes "Lifecycle"; exactly one of their lists
  * contains a given RID, so asking with the RID in hand is asking a question
  * that HAS one answer, and the mirror walk is how it is found. Without the
  * RID the honest answer is the set, which is collect_in_family's job.
@@ -3179,7 +3145,7 @@ inline ETCS::RIDListHandle* etcs_ridmap_named(ETCS::EventNode* owner,
  * `which` reports the publishing module when the answer came out of the
  * mirror, and is left untouched when it came out of the caller's own map --
  * the ambiguity report and the unload log both want to name a provider, and
- * reconstructing one by parsing a key string is what this replaces.
+ * reconstructing one by parsing a key string is what this avoids.
  */
 inline ETCS::RIDListHandle* etcs_ridmap_row(ETCS::EventNode* owner,
                                             const ETCS::Buffer& key, RID rid,
@@ -3211,16 +3177,11 @@ inline ETCS::RIDListHandle* etcs_ridmap_row(ETCS::EventNode* owner,
  * ONLY WHEN THE TYPE IS GENUINELY UNKNOWN: it touches every row, where naming
  * the type touches one.
  *
- * IT EXISTS HERE SO THAT IT EXISTS ONCE. This walk was hand-written in four
- * modules (ConnectionManager, HttpServer, TarpitNode, ForumNode), each reading
- * ETCS::getLoader().ridMap directly, because ridMap is a public member and the
- * loop is three lines. When the absorbed lists moved from ridMap into ridMirror,
- * all four silently stopped finding anything -- a subscriber that registered
- * fine and then "no longer resolved" at dispatch, self-healed out of its own
- * list, and a server that accepted connections and dropped every one. Four
- * copies of a walk is four places a storage change has to be noticed, and it
- * was noticed in none of them. So the walk is an accessor now, and a module
- * that wants a bare RID asks rather than iterates.
+ * IT EXISTS HERE SO THAT IT EXISTS ONCE. ridMap is a public member and the loop
+ * is three lines, so a module could write this walk itself; a copy in a module
+ * is one more place a change to where the lists are stored has to be noticed,
+ * and it fails silently when it is not. So the walk is an accessor, and a
+ * module that wants a bare RID asks rather than iterates.
  */
 inline Entity* etcs_resolve_rid_anywhere(ETCS::EventNode* owner, RID rid)
 {
@@ -3268,11 +3229,10 @@ inline ETCS::ScopeTag::~ScopeTag()
 }
  
 /*
- * Routed through Entity::anyScopeActive() now -- scope_ is the actual,
+ * Routed through Entity::anyScopeActive() -- scope_ is the actual,
  * authoritative registry (what ~Entity()'s own interrupt sweep walks);
  * the "active_scope_*" flags are a REPL-visible mirror of it, not the
- * other way around, so this no longer needs to walk flags_ itself to
- * infer presence.
+ * other way around, so this does not walk flags_ to infer presence.
  */
 inline bool ETCS::ScopeTag::anyActive(ETCS::Entity* entity)
 {
@@ -3310,9 +3270,9 @@ inline HASH_TYPE GenerateEnvironmentSignature(const ETCS::Buffer& uniqueName)
  * and none of them says anything about itself. That is an epoch stamp. It is
  * not what `Tag_Action_GetHash` should mean, because the loader asks that
  * question PER ACTION (Module::discoverActions) and stores the answer per
- * action -- and every answer it stored differed only in the name it was given.
+ * action -- and every such answer would differ only in the name it was given.
  *
- * So the leaves are now the SOURCE REGION each name corresponds to: the span
+ * So the leaves are the SOURCE REGION each name corresponds to: the span
  * of source from `DEFINE_WORK_FUNC(Tag, Action)` through the closing brace of
  * the body under it, SHA-256'd at build time by `ace hash regions` and
  * registered here by the generated module_hashes.h. A tag composes over its
@@ -3358,7 +3318,7 @@ inline const ::std::string& etcs_region_digest(const char* key)
 
 /*
  * ZERO MEANS "NO REGION WAS RECORDED FOR THIS NAME", and it is deliberately
- * not a fallback to the old name hash. A name hash returned where a content
+ * not a fallback to a name hash. A name hash returned where a content
  * hash was expected is indistinguishable from a content hash at every caller
  * -- the DAG would accept it, compare it, and be wrong about what it proved.
  * A hole says it is a hole. It happens when the module was built without
@@ -3503,30 +3463,29 @@ inline HASH_TYPE etcs_tag_node_hash(const ::std::string& tag)
  * the navigator's own nav_root and CommandExecutor.h's detached_root/
  * run_root/local_root, but nothing about Root itself requires that).
  *
- * Root previously inherited Entity purely so it could satisfy
- * attachModule's own `Entity&` parameter type -- a real cost for no
- * real benefit: every Root paid for an entity-local sub-arena
- * (local_arena_, allocated unconditionally off the GLOBAL arena in
- * Entity's own constructor) it never used, and because ~Entity()'s own
- * body never reclaimed that arena early and Root was never
- * arena-resident for anything else to reclaim it via either, every Root
- * ever constructed leaked exactly one 4KB MemoryArena until actual
- * process exit. Now that attachModule (and everything else that used to
- * require an Entity& specifically) takes LifetimeOwner instead --
- * tagged to hold either an Entity* or a Root* -- Root has no reason to
- * masquerade as an Entity at all, and simply doesn't have local_arena_
- * (or tags/flags_/typed_children_) to leak in the first place.
+ * attachModule (and everything else that needs a host) takes
+ * LifetimeOwner -- tagged to hold either an Entity* or a Root* -- so
+ * Root has no reason to masquerade as an Entity just to satisfy an
+ * `Entity&` parameter, and inheriting it is a real cost for no real
+ * benefit: a Root that is an Entity pays for an entity-local sub-arena
+ * (local_arena_, allocated off the GLOBAL arena in Entity's own
+ * constructor) it never uses, and because ~Entity()'s own body never
+ * reclaims that arena early and a Root is never arena-resident for
+ * anything else to reclaim it via either, every Root constructed that
+ * way would leak one 4KB MemoryArena until process exit.
+ * Standalone, it simply doesn't have local_arena_ (or
+ * tags/flags_/typed_children_) to leak in the first place.
  *
  * ROOT IS THE ENTRY POINT FOR THE ONTOLOGY; SHELL IS THE ENTRY POINT
  * FOR LIFETIMES AND SIGNALS. A Root is where a module gets attached and
  * where typed entities come from -- it answers "what exists". It holds
  * no signal authority of its own and starts no control thread, so it
- * cannot answer "what is running, and how do I stop it": that is a
- * Shell, which is a Thread (ontology/Thread.h) and therefore the one
- * kind of entity that can produce another control thread. A Root spawns
- * a Shell; everything the Shell runs, and every job it detaches, hangs
- * off the Shell rather than off the Root, which is what makes a
- * session's history a subtree instead of a list.
+ * cannot answer "what is running, and how do I stop it": that is the
+ * executor's (CommandExecutor.h). A control thread is a script's
+ * execution; its authority is a SignalContext chain and the jobs it
+ * detaches are the registry's, each on a Root of its own. A Root spawns
+ * a Shell, the provider type scripts are handed to, which holds the
+ * outer edge of the closure it runs them in.
  *
  * Tag is deliberately lowercase ("root") - the ONE exception to the
  * TitleCase convention every other entity tag follows in this codebase.
@@ -3535,7 +3494,7 @@ inline HASH_TYPE etcs_tag_node_hash(const ::std::string& tag)
  * also what generateRID<Root>() uses as its own Derived::TAG, seeding
  * Root's own RID sequence the identical, deterministic way every other
  * leaf type's RID sequence is seeded -- no clock, no address, no
- * randomness anywhere in that computation, same as before.
+ * randomness anywhere in that computation.
  * -----------------------------------------------------------------------
  */
 class Root
@@ -3572,24 +3531,7 @@ public:
  
     ~Root() {
         /*
- * WHAT THIS TESTS, and what it used to test. The condition was
- * `ctx_.isInterrupted() || ctx_.isTerminated()` -- a signal on this
- * Root's chain, used as a proxy for "the process is tearing itself
- * down". That proxy held only while the ONLY thing that raised a
- * signal was the process stopping. It no longer does: a closure
- * ending raises the same authority (SignalContext::raiseClosure)
- * with the runtime very much alive, and a detached script's Root --
- * whose ctx_ IS that closure's chain -- then took this branch and
- * returned WITHOUT unregistering, leaving root_registry holding a
- * pointer into a thread stack that the closure drain had already
- * joined and unmapped. findRootCandidate handed that pointer to
- * requestUnloadImpl 100ms later and it wrote through it:
- *
- *     survivor->module_.parent = target;      DynamicLoader.h:1859
- *
- * -- a reproduced SIGSEGV, 3 runs in 3, from scripts/render_script.etcs.
- *
- * So test the thing the comment always MEANT. The dance is unsafe
+ * WHAT THIS TESTS. The dance below is unsafe
  * exactly when the machinery it needs is gone: ChangeModuleEvent is
  * synchronous on the loader's ordering thread, and EventNode::alive()
  * is false precisely once that thread has been joined in ~EventNode.
@@ -3597,15 +3539,26 @@ public:
  * to complete it and the OS reclaims the mapping anyway. A raised
  * signal, by itself, says nothing about either.
  *
- * The race the old condition was really guarding -- ~Root's vacate
- * firing a RequestUnloadEvent whose recheck thread then dlclose'd
- * under still-running workers -- is closed at its own level now, by
+ * NOT `ctx_.isInterrupted() || ctx_.isTerminated()`. A signal on this
+ * Root's chain is a proxy for "the process is tearing itself down"
+ * only while the ONLY thing that raises a signal is the process
+ * stopping, and it is not: a closure ending raises the same authority
+ * (SignalContext::raiseClosure) with the runtime very much alive.
+ * Under that test a detached script's Root -- whose ctx_ IS that
+ * closure's chain -- would take this branch and return WITHOUT
+ * unregistering, leaving root_registry holding a pointer into a
+ * thread stack that the closure drain has already joined and
+ * unmapped, for findRootCandidate to hand to requestUnloadImpl.
+ *
+ * The race a signal test would also guard -- ~Root's vacate
+ * firing a RequestUnloadEvent whose recheck thread then dlclose's
+ * under still-running workers -- is closed at its own level, by
  * PendingUnloadRegistry's join barrier (DynamicLoader.h). Guarding it
  * a second time here, with a condition that also drops registry
- * bookkeeping, cost more than it bought.
+ * bookkeeping, would cost more than it buys.
  *
  * ctx_ is still carried and still load-bearing -- every entity this
- * Root hosts reaches it as signal authority -- it is just no longer
+ * Root hosts reaches it as signal authority -- it is just not
  * what decides this branch.
  */
         if (!ETCS::EventNode::alive())
@@ -3615,9 +3568,8 @@ public:
  * reverse declaration order regardless of what this body does, and
  * ~Module() has its OWN independent path to the identical cascade
  * (its "Root going out of scope" branch, DynamicLoader.h, gated only
- * on `parent && hosting_entity.kind == Root`). A reproduced second
- * instance of the same SIGSEGV came from exactly that: the check
- * above silenced ~Root()'s attempt and ~Module()'s fired anyway.
+ * on `parent && hosting_entity.kind == Root`), so silencing ~Root()'s
+ * attempt alone leaves ~Module()'s to fire anyway.
  *
  * Nulling parent makes that branch's condition false, so ~Module()
  * skips it without Module needing any SignalContext awareness.
@@ -3630,7 +3582,7 @@ public:
  
         /*
  * A node must formally resign its topology role before it ceases to exist.
- * Relying on ~Module() to do this was an ownership inversion (Module is
+ * Relying on ~Module() to do this would be an ownership inversion (Module is
  * destroyed AFTER this body runs, and Root's state is already conceptually gone).
  * We fire this unconditionally for any attached Root so root_registry
  * never accumulates dangling pointers, regardless of owner status.
@@ -3724,8 +3676,7 @@ inline ETCS::Root& ETCS::LifetimeOwner::asRoot() const
  
 /*
  * spawn<T> family - the primary way to create a top-level (root, parent_
- * == nullptr) entity, replacing raw create-type events sent straight to
- * the loader. All three typed overloads share one shape: construct T
+ * == nullptr) entity. Both typed overloads share one shape: construct T
  * FIRST, on the calling thread, via whichever strategy was asked for -
  * then hand the already-built pointer to a LoadEvent (its `prebuilt`
  * field), which does ONLY the module-attachment orchestration
@@ -3736,7 +3687,7 @@ inline ETCS::Root& ETCS::LifetimeOwner::asRoot() const
  * fires, not inside its handler.
  *   spawn<T>(args...)          - allocates from the GLOBAL (module-wide)
  *                                 singleton arena. The default - matches
- *                                 how root entities have always been
+ *                                 how root entities are
  *                                 allocated (Entity()'s own ctor already
  *                                 does this whenever s_pending_parent_arena_
  *                                 is null).
@@ -3772,8 +3723,8 @@ T* spawn(ETCS::MemoryArena& arena, Args&&... args)
  * NOTE: entity->owning_arena_ will read as the GLOBAL singleton, not
  * `arena` -- Entity's ctor resolves it from s_pending_parent_arena_,
  * which this path deliberately leaves null (so the new entity's own
- * local_arena_ keeps coming off the global singleton, as it always
- * has). Harmless today: every spawn yields parent_ == nullptr, and
+ * local_arena_ comes off the global singleton).
+ * Harmless today: every spawn yields parent_ == nullptr, and
  * both readers of owning_arena_ (Entity::operator delete,
  * entityUnloadImpl/destroyImpl) take their module_arena branch for a
  * parentless entity and never consult it. If a future change ever
@@ -3828,13 +3779,6 @@ inline Entity* spawn(const ::std::string& module_name, const ::std::string& tag,
  * one such list per family under the bare family name; this is what puts
  * anything IN them.
  *
- * Both this file's and DynamicLoader.h's comments have described this
- * function as existing for a while, and destroyImpl already carries the
- * matching fan-OUT -- but nothing ever fanned in, so every family aggregate
- * was permanently empty and that removal loop was dead. Found by trying to
- * use one: a spawned ImageSurface carries the Pixels type tag and its
- * interface pointer, and was absent from the "Pixels" list.
- *
  * Called post-construction only (_make_/_make_child_/addTagTrampoline).
  * It cannot run from ETCS_MAKE_INSTANCE's own ctor, which is where the
  * families are declared: at that point the object is still being built,
@@ -3874,23 +3818,21 @@ inline void* etcs_true_type(Entity* e) { return e ? e->getTrueType() : nullptr; 
  */
 /*
  * etcs_supertype_fanin — the inverse of etcs_supertype_fanout, written directly
- * beneath it so the pair cannot drift again.
+ * beneath it so the pair cannot drift.
  *
- * It drifted once. Fanout inserts under the names getInterfaceFamilies()
- * returns, read out of interface_pointers_. The only removal that existed
- * (destroyImpl) walked getTags() instead -- a different map -- and built
- * qualified "Module:Tag" keys from it, so the two never named the same key. A
- * traced run of composited_scenes showed 78 insertions into the unqualified
- * family lists and zero removals, with all 78 later resolves returning hits for
- * entities already destructed. Those lists are what resolve_in_family checks
- * FIRST, before asking the loader, which is why resolving by RID was never a
- * liveness check.
+ * The two must name the same keys. Fanout inserts under the names
+ * getInterfaceFamilies() returns, read out of interface_pointers_, so this
+ * removes under those. A removal that walked getTags() instead -- a different
+ * map -- and built qualified "Module:Tag" keys from it would never name the
+ * same key, and the unqualified family lists would keep entities already
+ * destructed. Those lists are what resolve_in_family checks FIRST, before
+ * asking the loader.
  *
  * ONE REMOVAL IS ENOUGH, and that is a consequence of what the mirror holds.
  * A mirror row wraps the RIDList in the PUBLISHING MODULE's image -- the very
  * list `mine` below names -- so removing from this module's own list is already
- * removing from what every other image sees through it. The second removal this
- * used to make through the loader was the same list a second time: a no-op in a
+ * removing from what every other image sees through it. A second removal
+ * through the loader would be the same list a second time: a no-op in a
  * multi-image build, and literally the identical object under emscripten. The
  * per-TYPE entry goes too -- same kind of registration, made by
  * ETCS_MAKE_INSTANCE rather than by fanout.
@@ -3917,19 +3859,59 @@ inline void etcs_supertype_fanin(Entity* e)
     }
 }
 
+/*
+ * THE DEFAULT ORDERING MASK OF AN EVENT ON ONE ENTITY, in the two places it can
+ * be asked. A type's mask comes from its own structure and nobody writes one by
+ * hand: its bit is its place in its module's tag list, fixed at compile time
+ * (ETCS_TAG_DECLARE), and its closure is every type it has taken a typed
+ * reference to (addTagTrampoline). So every stream that orders events on
+ * entities already has a real default, and only has to ask for it.
+ *
+ *   etcs_target_mask   asked by whoever ORDERS the event: EventStream's default
+ *                      mask_for, on an ordering thread. The type's bit and its
+ *                      whole closure, wide and correct. It does not read the
+ *                      causal edge: that belongs to the work function running
+ *                      on the asking thread, and on an ordering thread that is
+ *                      not the function that emitted the event.
+ *
+ *   etcs_emit_mask     asked where the event is EMITTED, on the emitting
+ *                      thread: the type's bit and the edges the running work
+ *                      function has been seen to touch (CausalEdgeMask,
+ *                      Bundles.h), the whole closure until that has settled.
+ *                      Narrow and correct. A stream that wants it carries it on
+ *                      the event, as TagModifyEvent does. `extra` is the one
+ *                      thing a caller supplies (ScopeTag's stream pair).
+ *
+ * Both fail shut: a type with no contract identity is the last thing to grant
+ * independence from, so it orders against everything.
+ */
+inline ETCS::TagMask etcs_target_mask(const Entity& target)
+{
+    if (!target.myTagMask().any()) return ETCS::TagMask::all();
+    return target.myTagClosure();
+}
+inline ETCS::TagMask etcs_emit_mask(const Entity& target,
+                                    const ETCS::TagMask& extra = ETCS::TagMask{})
+{
+    ETCS::TagMask m = ETCS::CausalEdgeMask(target.myTagMask(), target.myTagClosure()) | extra;
+    if (!m.any()) m = ETCS::TagMask::all();
+    return m;
+}
+
 inline bool etcs_retire_entity(Entity* e)
 {
     if (!e) return false;
     // Gate first: no new hold is granted, so no walk that has not started ever
-    // will. destroyImpl did this around an explicit Delete and the arena's
-    // reclaim -- the other way every entity dies -- did not.
+    // will. destroyImpl does this around an explicit Delete; this covers the
+    // arena's reclaim -- the other way every entity dies.
     e->beginRetire();
-    // Then halt, before anything it is using is taken away. Cooperative, so this
-    // does not wait: the body stops at its next opportunity.
-    if (void* raw = e->getInterfacePointer(ETCS::Buffer("Threaded")))
-        static_cast<ETCS::IWireThread*>(raw)->Halt();
-    // Then wait for what was already inside. After the halt, deliberately: a
-    // body that has been asked to stop drains in one iteration.
+    // Then tell every body running on it to stop, before anything it is using
+    // is taken away. Cooperative, so this does not wait: a body stops at its
+    // next look at its own context. A body that starts after this is told at
+    // once (registerScope).
+    e->interruptAllScopes();
+    // Then wait for what was already inside. After the interrupt,
+    // deliberately: a body that has been asked to stop drains in one iteration.
     e->awaitQuiesced();
     // Release while the parent link is still live -- "unbind from what holds
     // you" is on its own list of jobs.
@@ -3937,10 +3919,10 @@ inline bool etcs_retire_entity(Entity* e)
     if (void* raw = e->getInterfacePointer(ETCS::Buffer("Lifecycle")))
         released = static_cast<ETCS::IWireLifecycle*>(raw)->Release();
     /*
- * Then leave the parent's child list, for every entity. This used to happen in
- * ~Entity(), which meant a child was still answerable through getTypedChild
- * while its own destructor ran: a concurrent frame edge resolved it, called
- * through it, and read a vtable coming apart. reclaimEntity is the moment that
+ * Then leave the parent's child list, for every entity. Left to ~Entity()
+ * alone, a child is still answerable through getTypedChild
+ * while its own destructor runs, and a caller that resolves it then reads a
+ * vtable coming apart. reclaimEntity is the moment that
  * works -- before unlinkRecord, before ~T(), and ours to order.
  *
  * ~Entity() still makes the same call; removeTypedChild is a no-op once the RID
@@ -3948,18 +3930,18 @@ inline bool etcs_retire_entity(Entity* e)
  */
     e->detachFromParent();
     /*
- * A CHILD LEAVING IS A SUBTREE CHANGE, and nothing was saying so.
+ * A CHILD LEAVING IS A SUBTREE CHANGE, and this is what says so.
  *
  * tagModifyImpl already marks for a tag going on or off, on the argument that
  * tags are the state surface and a transition on it makes every observer out
  * of date. A node being removed from the tree is the same claim with a larger
  * delta: what its parent would compose is no longer what it composed last
- * time. Nothing else covered it -- reparentChildrenTo, detachFromParent and
+ * time. Nothing else covers it -- reparentChildrenTo, detachFromParent and
  * removeTypedChild are all pure bookkeeping, and none of the drawable leaf
- * types drop their own "active" tag on the way out -- so a compositor's
- * TakeObserved answered false and it re-blitted a raster still containing the
- * deleted node until something unrelated (a moving scene, an FPS label) woke
- * it for its own reasons.
+ * types drop their own "active" tag on the way out -- so without this a
+ * compositor's TakeObserved answers false and it re-blits a raster still
+ * containing the deleted node until something unrelated (a moving scene, an
+ * FPS label) wakes it for its own reasons.
  *
  * FROM THE PARENT, not from e: e is what changed, but e is also what is going
  * away, so the nearest claimant at or above the PARENT is who needs telling.
@@ -3976,7 +3958,7 @@ inline bool etcs_retire_entity(Entity* e)
  */
     // Under a cascade or a teardown the parent is dying too, and the subtree's
     // root tells the tree above once, with its own retire (etcs_cascade_depth,
-    // MemoryArena.h); a mark per child was a climb to the root per child.
+    // MemoryArena.h); a mark per child would be a climb to the root per child.
     if (etcs_cascade_depth == 0)
         Entity::markStateChange(e->getParent(), e->getRID());
     // And leave every registry it was published into, keyed the way it was
@@ -3999,7 +3981,7 @@ inline void etcs_supertype_fanout(Entity* e)
         auto it = ridMap.find(family);
         if (it == ridMap.end()) continue;   // a family this module does not publish
         // insert_iface, not insert: this list's T is a base subobject
-        // (Pixels_*, Surface_*), so the pointer it must store is the
+        // (Gate_*, Lifecycle_*), so the pointer it must store is the
         // adjusted one ETCS_MAKE_INSTANCE registered -- getTrueType(),
         // which the plain insert slot uses, would be the wrong address.
         it->second.invoke_insert_iface(rid, e->getInterfacePointer(family));
@@ -4090,9 +4072,9 @@ private:
 /*
  * A resolved interface pointer WITH the interval over which it stays valid.
  *
- * Falsy means the same thing a null resolve always meant -- not published, not
- * in the list, or gone -- with one case added that could not previously be
- * expressed: being deleted right now. Truthy means the entity cannot be freed
+ * Falsy means the same thing a null resolve means -- not published, not
+ * in the list, or gone -- plus one case a bare pointer cannot
+ * express: being deleted right now. Truthy means the entity cannot be freed
  * until this object dies, so the pointer is good for the whole of the scope
  * that holds it rather than for the instant it was handed over.
  */
@@ -4163,13 +4145,10 @@ inline Base* resolve_in_family(const char* family, RID rid)
  * the loader is what holds that relation, and so the loader is the only thing
  * that can hand the pointer over. Asking it is the mechanism, not a fallback.
  *
- * WHAT WAS ACTUALLY BROKEN was that this function never asked. It looked in
- * the caller's own node and stopped, so it implemented only the first of the
- * two questions and silently answered null to the second -- and null here is
+ * STOPPING AT THE CALLER'S OWN NODE implements only the first of the two
+ * questions and silently answers null to the second -- and null here is
  * indistinguishable from "no such entity", so every caller's `if (!x) return;`
- * turned a composed call into a no-op with nothing logged. A PaintProvider
- * brush painting onto a RenderProvider surface looked exactly like a working
- * program that drew nothing.
+ * turns a composed call into a no-op with nothing logged.
  *
  * A QUALIFIED "Provider:Type" IS THE EXACT FORM and the one to prefer. A
  * provider exports at most one list of a given type name -- two would be a
@@ -4186,8 +4165,8 @@ inline Base* resolve_in_family(const char* family, RID rid)
  * collide -- but the same RID value can perfectly well name different entities
  * under different types. A family is a SET of types, so scanning every
  * "*:Family" list and taking the first hit can return an entity that merely
- * shares a number with the one meant. That is the same class of failure this
- * function was fixed for: a wrong answer that looks exactly like a right one.
+ * shares a number with the one meant. That is the same class of failure as
+ * the silent null above: a wrong answer that looks exactly like a right one.
  *
  * So a bare family collects EVERY match and insists on exactly one. One is the
  * ordinary case and resolves. Zero is "no such entity". More than one is a real
@@ -4228,14 +4207,12 @@ inline Base* resolve_in_family(const char* family, RID rid)
     /*
  * THE MIRROR BUCKET IS THE SEARCH SPACE, not the whole map.
  *
- * This used to scan every key in the loader's map and accept any that ENDED in
- * ":Family" -- a linear walk over every published name plus a string compare,
- * to reconstruct a grouping the key spelling had scattered. The grouping is now
- * the structure (EventNode::ridMirror), so the candidates for a family are
- * exactly one bucket lookup, and the provider each came from is a field rather
- * than a substring.
+ * The grouping is the structure (EventNode::ridMirror), so the candidates for
+ * a family are exactly one bucket lookup, and the provider each came from is a
+ * field rather than a substring -- not a linear walk over every published
+ * name, accepting any key that ENDS in ":Family".
  *
- * The ambiguity rule is unchanged and it is the reason this is not a
+ * The ambiguity rule is the reason this is not a
  * first-match: RIDs are unique per provider-type, not per process, so the same
  * value can name different entities under two providers. One match resolves,
  * zero is "no such entity", more than one is a real ambiguity in the question
@@ -4302,7 +4279,7 @@ inline Base* resolve_in_family(const char* family, RID rid)
  * than one answer and a function that returns a single pointer has nowhere to
  * put the others.
  *
- * Refusing was the wrong call. The matches ARE the information a caller needs
+ * The matches ARE the information a caller needs
  * to choose between them, and throwing them away to return null leaves the
  * caller knowing only that something went wrong. Returning the set puts the
  * decision where it belongs.
@@ -4326,13 +4303,12 @@ inline size_t collect_in_family(const char* family, RID rid, ::std::vector<Base*
     ETCS::EventNode* owner     = etcs_loader_event_node();
 
     /*
- * EACH LIST AT MOST ONCE, and that is the bug the mirror also fixes here.
+ * EACH LIST AT MOST ONCE.
  *
  * In a multi-image build the caller's own map and the loader's are different
- * objects, so reading both was two different lists. Under a single-address-space
- * build (emscripten) they are THE SAME MAP, and the old bare path read it twice
- * -- once directly, once as the `exact` case of the suffix scan -- so every
- * member came back duplicated. The identity check below is what makes one shape
+ * objects, so reading both is two different lists. Under a single-address-space
+ * build (emscripten) they are THE SAME MAP, and reading both returns every
+ * member duplicated. The identity check below is what makes one shape
  * correct in both builds instead of one being a spelling that only works in one.
  */
     if (!qualified)

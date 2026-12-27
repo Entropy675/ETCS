@@ -24,6 +24,12 @@
 // next is. The ontology sees relations in causal structure, not
 // instances.
 //
+// WHAT REFINES IT is how much of the relation is kept. Symmetric keeps
+// the whole of it and its way back. Kinship keeps it across this
+// runtime's edge, on a stand-in. Observable keeps one bit of it: that
+// the thing related to has changed since it was last looked at. A View
+// is an Observable that also keeps a projection of what it looks at.
+//
 // NOT A PLACE. Wrapper is the wire's slot and a container is an
 // Environment; either may CARRY a relation (a stage that frames, a
 // pocket with no gravity), and a leaf claims both when it does. This

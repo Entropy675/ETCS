@@ -41,6 +41,8 @@
     #define INVALID_NATIVE_HANDLE (-1)
 #endif
 
+#include "CoreOwned.h"
+
 // SandboxRegistry - Thread-safe resource tracking
 namespace ETCS {
 
@@ -66,11 +68,15 @@ struct SandboxRegistry
 
     void add(NativeHandle h) { add(h, "fd", ""); }
 
+    // Core's own are not recorded [CoreOwned.h]. The number is core's from
+    // here on, so an entry left under it by an earlier holder goes too: the
+    // sweep must not close core's handle on a stale record.
     void add(NativeHandle h, const char* kind, const ::std::string& what)
     {
         if (h != INVALID_NATIVE_HANDLE)
         {
             ::std::lock_guard<::std::mutex> lock(mtx);
+            if (ETCS::CoreOwned::standing()) { handles.erase(h); return; }
             handles.insert_or_assign(h, Held{ kind ? kind : "fd", what.substr(0, 96), ++seq });
         }
     }
@@ -243,20 +249,16 @@ void ApplyIATHook() {
 
 // --- THE GUARD STRUCT ---
 //
-// CHANGED: was a plain static global (`static SandboxGuard sandbox;` at the
-// bottom of this file), constructed at whatever point static init order
-// happened to reach it — and, since its own constructor calls
-// SandboxRegistry::get() (a SEPARATE, lazily-constructed function-local
-// static), the two ended up with an implicit, easy-to-get-wrong relative
-// construction/destruction order between them. Now a Meyers singleton like
-// every other core subsystem (EventNode, ThreadPool, MemoryArena) — a
+// A Meyers singleton like every other core subsystem (EventNode,
+// ThreadPool, MemoryArena), not a plain static global constructed at
+// whatever point static init order happens to reach it — a
 // module explicitly calls SandboxGuard::getInstance() once, early, in the
 // SAME explicit init chain as those others (see RegisterEventNode,
 // ETCS_API.h, and _core_init, DynamicLoader.h), giving predictable
 // construction order instead of leaving it to whichever code path happens
 // to touch it first.
 //
-// cleanup() is a NEW, separate, IDEMPOTENT method — the actual teardown
+// cleanup() is a separate, IDEMPOTENT method — the actual teardown
 // logic, guarded by cleaned_ so calling it twice (once explicitly from
 // Name##_Cleanup(), once more from whatever LATER, ordinary static
 // destruction eventually also reaches this object) is always safe, the
@@ -416,8 +418,7 @@ int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags) ET
     return fd;
 }
 
-// The handles the guard did not see: pipes, eventfds and dups. Each is
-// recorded with its origin like the rest.
+// Pipes, eventfds and dups: each is recorded with its origin like the rest.
 int pipe(int fds[2]) ETCS_LIBC_NOEXCEPT {
     using real_t = int (*)(int[2]);
     static real_t real = (real_t)dlsym(RTLD_NEXT, "pipe");
@@ -493,12 +494,5 @@ int close(int fd) ETCS_LIBC_NOEXCEPT {
 }
 
 #endif
-
-// The old bottom-of-file `static SandboxGuard sandbox;` eager instance is
-// gone — construction now happens explicitly via SandboxGuard::getInstance()
-// in the same init chain as EventNode/ThreadPool/MemoryArena (see
-// RegisterEventNode() in ETCS_API.h for modules, _core_init in
-// DynamicLoader.h for the loader), rather than implicitly whenever
-// something first happens to touch it.
 
 #endif // SANDBOX_GUARD_H__

@@ -17,8 +17,8 @@
 // not shown, it stands above or below its siblings, and the things
 // nested inside it are Drawables in exactly the same sense.
 //
-// A REFINEMENT OF VIEW. A view is one of many views of a subject,
-// standing somewhere and looking at it; a drawable is a view that is
+// A REFINEMENT OF VIEW. A view is a projection of its subject onto a
+// plane (View.h); a drawable is a view that is
 // also part of a picture. Its pose is its place in its parent (row 0
 // where it stands, row 3 which way it faces, row 2 the pivot and how
 // far it reaches), its subject is itself unless it shows something

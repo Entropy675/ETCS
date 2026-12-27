@@ -4,8 +4,8 @@
 #include "EphemeralBase.h"
 
 // A private type is ephemeral: its material is state that can be put back to
-// nothing (Reset, was Wipe) and asked whether there is any (IsActive, was
-// Holds). The leaf answers those through EphemeralBase and the edge here.
+// nothing (Reset) and asked whether there is any (IsActive). The leaf answers
+// those through EphemeralBase and the edge here.
 ETCS_SUPERTYPE_BASE(Private), public EphemeralBase<Derived>
 {
     ETCS_MAKE_INSTANCE(Private)

@@ -3,16 +3,20 @@
 #include "View.h"
 #include "OrderableBase.h"
 #include "CausalBase.h"
-#include "Observable.h"
+#include "ObservableBase.h"
 
-// Carries the lineage: this is where a View becomes an Orderable and a
-// Causal. A view stands somewhere among its siblings (Orderable) and it
-// stands somewhere in spacetime (Causal), and those are the same standing:
-// the pose IS the Causal rows, so there is one position per view and no
-// second copy kept in step. An Agent is a view from a position in its own
-// wave; a Drawable is a view that is part of a picture (AgentBase.h,
-// DrawableBase.h). Each reaches CausalBase and OrderableBase once, through
-// here, so a leaf claims both exactly once.
+// Carries the lineage: this is where a View becomes an Observable (and
+// through it a Relational), an Orderable and a Causal. A view is an
+// observation that keeps a projection as well as the bit (View.h), so it
+// has an edge registry like anything observed, and whoever looks through it
+// registers there. It stands somewhere among its siblings (Orderable) and
+// somewhere in spacetime (Causal), and those are the same standing: the pose
+// IS the Causal rows, so there is one position per view and no second copy
+// kept in step. An Agent is a view from a position in its own wave; a
+// Drawable is a view that is part of a picture (AgentBase.h,
+// DrawableBase.h). Each reaches ObservableBase, CausalBase and OrderableBase
+// once, through here, so a leaf under View claims none of the three again:
+// a second claim is two subobjects of one base, and does not compile.
 //
 // IT IS THE UNIQUENESS TRAIT FOR ORDERABILITY. OrderableBase<Derived> is
 // composed non-virtually, so a second base in a leaf's lineage that also
@@ -30,9 +34,9 @@
 // whoever reads it has to look again -- a moved view is a change like any
 // other. SetPose is a placement (CausalBase::PoseUnder), not a crossing.
 //
-// A concrete view registers THREE interface pointers -- "View", "Orderable"
-// and "Causal".
-ETCS_SUPERTYPE_BASE(View), public OrderableBase<Derived>, public CausalBase<Derived>
+// A concrete view registers FIVE interface pointers -- "View", "Observable",
+// "Relational", "Orderable" and "Causal".
+ETCS_SUPERTYPE_BASE(View), public ObservableBase<Derived>, public OrderableBase<Derived>, public CausalBase<Derived>
 {
     ETCS_MAKE_INSTANCE(View)
 
@@ -54,10 +58,9 @@ public:
 
 private:
     // Subject, pose, lens and projection are this view's values (Causal.h:
-    // values, not state), so a change marks this view's own watchers and
-    // climbs nowhere. Was etcs_mark_observed, which climbed to the nearest
-    // Observable ancestor on every pose. Whoever composes this view holds an
-    // Observe edge on it.
+    // values, not state), so a change marks this view's own edges and climbs
+    // nowhere. Whoever looks through this view holds an Observe edge on it, and
+    // a view always has somewhere to hold one: it is Observable.
     void changed() { this->markValue(); }
 
     ETCS::RID   m_subject = 0;

@@ -1,6 +1,7 @@
 #ifndef BASE_OBSERVABLE_H__
 #define BASE_OBSERVABLE_H__
 #include "Observable.h"
+#include "RelationalBase.h"
 #include <algorithm>
 #include <cstring>
 #include <mutex>
@@ -47,8 +48,8 @@
 //     is anyone watching        m_occupied != 0
 //
 // and it is why carrying provenance costs nothing here. "A change is news to
-// every edge except the one that caused it" is one shift and one OR, where the
-// vector this replaces had to compare every entry's RID.
+// every edge except the one that caused it" is one shift and one OR, with no
+// RID compared.
 //
 // SET IS THE DEFAULT STATE OF AN EDGE. A fresh edge has never been read, so it
 // has nothing to claim and must answer yes; a CLEARED bit is the exceptional
@@ -59,12 +60,44 @@
 // confusing about it.
 //
 // NO MUTEX. Two atomic words and a slot table, so marking -- the hot path, hit
-// by every write to a picture and every tag transition -- is one OR rather than a
-// lock acquire plus a walk over a heap-allocated vector.
+// by every write to an observed body and every tag transition -- is one OR
+// rather than a lock acquire plus a walk over a heap-allocated vector.
+//
+// Carries the lineage: this is where an Observable becomes a Relational.
+// RelationalBase is reached once, through here, by every leaf below this.
 // ---------------------------------------------------------------------------
-ETCS_SUPERTYPE_BASE(Observable)
+ETCS_SUPERTYPE_BASE(Observable), public RelationalBase<Derived>
 {
     ETCS_MAKE_INSTANCE(Observable)
+
+    /*
+ * THE ONE-BIT RELATION, ANSWERED BY THE FAMILY. A leaf owes nothing for it.
+ *
+ *   lands on   whoever holds an edge here (Observe). An observer is named by
+ *              registering, not by what it is, so Targets names no tag and
+ *              LandsOn asks the registry.
+ *   Apply      sets that one observer's bit: the push, to one edge.
+ *              MarkObserved is the same push to every edge but the cause.
+ *
+ * The way back is not here, and cannot be: a set bit does not say what it was
+ * set for. So an Observable is never Symmetric, and the lineage makes claiming
+ * both a compile error (two RelationalBase subobjects).
+ */
+    ETCS::Buffer TargetsConcrete() const override final { return ETCS::Buffer(""); }
+    bool LandsOn(const ETCS::Entity& target) const override final
+    {
+        return this->findEdge(target.getRID()) >= 0;
+    }
+    bool ApplyConcrete(ETCS::Entity& target, ETCS::SignalContext) override final
+    {
+        const int32_t idx = this->findEdge(target.getRID());
+        if (idx < 0) return false;
+        Block* b = this->blockAt(static_cast<unsigned>(idx) / ETCS_OBSERVABLE_EDGE_BITS, false);
+        if (!b) return false;
+        b->dirty.fetch_or(1ull << (static_cast<unsigned>(idx) % ETCS_OBSERVABLE_EDGE_BITS),
+                          ::std::memory_order_release);
+        return true;
+    }
 
     /*
  * Register, and hand back the observer's own end of the edge.
@@ -156,8 +189,8 @@ ETCS_SUPERTYPE_BASE(Observable)
  * path, everyone holds one edge.
  *
  * origin_rid travels UNCHANGED through every hop. It is a property of the
- * change, not of the hop: re-deriving it as "me" at each level would make a
- * compositor skip its own edge when a descendant changed, which is exactly the
+ * change, not of the hop: re-deriving it as "me" at each level would make an
+ * ancestor skip its own edge when a descendant changed, which is exactly the
  * stale-forever case this exists to prevent.
  */
     void MarkObserved(uint64_t origin_rid) override
@@ -167,9 +200,9 @@ ETCS_SUPERTYPE_BASE(Observable)
          * THE HOPS, AS ONE LOOP. Each Observable ancestor makes the same
          * statement to its own observers and says whether it travels on; the
          * walk stays here, in the entity that changed, rather than being a
-         * call per level -- a chain of N Observable ancestors was N nested
-         * calls, and a tree is as deep as somebody made it. What each hop
-         * does is unchanged and still one edge at a time: nobody holds a path.
+         * call per level -- a chain of N Observable ancestors would be N
+         * nested calls, and a tree is as deep as somebody made it. Each hop
+         * is one edge at a time: nobody holds a path.
          */
         for (ETCS::Entity* n = static_cast<Derived*>(this)->getParent(); n; n = n->getParent())
         {
@@ -202,23 +235,18 @@ ETCS_SUPERTYPE_BASE(Observable)
  * ── A SEQUENCE OF WRITES IS ONE CHANGE ───────────────────────────────────
  *
  * "What I contain changed" is true once for a sequence, and every write says
- * it separately: a clear, a fill and a composite each mark, so a caller that
- * clears an image and blits two layers into it makes three statements about
- * one picture. Each one
+ * it separately: a caller that rebuilds one body in three writes makes three
+ * statements about one change. Each one
  * walks to the nearest Observable ancestor and repeats, so the cost is per write
  * and per level, and anything DERIVED from a mark runs that many times too.
  *
- * Measured, before this existed: a compositor rebuilding its subtree marked the
- * compositor above it 23,746 times during a 40-point stroke -- ~580 per pointer
- * event, one per draw call -- and that parent, correctly believing a descendant
- * had changed, rebuilt its whole tree every frame.
+ * A parent told once per write, correctly believing a descendant has
+ * changed, rebuilds its whole tree on every pull.
  *
  * WORSE THAN THE COST, THE INTERMEDIATE STATES ARE WRONG. A reader that acts on
- * a mark -- a compositor copying a frame out, a device uploading a texture --
- * acts on the buffer as it stands at that mark, which during a sequence is a
- * cleared view, or a page with no ink on it yet. A mark means CHANGED; only the
- * end of a batch means FINISHED, and a reader that needs the difference has no
- * other way to ask.
+ * a mark acts on the body as it stands at that mark, which during a sequence is
+ * half written. A mark means CHANGED; only the end of a batch means FINISHED,
+ * and a reader that needs the difference has no other way to ask.
  *
  * So: BeginBatch, write, EndBatch, and ONE mark upward for the sequence -- and
  * only if something in it actually marked, because a batch that wrote nothing is
@@ -226,8 +254,8 @@ ETCS_SUPERTYPE_BASE(Observable)
  * that batches too, and the OUTERMOST one is the sequence that matters.
  *
  * WHAT IT IS NOT: a lock. Nothing here excludes a concurrent writer or a reader;
- * it changes WHEN a statement is made, not who may write. Two threads assembling
- * one raster still need to agree between themselves.
+ * it changes WHEN a statement is made, not who may write. Two threads writing
+ * one body still need to agree between themselves.
  */
     void BeginBatch() override
     {
@@ -292,8 +320,8 @@ ETCS_SUPERTYPE_BASE(Observable)
  * Containment is one relation carrying two different statements. Upward: "what
  * I contain changed", so whoever holds a merged copy of me is stale. Downward:
  * "the frame I hand you changed", so whatever you derive FROM me is stale.
- * Neither implies the other -- a compositor rebuilding its pixels tells its
- * parent something and its children nothing; a compositor MOVING tells its
+ * Neither implies the other -- a container rebuilding what it holds tells its
+ * parent something and its children nothing; a container MOVING tells its
  * children something and its parent something else.
  *
  * Both are intrinsic, because containment is what makes them true. A child does
@@ -310,7 +338,7 @@ ETCS_SUPERTYPE_BASE(Observable)
  * causal structure and no more. The intended shape is the lazy pull the rest of
  * this family uses: the bit says there is something readable over here, and the
  * child reads the parent's state when IT next runs, so a derived value is
- * recomputed at the rate the SOURCE changes rather than once per frame forever.
+ * recomputed at the rate the SOURCE changes rather than on every pull forever.
  */
     void MarkObservedBelow()
     {
@@ -368,10 +396,8 @@ ETCS_SUPERTYPE_BASE(Observable)
  * an observer of that subtree like any other, and the subtree is below it, so
  * the bubble already arrives here -- this is what gives it somewhere to land.
  *
- * Not a compositor convenience: a merkle hash is exactly this shape, a cache of
- * everything underneath that recomputes when its own edge is set, so
- * self-observation is the general form and the compositor's raster is its first
- * user.
+ * A merkle hash is exactly this shape, a cache of everything underneath that
+ * recomputes when its own edge is set, so self-observation is the general form.
  *
  * No clear is needed after a self-write. The node's own marks carry origin=itself
  * and are excluded at the source, so its own edge only ever carries somebody
@@ -381,7 +407,7 @@ ETCS_SUPERTYPE_BASE(Observable)
     { return Observe(static_cast<Derived*>(this)->getRID()); }
 
     /*
-     * THE PULL. The state surface of this subtree as one number, paid for only
+     * THE HASH, AND IT IS A PULL. The state of this subtree as one number, paid for only
      * down the paths that moved since the last pull -- a decoherence front:
      * a change marks the path above it and computes nothing (MarkObserved), a
      * pull settles what the marks say moved, and a branch nobody pulls costs
@@ -390,9 +416,9 @@ ETCS_SUPERTYPE_BASE(Observable)
      * The comment above ObserveSelf names this shape ("a merkle hash is exactly
      * this ... a cache of everything underneath that recomputes when its own
      * edge is set"), and this is that cache, on an edge of its own: the self
-     * edge is shared by whoever else watches this node from itself (a
-     * compositor), and two readers of one read-and-clear bit would each eat
-     * the other's news. So the pull holds its own edge (this RID salted).
+     * edge is shared by whoever else watches this node from itself, and two
+     * readers of one read-and-clear bit would each eat the other's news. So
+     * the pull holds its own edge (this RID salted).
      * That edge carries every change from below, and this node's own writes
      * too; this node's own part (its tags, flags and the list of who is under
      * it) is read fresh on every pull anyway -- one entity's worth, not a
@@ -408,7 +434,7 @@ ETCS_SUPERTYPE_BASE(Observable)
      * each time this node recomputes; its own Observable members still answer
      * from theirs.
      */
-    uint64_t StateHash() override
+    uint64_t getHash() override
     {
         Derived* me = static_cast<Derived*>(this);
         ::std::vector<ETCS::RID> kids;
@@ -571,7 +597,7 @@ private:
             if (!c) continue;
             h = stateMix(h, static_cast<uint64_t>(rid));
             if (void* p = c->getInterfacePointer(observableKey()))
-                h = stateMix(h, static_cast<Observable_*>(p)->StateHash());
+                h = stateMix(h, static_cast<Observable_*>(p)->getHash());
             else
             {
                 ::std::vector<ETCS::RID> unused;
@@ -583,7 +609,7 @@ private:
 
     // The pull's own observer id: this RID salted, so it never shares a bit.
     static constexpr uint64_t kStatePull = 0x5354415445000000ull;   // "STATE"
-    // The pull's own edge and what it last settled to. See StateHash.
+    // The pull's own edge and what it last settled to. See getHash.
     ::std::mutex              m_stateMu;
     ETCS::ObserverEdge        m_stateEdge{};
     bool                      m_stateSettled = false;

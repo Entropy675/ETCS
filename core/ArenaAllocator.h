@@ -28,10 +28,9 @@ struct ArenaAllocator
     // container's node churn individually reclaim-capable, not just
     // Entity outer shells: a ::std::unordered_map (or any other STL
     // container) built on this allocator already calls deallocate()
-    // faithfully on every node erase -- that call was previously a
-    // no-op (see deallocate's own comment below for why that was
-    // structurally sound but incomplete), so nothing ever came back
-    // until the whole arena tore down. Keyed by (n * sizeof(T),
+    // faithfully on every node erase, and deallocate() (below) pushes
+    // the freed block onto that same list, so it comes back here
+    // instead of at the whole arena's teardown. Keyed by (n * sizeof(T),
     // alignof(T)) -- for node allocations n is almost always 1, but a
     // container's own bucket-array reallocation (a single call with n
     // == the new bucket count) is keyed by ITS OWN size too, so it
@@ -52,14 +51,14 @@ struct ArenaAllocator
     }
 
     // Pushes back to the arena's own free list (MemoryArena::
-    // releaseToFreeList) instead of discarding the pointer -- this used
-    // to be a genuine, deliberate no-op ("arena reclaims all memory at
-    // once"), which was correct for the arena's OWN bulk teardown but
-    // left every individual node erase (RIDList<T>::remove, Entity's own
+    // releaseToFreeList) instead of discarding the pointer. A no-op
+    // here ("arena reclaims all memory at once") would be correct for
+    // the arena's OWN bulk teardown but would leave every individual
+    // node erase (RIDList<T>::remove, Entity's own
     // tags/flags_/typed_children_ erasing an entry, anything else built
     // on this allocator) with nowhere for its own bytes to go until the
-    // whole arena died -- a real, confirmed leak under sustained churn
-    // of any ArenaAllocator-backed container, not something specific to
+    // whole arena died -- a leak under sustained churn of any
+    // ArenaAllocator-backed container, not something specific to
     // one type. Safe regardless of what T is: by the time any conforming
     // allocator's own deallocate() runs, the container has already
     // destructed whatever object lived here (allocator_traits' own

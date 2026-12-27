@@ -12,9 +12,8 @@
 namespace ETCS {
 // GAP_DEPTH is the SLOT count -- events in flight, and the width of
 // blocked_by_, which is indexed by slot. Not TAG_BITS (Bundles.h), the TYPE
-// vocabulary GapSlot's mask is over. Both were 64, which made them look like
-// one number; conflating them silently capped a module at 64 tags, past which
-// two ops on the SAME type stopped serializing.
+// vocabulary GapSlot's mask is over. Conflating them would silently cap a
+// module at 64 tags, past which two ops on the SAME type stop serializing.
 static constexpr size_t GAP_DEPTH = 64;
 struct GapSlot
 {
@@ -25,8 +24,8 @@ struct GapSlot
     uint8_t  _pad[7];
     void*    result           = nullptr;
 };
-// 8 + (TAG_BITS/8) + 1 + 7 + 8. Was 32 back when the mask was a single
-// word. Not padded to a cache line: there is exactly one consumer thread
+// 8 + (TAG_BITS/8) + 1 + 7 + 8.
+// Not padded to a cache line: there is exactly one consumer thread
 // touching slots_, so there is no false sharing to buy off, and a denser
 // array is better for acquire()'s own full scan.
 static_assert(sizeof(GapSlot) == 24 + (TAG_BITS / 8), "GapSlot layout changed");
@@ -35,15 +34,14 @@ struct GapReorderBuffer
     alignas(64) uint64_t blocked_by_[GAP_DEPTH]{};
     GapSlot slots_[GAP_DEPTH]{};
     // acquire — reserve a slot and record what it must wait for. Leaves it
-    // PENDING, a state that now survives: the caller asks blocked() and starts
+    // PENDING, a state that survives: the caller asks blocked() and starts
     // the work only if the answer is no; otherwise the slot sits here holding
     // its event until service() launches it.
     //
-    // An ADMISSION barrier, which is the point of the restructure. blocked_by_
-    // used to be computed after the handler had run, so it could only delay the
+    // An ADMISSION barrier: blocked_by_ is computed ahead of dispatch.
+    // Computed after the handler has run, it could only delay the
     // EMISSION of a result that already happened -- invisible while every
-    // handler was synchronous on one thread, worthless the moment one is not.
-    // Same computation, moved ahead of dispatch.
+    // handler is synchronous on one thread, worthless the moment one is not.
     GapSlot& acquire(uint64_t sequence, const TagMask& tag_closure_mask)
     {
         size_t   idx  = sequence % GAP_DEPTH;
@@ -97,8 +95,8 @@ struct GapReorderBuffer
     }
     // service — the engine. Two jobs that feed each other: committing a slot
     // can unblock a PENDING one (which, if synchronous, completes on the spot
-    // and unblocks more) or a COMPLETE one. Hence the fixpoint, where this used
-    // to be a single pass -- a missed pass was a latency blip for an emission;
+    // and unblocks more) or a COMPLETE one. Hence the fixpoint rather than
+    // a single pass -- a missed pass is a latency blip for an emission;
     // for a LAUNCH it is work idling with nothing scheduled to notice.
     //
     // launch() must move the slot out of Pending before returning (see
@@ -135,10 +133,9 @@ struct GapReorderBuffer
 enum class DispatchKind : uint8_t { Inline, Async, Drop };
 struct DispatchResult
 {
-    // No mask here any more -- it moved to Derived::mask_for(state, event),
+    // No mask here -- it comes from Derived::mask_for(state, event),
     // which runs BEFORE dispatch, because a mask returned by the handler cannot
-    // gate the handler. Deleted rather than left ignored so every site had to
-    // be revisited; a silently dropped mask is this epoch's whole failure mode.
+    // gate the handler.
     DispatchKind kind = DispatchKind::Drop;
     // Handed to on_emit as GapSlot::result on commit. For the loader that is
     // the DLInEvent itself, whose completion flag on_emit stores -- releasing
@@ -198,8 +195,8 @@ protected:
  *
  * The one number that says whether the ordering masks are the right width,
  * and it is not a timing. Throughput answers the question only through the
- * scheduler, which on a loaded machine answers something else entirely (the
- * capability suite measured a 4x swing on a fixed control). This counts the
+ * scheduler, which on a loaded machine answers something else entirely.
+ * This counts the
  * decision itself: same traffic, narrower masks, fewer refusals -- an
  * integer, reproducible to the event.
  *
@@ -234,12 +231,30 @@ protected:
     // waiting for a thread that's already gone (or about to be) to service
     // it -- which is exactly the hang this flag exists to prevent.
     ::std::atomic<bool>         is_cleaning_up_{ false };
-    // Default all(): fail-shut, and it makes the restructure a no-op for any
-    // stream that does not override -- every slot blocks on every earlier one,
-    // which is what a single ordering thread already did. A Derived declaring
-    // its own hides this; refining it is an explicit claim that two things may
-    // run at once.
-    TagMask mask_for(State&, const InEvent&) { return TagMask::all(); }
+    // THE DEFAULT ASKS THE EVENT'S TARGET. A type already says what it touches
+    // (its bit and its closure, etcs_target_mask in Entity.h), so a stream that
+    // orders events on entities only has to say which entity an event lands
+    // on: it declares target_of, and this hands that entity's own mask to the
+    // reorder buffer.
+    //
+    // A stream that declares no target_of, and an event that lands on no
+    // entity, get all(): fail-shut, every slot blocking on every earlier one,
+    // which is what a single ordering thread already does. A Derived declaring
+    // its own mask_for hides this; narrowing past the type's closure is an
+    // explicit claim that two things may run at once.
+    TagMask mask_for(State&, const InEvent& evt)
+    {
+        return target_mask(static_cast<Derived*>(this)->target_of(evt));
+    }
+    // nullptr_t, not Entity*, so a stream that orders no entities never needs
+    // Entity to be a complete type.
+    ::std::nullptr_t target_of(const InEvent&) { return nullptr; }
+    static TagMask target_mask(::std::nullptr_t) { return TagMask::all(); }
+    template <typename Target>
+    static TagMask target_mask(Target* target)
+    {
+        return target ? etcs_target_mask(*target) : TagMask::all();
+    }
     // launch_slot — run one admitted event's handler. Reached from
     // ordering_loop when it arrived unblocked, or from service() when its last
     // blocker committed. Identical either way; admission is the only difference.
@@ -297,12 +312,10 @@ protected:
             {
                 // Backpressure at saturation is NORMAL -- the window is full
                 // because producers outrun one consumer. Only a stall that does
-                // not CLEAR is a fault. The old condition keyed off
-                // (retry & 0xFFFF) == 0, and retry is 0 on the first iteration
-                // of every episode, so it dumped 64 slots per episode --
-                // thousands of times at 10M events, until the terminal was the
-                // bottleneck. One report on the first stall, then only sustained
-                // spins, then silence.
+                // not CLEAR is a fault: one report on the first stall, then only
+                // sustained spins, then silence. A condition keyed off
+                // (retry & 0xFFFF) == 0 alone fires on every episode, because
+                // retry is 0 on the first iteration of each.
                 constexpr int      SUSTAINED   = 1 << 14;
                 constexpr uint64_t MAX_REPORTS = 8;
                 const bool sustained = retry >= SUSTAINED && (retry & (SUSTAINED - 1)) == 0;
@@ -331,7 +344,7 @@ protected:
             // Admitted now, or parked for service() to start once its blockers
             // commit. Under an all() mask with synchronous handlers the parked
             // branch is never taken -- each slot empties before the next
-            // arrives, which is why this restructure changes nothing yet.
+            // arrives.
             if (!reorder_.blocked(in_seq_))
                 launch_slot(in_seq_);
             else
@@ -424,18 +437,12 @@ public:
         // is still entangled with a PRIOR instance's own OS-level
         // teardown that hasn't actually finished yet (dlclose() returning
         // control to the caller is not the same guarantee as glibc having
-        // finished unmapping/cleaning up that mapping -- see the session
-        // notes on this). That's not a condition safe to quietly join
-        // through and proceed past: SandboxGuard's own "Initialized
-        // sandbox registry..." log line failing to appear on exactly this
-        // same kind of load (confirmed independently, a SEPARATE magic
-        // static exhibiting the identical "already looks constructed but
-        // isn't genuinely ready" symptom) is direct evidence this isn't
-        // an EventStream-local problem -- the whole DSO instance may be
-        // sharing stale state with its predecessor. Proceeding anyway is
-        // exactly the "weird zombie DLL" that later surfaces as
-        // something else entirely (a segfault mid-dispatch, in this
-        // session's case), somewhere downstream of here, disconnected
+        // finished unmapping/cleaning up that mapping). That's
+        // not a condition safe to quietly join through and
+        // proceed past: the whole DSO instance may be
+        // sharing stale state with its predecessor, and proceeding anyway
+        // surfaces later as something else entirely, somewhere downstream
+        // of here, disconnected
         // from the actual cause. Fail loudly and immediately instead --
         // RegisterDynamicLoader's own try/catch (ETCS_API.h) already
         // catches this, logs it, and returns nullptr, which

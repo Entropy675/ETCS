@@ -3,8 +3,8 @@
 // ONE FAMILY, TWO PROVIDERS -- the case the loader's RIDList mirror exists for,
 // and the one nothing exercised until it broke.
 //
-// Deletable is claimed by every provider in the tree; Observable and Resizable
-// by several. So the loader's view of a family is a SET of lists, one per image
+// Lifecycle is claimed by every provider in the tree; Gate and Observable by
+// several. So the loader's view of a family is a SET of lists, one per image
 // that published the name, and the only interesting question about it is whether
 // a second publisher can make the first one disappear.
 //
@@ -50,8 +50,8 @@ int main(int, char**)
     if (!a) return 1;
     a->call("ImageSurface.Create", "32 32", ctx);
 
-    check(ETCS::resolve_in_family<Deletable_>("Deletable", a->getRID()) != nullptr,
-          "it resolves as a Deletable with one provider loaded");
+    check(ETCS::resolve_in_family<Lifecycle_>("Lifecycle", a->getRID()) != nullptr,
+          "it resolves as a Lifecycle with one provider loaded");
 
     // -- 2. a SECOND provider claiming the same family ------------------------
     //
@@ -62,18 +62,18 @@ int main(int, char**)
     if (!b) return 1;
     b->call("Layout.Create", "32 32", ctx);
 
-    check(ETCS::resolve_in_family<Deletable_>("Deletable", a->getRID()) != nullptr,
-          "A still resolves as a Deletable after a second provider loaded");
-    check(ETCS::resolve_in_family<Deletable_>("Deletable", b->getRID()) != nullptr,
-          "B resolves as a Deletable too");
+    check(ETCS::resolve_in_family<Lifecycle_>("Lifecycle", a->getRID()) != nullptr,
+          "A still resolves as a Lifecycle after a second provider loaded");
+    check(ETCS::resolve_in_family<Lifecycle_>("Lifecycle", b->getRID()) != nullptr,
+          "B resolves as a Lifecycle too");
 
     // Both, from one bare-family ask. collect_in_family is the honest shape --
     // resolve_in_family can only answer with one -- and it is also where a
     // single-address-space build used to double-count, reading the same list
     // once directly and once through the mirror.
     {
-        std::vector<Deletable_*> found;
-        ETCS::collect_in_family<Deletable_>("Deletable", a->getRID(), found);
+        std::vector<Lifecycle_*> found;
+        ETCS::collect_in_family<Lifecycle_>("Lifecycle", a->getRID(), found);
         check(found.size() == 1, "collect_in_family returns A exactly once, not twice");
     }
 
@@ -82,10 +82,10 @@ int main(int, char**)
     check(ldr != nullptr, "the loader EventNode is reachable");
     if (ldr)
     {
-        auto it = ldr->ridMirror.find(ETCS::Buffer("Deletable"));
+        auto it = ldr->ridMirror.find(ETCS::Buffer("Lifecycle"));
         const size_t rows = (it == ldr->ridMirror.end()) ? 0 : it->second.size();
-        check(rows >= 2, "the Deletable mirror bucket has a row for each provider");
-        std::printf("        (Deletable rows: %zu)\n", rows);
+        check(rows >= 2, "the Lifecycle mirror bucket has a row for each provider");
+        std::printf("        (Lifecycle rows: %zu)\n", rows);
     }
 
     // -- 4. naming the provider narrows it ------------------------------------
@@ -93,10 +93,10 @@ int main(int, char**)
     // A qualified ask is a caller SAYING which provider it meant, which is the
     // disambiguation resolve_in_family's ambiguity report asks for. It must
     // answer for that provider and refuse for the other.
-    check(ETCS::resolve_in_family<Deletable_>("RenderProvider:Deletable", a->getRID()) != nullptr,
-          "RenderProvider:Deletable resolves A");
-    check(ETCS::resolve_in_family<Deletable_>("LayoutProvider:Deletable", a->getRID()) == nullptr,
-          "LayoutProvider:Deletable does NOT resolve A");
+    check(ETCS::resolve_in_family<Lifecycle_>("RenderProvider:Lifecycle", a->getRID()) != nullptr,
+          "RenderProvider:Lifecycle resolves A");
+    check(ETCS::resolve_in_family<Lifecycle_>("LayoutProvider:Lifecycle", a->getRID()) == nullptr,
+          "LayoutProvider:Lifecycle does NOT resolve A");
 
     // -- 5. per-type rows, by bare name and by qualified name -----------------
     check(ETCS::etcs_ridmap_named(ldr, ETCS::Buffer("RenderProvider:ImageSurface")) != nullptr,
@@ -151,7 +151,7 @@ int main(int, char**)
 
         // And the opposite must still hold: a name that IS mirrored refuses a
         // module that did not publish it, rather than falling through.
-        check(ETCS::etcs_ridmap_named(ldr, ETCS::Buffer("NoSuchProvider:Deletable")) == nullptr,
+        check(ETCS::etcs_ridmap_named(ldr, ETCS::Buffer("NoSuchProvider:Lifecycle")) == nullptr,
               "a mirrored name still refuses a module that never published it");
 
         ldr->ridMap.erase(probe_name);
@@ -159,20 +159,20 @@ int main(int, char**)
 
     // -- 6. a bare FAMILY name with no RID has no single answer ---------------
     //
-    // Refused rather than guessed: several providers publish Deletable, so
-    // "the Deletable list" is not a thing. The same refusal resolve_in_family
+    // Refused rather than guessed: several providers publish Lifecycle, so
+    // "the Lifecycle list" is not a thing. The same refusal resolve_in_family
     // makes on a genuine ambiguity, for the same reason -- a wrong answer here
     // is indistinguishable from a right one.
-    check(ETCS::etcs_ridmap_named(ldr, ETCS::Buffer("Deletable")) == nullptr,
+    check(ETCS::etcs_ridmap_named(ldr, ETCS::Buffer("Lifecycle")) == nullptr,
           "a multi-provider family refuses a no-RID lookup");
 
     // -- 7. fan-in removes it from the family list ----------------------------
     const ETCS::RID a_rid = a->getRID();
     a->call("ImageSurface.Delete", "", ctx);
     ETCS::PendingUnloadRegistry::getInstance().join_all();
-    check(ETCS::resolve_in_family<Deletable_>("Deletable", a_rid) == nullptr,
+    check(ETCS::resolve_in_family<Lifecycle_>("Lifecycle", a_rid) == nullptr,
           "a deleted entity leaves the family list");
-    check(ETCS::resolve_in_family<Deletable_>("Deletable", b->getRID()) != nullptr,
+    check(ETCS::resolve_in_family<Lifecycle_>("Lifecycle", b->getRID()) != nullptr,
           "...and B, in another provider's list, is untouched by it");
 
     b->call("Layout.Delete", "", ctx);

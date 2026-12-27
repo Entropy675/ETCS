@@ -28,13 +28,12 @@
 // Nothing else is a line.
 //
 // NOTE THE SIGNATURE OF parse_line BELOW: it takes no ExecutionContext.
-// That is the whole design stated as a type. Under the previous grammar the
-// same text parsed as a tag declaration, an action, or a payload depending on
-// what a previous line had left in context -- so the parser needed the
-// context, and a line could not be read without replaying everything before
-// it. Every one of those ambiguities is gone, so the parameter is gone with
-// them. A line means one thing, forever, in isolation, and the parser is the
-// proof.
+// That is the whole design stated as a type. If the same text could parse as
+// a tag declaration, an action, or a payload depending on what a previous
+// line had left in context, the parser would need the context, and a line
+// could not be read without replaying everything before it. No line is
+// ambiguous that way, so there is no such parameter. A line means one thing,
+// forever, in isolation, and the parser is the proof.
 // ---------------------------------------------------------------------------
 #include <string>
 #include <variant>
@@ -58,10 +57,8 @@ namespace ETCS {
 // under.
 //
 // module/tag are carried alongside the RID rather than re-derived on every
-// use because they are what an action line no longer states. Under the old
-// grammar every action carried its own `Module::Tag.Action`, and the context
-// carried a second copy; now `web.Start()` names only the receiver, so the
-// pair has to come from the binding.
+// use because they are what an action line does not state: `web.Start()`
+// names only the receiver, so the pair has to come from the binding.
 //
 // For a name this script acquired itself (spawn/attach/ensure) the pair is
 // known at acquisition. For a name INJECTED as a detach/run binding only the
@@ -80,16 +77,14 @@ struct NameBinding
 // ---------------------------------------------------------------------------
 // GlobalNames — the names introduced by the ROOT script, and nothing else.
 //
-// This replaces PersistentNames, and occupies its structural slot (one
-// process-level, name-keyed, mutex-guarded table) with materially different
-// write rules -- which is the entire point, so the difference is worth
-// stating precisely:
+// One process-level, name-keyed, mutex-guarded table. Its write rules are
+// the entire point, so they are worth stating precisely:
 //
-//   PersistentNames was written by EVERY bind() anywhere, at any depth, in
-//   any script, and never cleared. That is what let a name introduced in one
-//   script silently retarget a spawn in an unrelated one, and what let a
-//   second run of the same file bind onto the first run's entities. Sharing
-//   happened because two scripts happened to pick the same word.
+//   A table written by EVERY bind() anywhere, at any depth, in any script,
+//   and never cleared, would let a name introduced in one script silently
+//   retarget a spawn in an unrelated one, and let a second run of the same
+//   file bind onto the first run's entities. Sharing would happen because
+//   two scripts happened to pick the same word.
 //
 //   GlobalNames is written ONLY by the root executor (ctx.is_root), only for
 //   names the root script itself introduced, and is cleared when the root
@@ -99,8 +94,7 @@ struct NameBinding
 //
 // Reads are open to every script in the tree: that is the "global" half of
 // the two-scope rule (local closure + root globals, no ancestor chain).
-// A read is never a guarantee of liveness -- callers re-verify before use,
-// same as before.
+// A read is never a guarantee of liveness -- callers re-verify before use.
 // ---------------------------------------------------------------------------
 struct GlobalNames
 {
@@ -223,8 +217,7 @@ struct ExecutionContext
     void note_lost(ETCS::RID rid)  { lost_rid = rid; }
 
     // Introduce a name. Publishes to GlobalNames only from the root script --
-    // see that struct's comment for why that restriction is the whole
-    // difference between this and the name table it replaces.
+    // see that struct's comment for why that restriction is the entire point.
     void bind(const ::std::string& name, const NameBinding& b)
     {
         names[name] = b;
@@ -312,7 +305,7 @@ inline const char* acquire_verb_name(AcquireVerb v)
 // Two kinds of tag can appear in that list and both are checked identically
 // here (Entity::hasTag routes both to the same map):
 //
-//   Bare        Deletable, Gate, Parser -- the is-a markers ETCS_MAKE_INSTANCE's
+//   Bare        Lifecycle, Gate, Ephemeral -- the is-a markers ETCS_MAKE_INSTANCE's
 //               generated constructor adds via addTypeTag, fixed at
 //               construction, never reachable by anything a script can do.
 //   Origin-affixed  NetworkProvider::TLSContext -- the record that this entity
@@ -343,10 +336,9 @@ struct CmdAcquire
 
 // <parent>.spawn/attach/ensure( Module::Tag <name> )
 //
-// Replaces `.add()` entirely. `.add()` could only ever create, so a script
-// wanting to reuse a parent's existing child had no way to say so and built a
-// second one -- which is exactly the duplicate-`tree` bug the strict-form
-// transform surfaced across three files.
+// All three verbs, not creation alone: a form that can only ever create
+// leaves a script wanting to reuse a parent's existing child no way to say
+// so, and it builds a second one.
 //
 // The parent is part of the match for Attach/Ensure, not merely the search
 // order: a child of some OTHER parent carrying the same name never binds
@@ -363,10 +355,8 @@ struct CmdChildAcquire
 // <name>.Action(payload)
 // <a>.Produce(payload) -> <b>.Consume(payload)
 //
-// No module, no tag, no fully_qualified flag, no target_rid. The receiver's
-// name is the address, and its Module::Tag comes from the binding -- so the
-// eight fields the old CmdAction needed to describe "which entity, maybe, and
-// how to find it if not" collapse into one string.
+// No module, no tag. The receiver's name is the address, and its Module::Tag
+// comes from the binding -- so "which entity" is one string.
 struct CmdAction
 {
     ::std::string receiver;
@@ -934,8 +924,8 @@ inline Command parse_line(const ::std::string& raw)
         return CmdError{"'" + verb + "' is no longer a line: " + *why};
 
     // Bracketed, but with nothing before the dot to act on -- `Start()`, or
-    // the old fully-qualified `Module::Tag.Action(...)`. Both are actions
-    // missing the one thing every action now states, so say that rather than
+    // a fully-qualified `Module::Tag.Action(...)`. Both are actions
+    // missing the one thing every action states, so say that rather than
     // falling through to the bare-declaration message below, which would send
     // the author looking for a spawn they do not need.
     if (line.find('(') != ::std::string::npos)
@@ -944,8 +934,7 @@ inline Command parse_line(const ::std::string& raw)
                         "where <name> was introduced by requires, spawn, attach or "
                         "ensure."};
 
-    // A bare TitleCase token used to declare a module or a tag, or dispatch an
-    // action against whatever was in context. All three are gone, and the
+    // A bare TitleCase token declares nothing and dispatches nothing. The
     // error says which of the four verbs the author probably wanted rather
     // than reporting an unknown command -- this is the single most common
     // shape in every script written against the previous grammar.

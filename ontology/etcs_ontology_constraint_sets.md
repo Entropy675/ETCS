@@ -32,9 +32,9 @@ xxx.h     = definition of an interface
 xxxBase.h = definition of a concrete type (leaf CRTP)
 ```
 
-An `xxx.h` interface (e.g. `Database_`, `Observable_`, `Parser_`) declares
+An `xxx.h` interface (e.g. `Gate_`, `Observable_`, `Ephemeral_`) declares
 a set of pure virtual methods. An `xxxBase.h` CRTP template (e.g.
-`ObservableBase<Derived>`, `ParserBase<Derived>`) is a proxy layer: it
+`ObservableBase<Derived>`, `EphemeralBase<Derived>`) is a proxy layer: it
 declares the corresponding `*Concrete` methods a leaf type must implement, and
 dispatches the interface's virtual calls to them via `static_cast<Derived*>`.
 
@@ -79,7 +79,7 @@ A refinement can be stated in either of two places, and both are load-bearing:
 
 ```
 class LocalDatabase_ : public Database_          on the INTERFACE
-ThreadBase : public ThreadedBase<Derived>        on the BASE
+DrawableBase : public ViewBase<Derived>          on the BASE
 ```
 
 The second is not a shorthand for the first; for most of the ontology it is
@@ -119,36 +119,51 @@ A valid leaf might compose one pick from each bracket — e.g. `Y + B + C + D`
 
 ---
 
-### A worked lineage: `Threaded → Thread`
+### A lineage that was not one: `Threaded → Thread`, and neither was a family
 
-The concurrency axis is a lineage in exactly this sense, and it is worth
-stating because the two names differ by one letter while the claim differs a
-great deal.
+The concurrency axis was once written as a lineage, and it is kept here as
+the worked example of a family that turned out to be no claim at all.
 
-`Threaded` is *"I own a body that runs and can be asked to stop"* — Shape,
-Halt, Halted, and no more. Its own header draws the boundary explicitly:
+`Threaded` was *"I own a body that runs and can be asked to stop"* — Shape,
+Halt, Halted, Stop, Stopped, and no more. Its own header drew the boundary
+explicitly:
 
 > No priority, no affinity — those are policy, and policy belongs to whatever
 > schedules.
 
-`Thread` is whatever schedules. It is *"I AM a control thread"*: an actor
-holding its own signal authority, carrying a closure of bound inputs, able to
-detach children. So `ThreadBase` composes `ThreadedBase`, the Base spelling
-above, and the refinement is a genuine is-a — every Thread owns a body that
-can be halted, and the reverse does not hold.
+`Thread` was written as whatever schedules: *"I AM a control thread"*, an
+actor holding its own signal authority, carrying a closure of bound inputs,
+able to detach children. Each of those three was already held by core before
+the family existed, and was not a statement about a type:
 
-The reverse mattering is the point. An entity with a frame loop is
-`Threaded` and deliberately **not** a `Thread`: it has a loop, it is not an
-actor running scripts. A family that collapsed the two would force every entity with
-a loop to also claim signal authority and a closure it has no use for.
+- **Signal authority** is a `SignalContext`: a level of flags and a link to
+  its parent. A raise is a store into a flag, and it reaches a running body
+  because every call is handed a context whose chain walks up to that flag.
+- **A detached child** is a row of the executor's registry with its own
+  context, parented to the closure it was detached inside, and its own Root
+  for as long as it runs.
+- **"A body is running"** is the scope every stream call registers on its
+  entity for the length of the call, shown as a flag on the state surface.
 
-Being a lineage rather than a sibling pair, the relation is **cumulative, not
-exclusive** — there is no `Thread | Threaded` bracket, because claiming
-`Thread` already claims `Threaded`. A leaf that names both `Bases` gets two
-`Threaded_` subobjects and every `Halt()` through them is ambiguous, but that
-is the same compile error a leaf naming `YBase` and `ZBase` would get:
-redundancy caught mechanically, not an incoherent claim about what the entity
-is.
+So the family restated core, and where it restated it differently the two
+disagreed: a member whose signals were the family's could only be told to
+stop through the family, by a crossing that could be refused. A control
+thread described in a script is the executor's; what a type that runs scripts
+still says of itself is the one thing left over, a skin that closes one way,
+and that is `Gate`.
+
+The test this leaves for any proposed family: **does it say something of the
+type that core does not already hold for every type?** A family that only
+routes to a core mechanism is a second name for it.
+
+`Parser` went by the same test. It held one verb, `Parse`, that nothing
+reached by family, over a lineage (`Ephemeral`) that already said what a
+parse state is: something that can be put back to where it began.
+
+`Threaded` went by it too. A body that runs is a stream function, and the
+third bullet above already holds everything the family said of it: the
+scope's flag is the request to stop, the context the body was handed is what
+it polls, and the scope leaving its entity is the body saying it has gone.
 
 ---
 
@@ -165,10 +180,10 @@ Note the tension with the previous section: composition at the `Base` layer is
 how refinement is declared **and** how orthogonal axes are folded in, so the
 spelling alone does not distinguish them. What distinguishes them is whether
 the composing family's own header claims the relationship as an *is-a*.
-`Thread.h` does — every Thread owns a body that can be halted — and a family
-whose Base composes two parents with that claim made in its header refines
-both. A family may therefore refine more than one parent; `ace ontology`
-renders it under the first and cross-references it under the rest.
+`Device.h` does — a device is a causal body with a skin — and a
+family whose Base composes two parents with that claim made in its header
+refines both. A family may therefore refine more than one parent; `ace
+ontology` renders it under the first and cross-references it under the rest.
 
 A leaf-level fold-in of two unrelated axes is a different act from a
 family-level refinement even though both are written `public XBase<Derived>`,
@@ -324,7 +339,8 @@ promise without a check is a comment, and comments drift.
 4. **A body's clock counts its crossings.** An entity's time is how many
    times it has crossed, and nothing else; one with nothing left to shed has
    no time to keep.
-   *Check:* a body's tick count equals the length of its frame record.
+   *Check:* each crossing a body emits adds one to its clock and one to the
+   head of its frame of the receiver, and the receiver's clock does not move.
 5. **Crossings only between adjacent entities.** Nothing crosses to an entity
    it is not adjacent to; reach is gained by adjacency, never by address.
    *Check:* a crossing to a non-adjacent entity is refused, and the tester
@@ -333,16 +349,36 @@ promise without a check is a comment, and comments drift.
    it encloses. A crossing passes every skin that encloses one side and not
    the other; with no Gate there is no boundary and nothing is adjacent, and
    a closed Gate refuses before anything leaves. Rows alone are reversible;
-   only a passed gate ticks a clock or appends a line.
+   only a passed gate ticks a clock or adds to an account.
    *Check:* with a skin closed, a crossing returns false and both sides' rows,
-   ticks and frame heads are unchanged; reopened, the same crossing lands.
+   ticks, frame heads and chains are unchanged; reopened, the same crossing
+   lands.
+7. **The account is kept, the line is not.** A frame and a witness are each a
+   head, how many crossings, and a chain over their lines in order. A run's
+   lines are what its start script says again when it is replayed, so the
+   same crossings give the same heads and chains, and a replay is checked by
+   them.
+   *Check:* the trait tester gives the same two crossings to two pairs of one
+   type and finds the same heads and chains on both sides, and gives a third
+   pair the same lines in the other order and finds another chain.
+8. **What matters causally is what an environment witnessed.** An environment
+   is the boundary of a type's surface, the edge of the causal structure that
+   type can read; it is not a thing around everything. A crossing between two
+   members has three accounts, the emitter's frame, the receiver's frame and
+   their environment's witness of the pair, and a replay is checked against
+   what was witnessed. What a body does that crosses no witnessed edge is
+   outside the account by design.
+   *Check:* after the first crossing between two members of one container,
+   both frames and the container's witness hold the same head and chain; a
+   crossing the container is itself a party to adds nothing to its witness.
 
 ---
 
 ## 8. Replay across type changes (`Environmental`)
 
-The value surface (positions, rows) is not in the state hash; `Environmental`
-holds it, keyed by (RID, value name), so a replay can restore it.
+The value surface (positions, rows) is not in the hash: the hash (`getHash`)
+is over state, and the state is what a thing is. `Environmental` holds the
+values, keyed by (RID, value name), so a replay can restore them.
 
 - A type whose tag hash moved between the capture and the replay runs its
   `MigrateTo` chain: `old=new` lines that re-key **value names only**. The

@@ -1,209 +1,23 @@
-// gapreorder_test.cc -- GapReorderBuffer / TagMask behaviour suite.
+// GapReorderTesterLoader -- GapReorderBuffer / TagMask behaviour suite.
 //
-// Standalone. Build:
-//   g++ -std=c++17 -Wall -Wextra -fsanitize=address,undefined -o gapreorder_test gapreorder_test.cc
-//   ./gapreorder_test
+// THE TYPES UNDER TEST ARE CORE'S OWN: core/Bundles.h's TagMask and
+// core/EventStream.h's GapSlot and GapReorderBuffer, included, so an edit to
+// core's buffer is an edit to what this suite runs.
 //
-// The types under test are VERBATIM COPIES of core/Bundles.h's TagMask and
-// core/EventStream.h's GapSlot/GapReorderBuffer, pasted below rather than
-// included, because including EventStream.h pulls the whole ETCS world in for
-// two structs that depend on nothing. That makes this file go stale if either
-// is edited -- the GapSlot static_assert is the tripwire, and the block is a
-// straight copy/paste to re-sync.
+// AND THE MASKS, WHERE IT MATTERS, ARE THE ONES TYPES GIVE. Cases 1 to 9 hand
+// the buffer bits by number, which is the right way to ask what the buffer
+// does with a mask. Cases 10 and 11 ask the other half: what mask a real type
+// hands it. Those go through the same two functions every stream and emit site
+// uses (etcs_target_mask and etcs_emit_mask, core/Entity.h), on entities of
+// types declared below with a bit and a closure of their own.
 //
 // The Rig below mirrors EventStream::ordering_loop, launch_slot, service and
 // drain_completions. A result here is a claim about the real dispatch path only
-// for as long as that stays true.
+// for as long as that stays true; EventStreamTesterLoader drives the real loop.
+#include "../ETCS.h"
+#include "../core/EventStream.h"
 #include <cstdint>
 #include <cstddef>
-#include <type_traits>
-#define ETCS_MAX_MODULE_TAGS 256
-namespace ETCS {
-static constexpr size_t GAP_DEPTH = 64;
-static constexpr size_t TAG_BITS  = ETCS_MAX_MODULE_TAGS;
-static constexpr size_t TAG_WORDS = (TAG_BITS + 63) / 64;
-static_assert(TAG_BITS <= 256,
-    "TAG_BITS beyond 256 exceeds the uint8_t index EventNode::tag_bit_index stores");
-// TagMask -- fixed-width bitset. Above the MirrorBuffer include because
-// MirrorBuffer carries two and Bundles is what pulls it in.
-//
-// Fixed width, never per-module: GapReorderBuffer is a member of EventStream,
-// whose layout is load-bearing across dlopen (see DLInEvent::reply_to).
-//
-// TWO BIT SPACES SHARE THIS TYPE and must never be OR'd together:
-//
-//   TAG scope    -- meaningful only inside the EventNode whose tag_bit_index
-//                   assigned it; module N's bit 2 and module M's bit 2 are
-//                   unrelated types. Assigned by ETCS_TAG_DECLARE.
-//   MODULE scope -- one bit per loaded module, from GetModuleBit. The only
-//                   scope the loader's own reorder buffer can reason in.
-//
-// So a mask crossing to the loader is re-expressed, not forwarded --
-// LoaderStream::OriginScopeMask. Every name here says which scope it is in.
-struct TagMask
-{
-    uint64_t w[TAG_WORDS]{};
-
-    static TagMask bit(size_t index)
-    {
-        TagMask m;
-        if (index < TAG_BITS) m.w[index >> 6] = uint64_t(1) << (index & 63);
-        return m;
-    }
-    // "Collides with everything." For events that change memory topology rather
-    // than one type's data, and for any mask that could not be resolved --
-    // acquire() only sees a dependency when BOTH sides are non-empty, so an
-    // empty mask slips past a live unload as easily as past anything else.
-    static TagMask all()
-    {
-        TagMask m;
-        for (size_t i = 0; i < TAG_WORDS; ++i) m.w[i] = ~uint64_t(0);
-        return m;
-    }
-    bool test(size_t index) const
-    {
-        return index < TAG_BITS && ((w[index >> 6] >> (index & 63)) & 1ull);
-    }
-    bool any() const
-    {
-        for (size_t i = 0; i < TAG_WORDS; ++i) if (w[i]) return true;
-        return false;
-    }
-    // Early-out on the first overlapping word -- acquire() calls this once per
-    // live slot per event, the one hot path on this type.
-    bool intersects(const TagMask& o) const
-    {
-        for (size_t i = 0; i < TAG_WORDS; ++i) if (w[i] & o.w[i]) return true;
-        return false;
-    }
-    TagMask& operator|=(const TagMask& o)
-    {
-        for (size_t i = 0; i < TAG_WORDS; ++i) w[i] |= o.w[i];
-        return *this;
-    }
-    friend TagMask operator|(TagMask a, const TagMask& b) { a |= b; return a; }
-    explicit operator bool() const { return any(); }
-};
-static_assert(std::is_trivially_copyable_v<TagMask>,
-              "TagMask rides inside GapSlot across DSO boundaries");
-struct GapSlot
-{
-    enum class Status : uint8_t { Empty, Pending, Running, Complete, Committed };
-    uint64_t sequence         = 0;
-    TagMask  tag_closure_mask{};
-    Status   status           = Status::Empty;
-    uint8_t  _pad[7];
-    void*    result           = nullptr;
-};
-// 8 + (TAG_BITS/8) + 1 + 7 + 8. Was 32 back when the mask was a single
-// word. Not padded to a cache line: there is exactly one consumer thread
-// touching slots_, so there is no false sharing to buy off, and a denser
-// array is better for acquire()'s own full scan.
-static_assert(sizeof(GapSlot) == 24 + (TAG_BITS / 8), "GapSlot layout changed");
-struct GapReorderBuffer
-{
-    alignas(64) uint64_t blocked_by_[GAP_DEPTH]{};
-    GapSlot slots_[GAP_DEPTH]{};
-    // acquire — reserve a slot and record what it must wait for. Leaves it
-    // PENDING, a state that now survives: the caller asks blocked() and starts
-    // the work only if the answer is no; otherwise the slot sits here holding
-    // its event until service() launches it.
-    //
-    // An ADMISSION barrier, which is the point of the restructure. blocked_by_
-    // used to be computed after the handler had run, so it could only delay the
-    // EMISSION of a result that already happened -- invisible while every
-    // handler was synchronous on one thread, worthless the moment one is not.
-    // Same computation, moved ahead of dispatch.
-    GapSlot& acquire(uint64_t sequence, const TagMask& tag_closure_mask)
-    {
-        size_t   idx  = sequence % GAP_DEPTH;
-        GapSlot& slot = slots_[idx];
-        slot.sequence         = sequence;
-        slot.tag_closure_mask = tag_closure_mask;
-        slot.status           = GapSlot::Status::Pending;
-        slot.result           = nullptr;
-        blocked_by_[idx]      = 0;
-        for (size_t i = 0; i < GAP_DEPTH; ++i)
-        {
-            if (i == idx) continue;
-            const GapSlot& other = slots_[i];
-            if (other.status == GapSlot::Status::Empty ||
-                other.status == GapSlot::Status::Committed) continue;
-            if (other.tag_closure_mask.intersects(tag_closure_mask))
-                blocked_by_[idx] |= (uint64_t(1) << i);
-        }
-        return slot;
-    }
-    bool blocked(uint64_t sequence) const
-    {
-        return blocked_by_[sequence % GAP_DEPTH] != 0;
-    }
-    // Before the handler, never after: service() sweeps for Pending, so a slot
-    // still Pending across its own launch is launched again, forever.
-    void mark_running(uint64_t sequence)
-    {
-        slots_[sequence % GAP_DEPTH].status = GapSlot::Status::Running;
-    }
-    // abandon — hand a slot back uncommitted, for DispatchKind::Drop, which has
-    // no completion to order: its handler released its own caller and nothing
-    // downstream reads a result. Clearing the bit from everyone else matters --
-    // the slot was live from acquire() to here, so later arrivals may already
-    // be recorded as blocked by it.
-    void abandon(uint64_t sequence)
-    {
-        size_t idx = sequence % GAP_DEPTH;
-        slots_[idx].status = GapSlot::Status::Empty;
-        blocked_by_[idx]   = 0;
-        const uint64_t my_bit = uint64_t(1) << idx;
-        for (size_t j = 0; j < GAP_DEPTH; ++j) blocked_by_[j] &= ~my_bit;
-    }
-    bool complete(uint64_t sequence, void* result)
-    {
-        size_t   idx  = sequence % GAP_DEPTH;
-        GapSlot& slot = slots_[idx];
-        slot.result = result;
-        slot.status = GapSlot::Status::Complete;
-        return blocked_by_[idx] == 0;
-    }
-    // service — the engine. Two jobs that feed each other: committing a slot
-    // can unblock a PENDING one (which, if synchronous, completes on the spot
-    // and unblocks more) or a COMPLETE one. Hence the fixpoint, where this used
-    // to be a single pass -- a missed pass was a latency blip for an emission;
-    // for a LAUNCH it is work idling with nothing scheduled to notice.
-    //
-    // launch() must move the slot out of Pending before returning (see
-    // mark_running) or the next sweep re-launches it.
-    template<typename LaunchFn, typename EmitFn>
-    void service(LaunchFn&& launch, EmitFn&& emit)
-    {
-        bool progress = true;
-        while (progress)
-        {
-            progress = false;
-            for (size_t i = 0; i < GAP_DEPTH; ++i)
-            {
-                GapSlot& slot = slots_[i];
-                if (blocked_by_[i] != 0) continue;
-                if (slot.status == GapSlot::Status::Pending)
-                {
-                    launch(slot);       // -> Running, Complete, or Empty (Drop)
-                    progress = true;
-                    continue;           // whatever it became, next sweep sees it
-                }
-                if (slot.status != GapSlot::Status::Complete) continue;
-                const uint64_t my_bit = uint64_t(1) << i;
-                for (size_t j = 0; j < GAP_DEPTH; ++j)
-                    if (j != i) blocked_by_[j] &= ~my_bit;
-                slot.status = GapSlot::Status::Committed;
-                emit(slot);             // THE commit: this is what releases the
-                slot.status = GapSlot::Status::Empty;   // blocked caller
-                progress = true;
-            }
-        }
-    }
-};
-
-}
 #include <cstdio>
 #include <vector>
 #include <string>
@@ -278,6 +92,25 @@ struct Rig
     bool empty(uint64_t seq) const
     { return rb.slots_[seq % GAP_DEPTH].status == GapSlot::Status::Empty; }
 };
+
+// Real types for cases 10 and 11, each with the bit ETCS_TAG_DECLARE would give
+// it from its place in a module's tag list. GClock sits in the second word.
+// GStranger has no tag block, so no bit: the type the ordering has never heard of.
+struct GBoard    : virtual public ETCS::Entity { WIRE_TYPE_IDENTITY(GBoard); };
+struct GLobby    : virtual public ETCS::Entity { WIRE_TYPE_IDENTITY(GLobby); };
+struct GClock    : virtual public ETCS::Entity { WIRE_TYPE_IDENTITY(GClock); };
+struct GStranger : virtual public ETCS::Entity { WIRE_TYPE_IDENTITY(GStranger); };
+static void declare_bits()
+{
+    GBoard::TAG_MASK = TagMask::bit(1);
+    GLobby::TAG_MASK = TagMask::bit(2);
+    GClock::TAG_MASK = TagMask::bit(200);
+}
+static bool same(const TagMask& a, const TagMask& b)
+{
+    for (size_t i = 0; i < ETCS::TAG_WORDS; ++i) if (a.w[i] != b.w[i]) return false;
+    return true;
+}
 
 int main()
 {
@@ -399,6 +232,124 @@ int main()
         r.finish(0);
         checkeq(r.ran, {0,1}, "it runs once admitted");
         check(r.empty(1), "then abandons its slot");
+    }
+
+    std::printf("\n-- 10. the default mask is the one the target's type gives\n");
+    {
+        // What EventStream's default mask_for hands the buffer for an event on
+        // an entity (etcs_target_mask). Nothing below writes a mask: each comes
+        // from the type's bit and what the type has taken a reference to.
+        WIRE_CONTEXT();
+        ETCS::MemoryArena& arena = ETCS::MemoryArena::getInstance();
+        declare_bits();
+        GBoard*    board_a  = arena.allocate<GBoard>();
+        GBoard*    board_b  = arena.allocate<GBoard>();
+        GLobby*    lobby    = arena.allocate<GLobby>();
+        GClock*    clock    = arena.allocate<GClock>();
+        GStranger* stranger = arena.allocate<GStranger>();
+        // The lobby takes a typed reference to a board: the two calls
+        // addTagTrampoline makes at the one place such a reference is created.
+        lobby->noteAcquires(GBoard::TAG_MASK);
+        board_a->noteAcquires(lobby->myTagMask());
+
+        {
+            Rig r;
+            r.arrive(0, etcs_target_mask(*board_a), Kind::Async);
+            r.arrive(1, etcs_target_mask(*board_b), Kind::Inline);
+            checkeq(r.ran, {0}, "two entities of one type serialize: the second waits");
+            r.finish(0);
+            checkeq(r.emitted, {0,1}, "and commits behind the first");
+        }
+        {
+            Rig r;
+            r.arrive(0, etcs_target_mask(*board_a), Kind::Async);
+            r.arrive(1, etcs_target_mask(*clock),   Kind::Inline);
+            checkeq(r.ran,     {0,1}, "a type the board never reached runs beside it");
+            checkeq(r.emitted, {1},   "and commits first");
+            r.finish(0);
+        }
+        {
+            Rig r;
+            r.arrive(0, etcs_target_mask(*board_a), Kind::Async);
+            r.arrive(1, etcs_target_mask(*lobby),   Kind::Inline);
+            checkeq(r.ran, {0}, "a type holding a reference to the board waits on it");
+            r.finish(0);
+            checkeq(r.ran, {0,1}, "and runs once the board's event commits");
+        }
+        {
+            Rig r;
+            r.arrive(0, etcs_target_mask(*clock),    Kind::Async);
+            r.arrive(1, etcs_target_mask(*stranger), Kind::Inline);
+            checkeq(r.ran, {0}, "a type with no contract identity waits on everything");
+            r.finish(0);
+            r.arrive(2, etcs_target_mask(*stranger), Kind::Async);
+            r.arrive(3, etcs_target_mask(*clock),    Kind::Inline);
+            checkeq(r.ran, {0,1,2}, "and everything waits on it");
+            r.finish(2);
+        }
+        check(same(etcs_target_mask(*board_a), GBoard::TAG_MASK | GLobby::TAG_MASK),
+              "the board's mask is exactly its bit and the lobby's: nothing wider");
+
+        std::printf("\n-- 11. the emit-site mask narrows to what the work function touched\n");
+        // etcs_emit_mask, asked on the emitting thread inside a work function's
+        // causal scope (CausalScope is what DEFINE_WORK_FUNC opens).
+        static ::std::atomic<uint64_t> edge_w[ETCS::TAG_WORDS]{};
+        static ::std::atomic<bool>     edge_set{false};
+        static ::std::atomic<uint64_t> idle_w[ETCS::TAG_WORDS]{};
+        static ::std::atomic<bool>     idle_set{false};
+        // A second work function, which touches nothing. Run once to settle.
+        { ETCS::CausalScope touched_nothing(idle_w, &idle_set); }
+        TagMask board_narrow;
+        { ETCS::CausalScope again(idle_w, &idle_set); board_narrow = etcs_emit_mask(*board_a); }
+        check(same(board_narrow, GBoard::TAG_MASK),
+              "a function that touched nothing: the board's event carries the board's bit alone");
+        check(same(etcs_emit_mask(*lobby), etcs_target_mask(*lobby)),
+              "outside a work function it is the type's whole closure");
+        {
+            ETCS::CausalScope first(edge_w, &edge_set);
+            check(same(etcs_emit_mask(*lobby), etcs_target_mask(*lobby)),
+                  "a first invocation has seen nothing yet: still the whole closure");
+            ETCS::NoteCausalEdge(GClock::TAG_MASK);   // this function reaches a clock
+        }
+        {
+            ETCS::CausalScope second(edge_w, &edge_set);
+            const TagMask m = etcs_emit_mask(*lobby);
+            check(same(m, GLobby::TAG_MASK | GClock::TAG_MASK),
+                  "settled: the lobby's own bit and the clock it touched");
+            check(!m.intersects(GBoard::TAG_MASK),
+                  "and not the board, which the type reaches but this function does not");
+            check(same(etcs_target_mask(*lobby), GLobby::TAG_MASK | GBoard::TAG_MASK),
+                  "the ordering side's answer ignores the frame on the asking thread");
+            {
+                // A board event ordered by its type's whole closure carries the
+                // lobby's bit (the reference is recorded both ways), so the
+                // lobby's event waits on it however narrow the lobby's own is.
+                Rig r;
+                r.arrive(0, etcs_target_mask(*board_a), Kind::Async);
+                r.arrive(1, m, Kind::Inline);
+                checkeq(r.ran, {0}, "against a board event ordered by its type, it still waits");
+                r.finish(0);
+            }
+            {
+                // Narrow on both sides: the board's event came from a function
+                // that touched nothing, so it carries the board's bit alone.
+                Rig r;
+                r.arrive(0, board_narrow, Kind::Async);
+                r.arrive(1, m, Kind::Inline);
+                checkeq(r.ran, {0,1}, "against a board event that is narrow too, it runs beside it");
+                r.finish(0);
+            }
+        }
+        {
+            ETCS::CausalScope again(idle_w, &idle_set);
+            check(same(etcs_emit_mask(*lobby), GLobby::TAG_MASK),
+                  "a function that touched nothing orders against its own type only");
+            check(same(etcs_emit_mask(*stranger), TagMask::all()),
+                  "no identity fails shut at the emit site too");
+            check(same(etcs_emit_mask(*lobby, GClock::TAG_MASK),
+                       GLobby::TAG_MASK | GClock::TAG_MASK),
+                  "what the caller adds is in it");
+        }
     }
 
     std::printf("\n%s  (%d failure%s)\n",

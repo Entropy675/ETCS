@@ -15,7 +15,7 @@
 # TWO LINES ARE THE WHOLE DIFFERENCE from scene3d.etcs, and neither is a mode:
 # they spawn a Device under the camera and point it at the Instance. There is no
 # third line turning anything on. A camera wants a device by default
-# (ontology/Camera.h), so attaching one IS the switch -- a camera that had the
+# (ontology/View.h), so attaching one IS the switch -- a camera that had the
 # capability and drew on the CPU anyway would just be confusing.
 #
 # WHY A CHILD AND NOT A FLAG. There is always a CPU. Host memory is the floor
@@ -33,7 +33,7 @@
 # AND THE FALLBACK IS FREE. Delete the Device child mid-run and the camera
 # quietly draws on the host again -- the effective mode is the preference AND a
 # device still being there, derived at read time rather than stored, so the two
-# can never disagree (ontology/Camera.h). Nothing to reset, because the host is
+# can never disagree (ontology/View.h). Nothing to reset, because the host is
 # what a camera falls back to rather than something it has to be told to use.
 #
 # WHAT ACTUALLY CHANGES DOWNSTREAM. Nothing above the sink: the view, the

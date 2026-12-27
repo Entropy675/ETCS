@@ -2,17 +2,17 @@
 #define BASE_DRAWABLE_H__
 #include "Drawable.h"
 #include "ViewBase.h"
-#include "Observable.h"
 
 // Carries the lineage: this is where a Drawable becomes a View, and through
-// ViewBase an Orderable. A drawable that could not say where it stands among
+// ViewBase an Observable, an Orderable and a Causal. A drawable that could not say where it stands among
 // its siblings has no answer to "what is on top", which is not optional for
 // something in a picture; ViewBase makes the one Orderable claim in the
 // lineage, so every drawable leaf declares bool operator<(const T&) const,
 // checked at compile time (OrderableBase.h).
 //
 // A concrete drawable owes only its operator<, and registers "Drawable",
-// "View" and "Orderable" interface pointers.
+// "View", "Observable", "Relational", "Orderable" and "Causal" interface
+// pointers. It claims none of those again: ViewBase's note says why.
 //
 // HIDDEN LIVES HERE, stated once on the node, because every other way of
 // being present and not shown makes "is it showing" a second fact that can

@@ -6,18 +6,15 @@
 
 // Gate_ -- a skin: the boundary a crossing passes (CausalBase::Cross asks it).
 //
-// WHAT WAS SWITCHABLE. A separate family once held Start / Stop / IsStarted,
-// "anything that can be turned on, turned off, and asked which it currently
-// is" -- a server, a scheduler, a recording session. That is this skin with
-// no config: Start is Open(""), Stop is Close, IsStarted is IsOpen. Two
-// families with one causal shape meant a leaf could be "started" and "closed"
-// at once, and nothing crossing it could tell which answer counted. A leaf
-// that claimed it now claims Gate and answers the same three verbs here.
+// A SWITCH IS THIS SKIN WITH NO CONFIG. Anything that can be turned on,
+// turned off, and asked which it currently is -- a server, a scheduler, a
+// recording session -- turns on with Open(""), off with Close, and answers
+// IsOpen. One family holds the shape, so a leaf has one answer to "is it on"
+// and whatever crosses it knows which answer counts.
 //
-// WHAT WAS FILTER. A separate family once held Accepts, described as "the
-// predicate on a crossing" that "a gate evaluates". It is the skin judging
-// one crossing, where IsOpen is the skin's standing state, so it lives on the
-// skin. Accepts returns a KEY, not merely a yes/no: `io` arrives holding a
+// ACCEPTS IS THE SKIN JUDGING ONE CROSSING, where IsOpen is the skin's
+// standing state, so it lives on the skin. Accepts returns a KEY, not merely
+// a yes/no: `io` arrives holding a
 // descriptor of the thing trying to cross and leaves holding the equivalence
 // class it belongs to, so two candidates presenting the same invite key
 // resolve to the same receiver without the skin knowing what it routes to.

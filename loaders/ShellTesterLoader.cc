@@ -19,9 +19,10 @@
 //     build is not reporting anything.
 //
 // Now that a shell is an ordinary provider type (ShellProvider), the thing
-// worth testing is the type: a Shell is a Thread, which is the only kind of
-// entity that can produce another control thread, and the jobs it starts are
-// its CHILDREN rather than rows in a registry beside it.
+// worth testing is the type, and the line between it and core: a Shell is a
+// skin that closes one way and the anchor a script is run on, while the
+// control thread itself -- its signals, the jobs it detaches, their joining --
+// is the executor's (core/CommandExecutor.h), whatever the script is rooted on.
 //
 // The second of those complaints is now structurally impossible rather than
 // merely avoided: ShellREPL.h is gone, -DETCS_REPL_SHELL no longer selects any
@@ -38,9 +39,8 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <string>
-#include <chrono>
-#include <thread>
 #include <vector>
 
 static int g_pass = 0;
@@ -56,6 +56,53 @@ static bool has_iface(ETCS::Entity* e, const char* family)
 {
     return e && e->getInterfacePointer(ETCS::Buffer(family)) != nullptr;
 }
+
+// The shell's skin, reached by family name with no knowledge of the type.
+static Gate_* gate_of(ETCS::Entity* e)
+{
+    void* p = e ? e->getInterfacePointer(ETCS::Buffer("Gate")) : nullptr;
+    return static_cast<Gate_*>(p);
+}
+
+static std::vector<std::pair<ETCS::Buffer, ETCS::RID>> children_of(ETCS::Entity* e)
+{
+    std::vector<std::pair<ETCS::Buffer, ETCS::RID>> kids;
+    if (e) e->getTypedChildren(kids);
+    return kids;
+}
+
+/*
+ * A CLOSURE'S OUTER EDGE, held the way anything that runs a script and means
+ * to outlive it holds one: three flags and the context that names them, marked
+ * closure_root, parented to the process root.
+ *
+ * NEVER FREED, and that is the rule under test as much as a convenience. A job
+ * a script detaches parents its chain to this context's ADDRESS
+ * (DetachedRegistry::create) and can run on after the script has returned, so
+ * the context and its flags have to outlive every member
+ * (SignalContext::closure_root). A tester that kept one on a block's stack
+ * would be the bug it is here to rule out.
+ */
+struct Closure
+{
+    ETCS::SignalFlag    interrupt{0};
+    ETCS::SignalFlag    terminate{0};
+    ETCS::SignalFlag    user1{0};
+    ETCS::SignalContext sig;
+
+    explicit Closure(const char* tag)
+    {
+        sig.tag          = ETCS::Buffer(tag);
+        sig.interrupt    = &interrupt;
+        sig.terminate    = &terminate;
+        sig.user1        = &user1;
+        sig.closure_root = true;
+        sig.setParent(&ETCS::RootSignalContext());
+    }
+    Closure(const Closure&)            = delete;
+    Closure& operator=(const Closure&) = delete;
+};
+static Closure& closure(const char* tag) { return *new Closure(tag); }
 
 // A script the shell can actually run to completion, written beside the binary
 // so the shell resolves it the way a session would.
@@ -77,52 +124,42 @@ int main()
     if (!sh) { std::cerr << "cannot spawn ShellProvider:Shell\n"; return 1; }
     sh->call("Shell.Create", "", ctx);
 
-    // -- 1. A shell is an actor, and says so through the families ----------
+    // -- 1. What a shell says of itself through the families ----------------
     //
-    // Thread is the claim that matters: it is what makes this the only kind of
-    // entity that can produce another control thread. Threaded comes with it
-    // cumulatively (ThreadBase composes ThreadedBase), which is why a leaf
-    // cannot hold one without the other.
-    check(has_iface(sh, "Thread"),    "Shell registers Thread");
-    check(has_iface(sh, "Threaded"),  "Shell registers Threaded (inherited lineage)");
-    check(has_iface(sh, "Deletable"), "Shell registers Deletable");
+    // A skin and a lifecycle, and nothing about threads: a control thread is a
+    // script's execution, which is core's, so no family stands for it and the
+    // shell claims none.
+    check(has_iface(sh, "Gate"),      "Shell registers Gate");
     check(has_iface(sh, "Lifecycle"), "Shell registers Lifecycle");
+    check(!has_iface(sh, "Thread"),   "and no Thread: there is no such family to claim");
 
-    // Reached the way core reaches it: by family name, as a wire pointer, with
-    // no knowledge of LinuxShell at all. This is exactly the hop CommandExecutor
-    // will take when its detach path stops keeping its own registry.
-    ETCS::IWireThread* wire = static_cast<ETCS::IWireThread*>(
-        sh->getInterfacePointer(ETCS::Buffer("Threaded")));
-    check(wire != nullptr, "and the Threaded wire is reachable without naming the type");
+    Gate_* skin = gate_of(sh);
+    check(skin != nullptr, "the skin is reachable without naming the type");
+    check(skin && skin->IsOpen(), "and it is open from the start");
 
-    // -- 2. Detached jobs are CHILDREN, not rows in a registry --------------
+    // -- 2. Shell.Detach makes CHILD shells, and starts nothing --------------
     {
-        const uint64_t a = wire ? wire->Detach(ETCS::Buffer("a.etcs")) : 0;
-        const uint64_t b = wire ? wire->Detach(ETCS::Buffer("b.etcs")) : 0;
-        check(a != 0 && b != 0 && a != b, "detaching through the wire yields distinct children");
+        sh->call("Shell.Detach", "a.etcs", ctx);
+        sh->call("Shell.Detach", "b.etcs", ctx);
 
-        std::vector<std::pair<ETCS::Buffer, ETCS::RID>> kids;
-        sh->getTypedChildren(kids);
-        check(kids.size() == 2,
-              "\"which jobs did this shell start\" is the child list, with nothing beside it");
+        const auto kids = children_of(sh);
+        check(kids.size() == 2 && kids[0].second != kids[1].second,
+              "two Detach verbs yield two distinct children");
 
-        // The child is a Shell too, because a detached script IS a control
-        // thread -- there is no separate executor kind.
         ETCS::Entity* child = kids.empty() ? nullptr
                             : sh->getTypedChild(kids[0].first, kids[0].second);
-        check(has_iface(child, "Thread"), "a detached job is itself a Thread");
+        check(child && child->getSourceTag().toString() == "Shell",
+              "and a child is a Shell too");
+        check(ETCS::DetachedRegistry::getInstance().list().empty(),
+              "the verb started no control thread: the executor's registry is empty");
     }
 
-    // -- 3. The closure travels to children, by value -----------------------
+    // -- 3. Bindings travel to children, by value ----------------------------
     {
         const char* q = "SELECT 1";
         sh->call("Shell.Bind", (std::string("query ") + q).c_str(), ctx);
-
-        const uint64_t kid = wire ? wire->Detach(ETCS::Buffer("uses_query.etcs")) : 0;
-        check(kid != 0, "a shell with a closure can still detach");
-
-        ETCS::Held<Thread_> child = ETCS::resolve_held<Thread_>("Thread", kid);
-        check(static_cast<bool>(child), "the child resolves in the Thread family");
+        sh->call("Shell.Detach", "uses_query.etcs", ctx);
+        check(children_of(sh).size() == 3, "a shell with bindings still makes a child");
     }
 
     // -- 4. Running a script anchors it on the SHELL ------------------------
@@ -138,37 +175,25 @@ int main()
         sh->call("Shell.Run", path.c_str(), ctx);
         check(true, "Shell.Run returns rather than hanging on a script that exits");
         std::remove(path.c_str());
-
-        ETCS::Buffer script;
-        void* tp = sh->getInterfacePointer(ETCS::Buffer("Thread"));
-        if (tp) script = static_cast<Thread_*>(tp)->Script();
-        check(std::string(script.c_str()) == path,
-              "and the shell reports the script it ran as its own work");
     }
 
-    // -- 4b. A `detach` in a script becomes a CHILD of the running Thread ----
+    // -- 4b. A `detach` in a script is the EXECUTOR'S, whatever it is rooted on
     //
-    // The CmdDetach path. Core cannot allocate a Thread (ontology depends on
-    // core, never the reverse), so it asks through IWireThread::Detach and the
-    // leaf makes one of itself. Observably: the job lands in the running
-    // thread's child list instead of a registry beside the entity graph.
+    // One path. A script rooted on a shell detaches exactly as one rooted on a
+    // bare Root does: the job is a row of the registry with its own signals
+    // and its own Root, and nothing is asked of the entity the launching
+    // script stands on. Observably: the registry lists the job, and the shell
+    // gained no child for it.
     //
-    // DRIVEN FROM HERE RATHER THAN THROUGH Shell.Run, and the reason is worth
-    // recording. execute_command's spawn/run/detach arms are all inside
-    // #ifdef ETCS_LOADER, so they are compiled OUT of a module build -- a
-    // script executed inside ShellProvider.so parses and walks fine and then
-    // detaches nothing at all. This tester IS a loader, so calling
-    // run_root_script here exercises the arm that actually exists. Until the
-    // gating question is settled, that is the honest place to test it from.
+    // DRIVEN FROM HERE RATHER THAN THROUGH Shell.Run: this tester is a loader,
+    // so run_root_script here exercises the loader's own arms.
     {
         ETCS::Entity* runner = ETCS::spawn_entity("ShellProvider", "Shell", env, loader);
         check(runner != nullptr, "a shell to run the script under");
         if (runner)
         {
             runner->call("Shell.Create", "", ctx);
-
-            std::vector<std::pair<ETCS::Buffer, ETCS::RID>> before;
-            runner->getTypedChildren(before);
+            const size_t before = children_of(runner).size();
 
             check(write_script("shelltest_child.etcs", "#!/usr/bin/env etcs\n\nexit\n"),
                   "a script for the detached job exists");
@@ -176,20 +201,23 @@ int main()
                                "#!/usr/bin/env etcs\n\ndetach shelltest_child.etcs\nexit\n"),
                   "and a parent script that detaches it");
 
-            // Rooted on the SHELL, which is what gives CmdDetach a Thread half
-            // to ask. A bare Root has none, which is the transitional fallback.
-            ETCS::SignalContext sig{};
-            void* tw = runner->getInterfacePointer(ETCS::Buffer("Threaded"));
-            if (tw) sig = static_cast<ETCS::IWireThread*>(tw)->Signals();
-
-            ETCS::ExecutionContext rctx(runner, &sig);
+            Closure& c = closure("st_4b");
+            ETCS::ExecutionContext rctx(runner, &c.sig);
             rctx.is_root = true;
             ETCS::run_root_script("shelltest_parent.etcs", rctx);
 
-            std::vector<std::pair<ETCS::Buffer, ETCS::RID>> after;
-            runner->getTypedChildren(after);
-            check(after.size() > before.size(),
-                  "a detach in the script became a CHILD of the thread that ran it");
+            ETCS::DetachedRegistry& reg = ETCS::DetachedRegistry::getInstance();
+            // Woken by the member's own end; no deadline and no poll.
+            reg.await_main_members();
+
+            bool listed = false;
+            for (const auto& row : reg.list())
+                if (row.second == "shelltest_child.etcs") listed = true;
+            check(listed, "the detached job is a row of the executor's registry");
+            check(children_of(runner).size() == before,
+                  "and the shell it was launched under gained no child for it");
+            reg.join_main_members();
+            check(reg.list().empty(), "a joined member leaves the registry");
 
             std::remove("shelltest_parent.etcs");
             std::remove("shelltest_child.etcs");
@@ -197,91 +225,86 @@ int main()
         }
     }
 
-    // -- 4c. Signal chains GROUP BY OWNERSHIP -------------------------------
+    // -- 4c. Signal chains GROUP BY CLOSURE ----------------------------------
     //
-    // A child's chain has to pass through the shell that made it, so a shell
-    // whose own closure ends takes its children with it. walk() reads BOTH
-    // edges (core/SignalContext.h):
+    // A member's chain passes through the closure it was detached inside, so a
+    // closure that ends takes its members with it and nobody else's. The edge
+    // is `up`, set once at create to the nearest closure root on the detach
+    // site's chain (DetachedRegistry::create) -- never to the detach site's
+    // own context, which may be a frame that has returned.
     //
-    //   provider  the OWNERSHIP chain -- addTagTrampoline points a child's
-    //             ctx_ at its parent's, and reparentChildrenTo keeps it right
-    //             when ownership moves. This is what does the grouping.
-    //   up        the CALL chain -- pinned to the process root, so a raise
-    //             from the entry point reaches every job, and so nothing
-    //             points at a launching frame that has already returned.
-    //
-    // Each level still holds its OWN local flags, so a targeted stop lands on
-    // one job without touching the rest. That is the whole point of local-most
-    // authority: without it a raise is a silent no-op, not a wider stop.
+    // Each member still holds its OWN local flags, so a targeted stop lands on
+    // one job without touching the rest.
     {
-        ETCS::Entity* boss = ETCS::spawn_entity("ShellProvider", "Shell", env, loader);
-        check(boss != nullptr, "a parent shell");
-        ETCS::Entity* other = ETCS::spawn_entity("ShellProvider", "Shell", env, loader);
-        check(other != nullptr, "and an unrelated one");
+        ETCS::DetachedRegistry& reg = ETCS::DetachedRegistry::getInstance();
+        Closure& a = closure("st_4c_a");
+        Closure& b = closure("st_4c_b");
 
-        if (boss && other)
+        ETCS::DetachedExecutor* ja = reg.create("grouped.etcs", &a.sig);
+        ETCS::DetachedExecutor* jb = reg.create("other.etcs",   &b.sig);
+
+        check(!ja->local_sig.isTerminated() && !jb->local_sig.isTerminated(),
+              "nothing is terminated to begin with");
+
+        a.terminate = 1;
+        check(ja->local_sig.isTerminated(),
+              "a closure's own stop reaches its member -- the chain passes THROUGH it");
+        check(!jb->local_sig.isTerminated(),
+              "...and stops there: another closure's member is untouched");
+        a.terminate.store(0);
+
+        ja->local_terminate = 1;
+        check(!a.sig.isTerminated(),
+              "a member's targeted stop does NOT climb back into its closure");
+        ja->local_terminate.store(0);
+
+        // A detach issued from inside a `run`: the run's scope is a stack
+        // frame, so the member parents past it, to the closure.
         {
-            boss->call("Shell.Create", "", ctx);
-            other->call("Shell.Create", "", ctx);
-
-            ETCS::IWireThread* bw = static_cast<ETCS::IWireThread*>(
-                boss->getInterfacePointer(ETCS::Buffer("Threaded")));
-            ETCS::IWireThread* ow = static_cast<ETCS::IWireThread*>(
-                other->getInterfacePointer(ETCS::Buffer("Threaded")));
-
-            const uint64_t kid = bw ? bw->Detach(ETCS::Buffer("grouped.etcs")) : 0;
-            ETCS::Entity* child = kid ? ETCS::resolve_entity_anywhere(kid) : nullptr;
-            check(child != nullptr, "with a detached child of its own");
-
-            ETCS::IWireThread* cw = child ? static_cast<ETCS::IWireThread*>(
-                child->getInterfacePointer(ETCS::Buffer("Threaded"))) : nullptr;
-
-            if (bw && ow && cw)
-            {
-                ETCS::SignalContext bs = bw->Signals();
-                ETCS::SignalContext cs = cw->Signals();
-                ETCS::SignalContext os = ow->Signals();
-
-                check(!cs.isTerminated(), "nothing is terminated to begin with");
-
-                // Raise the PARENT's own local authority.
-                *bs.terminate = 1;
-
-                check(cs.isTerminated(),
-                      "a shell's own stop reaches its child -- the chain passes THROUGH it");
-                check(!os.isTerminated(),
-                      "...and stops there: an unrelated shell is untouched, so it groups "
-                      "lifetimes rather than flattening them");
-
-                *bs.terminate = 0;
-
-                // And the reverse: a child's own stop is its own.
-                ETCS::SignalContext cs2 = cw->Signals();
-                *cs2.terminate = 1;
-                ETCS::SignalContext bs2 = bw->Signals();
-                check(!bs2.isTerminated(),
-                      "a child's targeted stop does NOT climb back into its parent");
-                *cs2.terminate = 0;
-            }
-
-            boss->call("Shell.Delete", "", ctx);
-            other->call("Shell.Delete", "", ctx);
+            ETCS::RunSignalScope run_scope("st_4c_run.etcs", &a.sig);
+            ETCS::DetachedExecutor* jn = reg.create("nested.etcs", &run_scope.local_sig);
+            check(jn->local_sig.up == &a.sig,
+                  "a member detached inside a run parents to the closure, not to the run's frame");
+            reg.finish(jn);
         }
-    }
 
-    // NOTE: the signal-bit lifetime test lives in DrawableOntologyTesterLoader
-    // (case 26), not here. It was written here first and PASSED ON BOTH the
-    // broken and fixed versions, because a module spawn never recycles a
-    // reclaimed shell -- so it demonstrated nothing. The direct-arena path does
-    // recycle, which is where the aliasing is actually observable and where the
-    // test now asserts that the shell WAS reused before claiming anything.
+        /*
+         * A MEMBER IS TOLD BY ITS OWN FLAG, AND NOTHING CAN REFUSE.
+         *
+         * interrupt_members is what a closure winding up calls on the members
+         * that descend from it. `creator` is that edge, taken from the
+         * detaching thread at create, so this stands where a detached thread
+         * stands for the length of one create.
+         */
+        {
+            ETCS::tl_detached_self = ja;
+            ETCS::DetachedExecutor* kid = reg.create("member.etcs", &ja->local_sig);
+            ETCS::tl_detached_self = nullptr;
+
+            check(kid->creator == ja, "a job records the thread that detached it");
+            check(reg.interrupt_members(ja) == 1,
+                  "winding up a closure tells exactly the members that descend from it");
+            check(kid->local_sig.isInterrupted(),
+                  "the member reads the raise on its own flag");
+            check(!ja->local_sig.isInterrupted() && !jb->local_sig.isInterrupted(),
+                  "its creator and an unrelated job do not");
+
+            reg.finish(kid);
+            reg.join_members(ja);
+        }
+
+        reg.finish(ja);
+        reg.finish(jb);
+        reg.join_main_members();
+        check(reg.list().empty(), "and every row made here is gone again");
+    }
 
     /*
      * -- 4d. ENDING a closure, which is the half that did not exist ----------
      *
-     * A Thread's context is a closure boundary (SignalContext::closure_root),
-     * so a raise from inside a script a shell is running stops at the shell
-     * rather than reaching g_sig_int. That settles who HEARS it. What ending a
+     * A context marked closure_root is a closure boundary, so a raise from
+     * inside a script run under one stops there rather than reaching
+     * g_sig_int. That settles who HEARS it. What ending a
      * closure actually DOES had no implementation at all: a signalled script
      * had its detached members wound up and its entities left standing, which
      * is why closing the window on scene3d.etcs left the whole scene graph
@@ -307,9 +330,9 @@ int main()
 
             // A child of the member, so the sweep has something to reach that
             // the owned set never names.
-            ETCS::IWireThread* mw = static_cast<ETCS::IWireThread*>(
-                member->getInterfacePointer(ETCS::Buffer("Threaded")));
-            const ETCS::RID kid = mw ? mw->Detach(ETCS::Buffer("st_swept.etcs")) : 0;
+            member->call("Shell.Detach", "st_swept.etcs", ctx);
+            const auto mkids = children_of(member);
+            const ETCS::RID kid = mkids.empty() ? 0 : mkids[0].second;
             check(kid != 0 && ETCS::resolve_entity_anywhere(kid) != nullptr,
                   "the member has a child of its own");
 
@@ -317,11 +340,8 @@ int main()
             const ETCS::RID mem_rid  = member->getRID();
             const ETCS::RID by_rid   = bystander->getRID();
 
-            ETCS::SignalContext hsig{};
-            void* hw = host->getInterfacePointer(ETCS::Buffer("Threaded"));
-            if (hw) hsig = static_cast<ETCS::IWireThread*>(hw)->Signals();
-
-            ETCS::ExecutionContext hctx(host, &hsig);
+            Closure& hc = closure("st_4d");
+            ETCS::ExecutionContext hctx(host, &hc.sig);
             hctx.is_root = true;
             hctx.own(host_rid);   // exactly as a `root` binding would put it there
             hctx.own(mem_rid);
@@ -363,7 +383,7 @@ int main()
      * #ifdef ETCS_LOADER, so a script run inside ShellProvider.so spawns
      * nothing and there would be no closure to end. The shell-side half of
      * this -- clearing the flags so the next Run starts clean -- is
-     * LinuxShell::RunScript, and is exercised by running a real session.
+     * Shell::RunScript, and is exercised by running a real session.
      */
     {
         const char* body = "#!/usr/bin/env etcs\n\n"
@@ -384,11 +404,8 @@ int main()
                 quiet->call("Shell.Create", "", ctx);
                 ETCS::GlobalNames::getInstance().clear();
 
-                ETCS::SignalContext qsig{};
-                void* qw = quiet->getInterfacePointer(ETCS::Buffer("Threaded"));
-                if (qw) qsig = static_cast<ETCS::IWireThread*>(qw)->Signals();
-
-                ETCS::ExecutionContext qctx(quiet, &qsig);
+                Closure& qc = closure("st_4d2_quiet");
+                ETCS::ExecutionContext qctx(quiet, &qc.sig);
                 qctx.is_root = true;
 
                 ETCS::ExecuteStatus st = ETCS::ExecuteStatus::Ok;
@@ -411,8 +428,8 @@ int main()
             }
         }
 
-        // Signalled: the shell's OWN interrupt, which is what a window closing
-        // inside its closure now raises.
+        // Signalled: the closure's OWN interrupt, which is what a window
+        // closing inside it raises.
         {
             ETCS::Entity* runner = ETCS::spawn_entity("ShellProvider", "Shell", env, loader);
             check(runner != nullptr, "a shell for the signalled run");
@@ -421,15 +438,8 @@ int main()
                 runner->call("Shell.Create", "", ctx);
                 ETCS::GlobalNames::getInstance().clear();
 
-                ETCS::IWireThread* rw = static_cast<ETCS::IWireThread*>(
-                    runner->getInterfacePointer(ETCS::Buffer("Threaded")));
-                ETCS::SignalContext rsig = rw ? rw->Signals() : ETCS::SignalContext{};
-
-                if (!rsig.interrupt)
-                {
-                    check(false, "a Shell carries its own interrupt authority");
-                }
-                else
+                Closure& rc = closure("st_4d2_signalled");
+                ETCS::SignalContext& rsig = rc.sig;
                 {
                     check(!ETCS::SignalContext::raised(&g_sig_int),
                           "the process interrupt is clear before the run");
@@ -459,10 +469,9 @@ int main()
                     check(ETCS::resolve_entity_anywhere(runner->getRID()) != nullptr,
                           "THE SHELL IS STILL UP: the raise ended the script's closure, "
                           "not the thing that ran it");
-                    ETCS::IWireThread* rw2 = static_cast<ETCS::IWireThread*>(
-                        runner->getInterfacePointer(ETCS::Buffer("Threaded")));
-                    check(rw2 && !rw2->Halted(),
-                          "...and un-halted, so it can be handed the next script");
+                    Gate_* rg = gate_of(runner);
+                    check(rg && rg->IsOpen(),
+                          "...and its skin still open, so it can be handed the next script");
                     check(!ETCS::SignalContext::raised(&g_sig_int),
                           "and the process interrupt was never touched -- the boundary "
                           "held for the whole round trip");
@@ -498,12 +507,8 @@ int main()
                 again->call("Shell.Create", "", ctx);
                 ETCS::GlobalNames::getInstance().clear();
 
-                ETCS::IWireThread* aw = static_cast<ETCS::IWireThread*>(
-                    again->getInterfacePointer(ETCS::Buffer("Threaded")));
-                ETCS::SignalContext asig = aw ? aw->Signals() : ETCS::SignalContext{};
-
-                if (!asig.interrupt) { check(false, "the shell carries its own interrupt"); }
-                else
+                Closure& ac = closure("st_4d2_again");
+                ETCS::SignalContext& asig = ac.sig;
                 {
                     /*
                      * 1. THE RUN THAT IS SIGNALLED, and it has to be this way
@@ -534,8 +539,8 @@ int main()
                           "and the run swept it on the way out -- unwound by the "
                           "closure ending, not by anything here");
 
-                    // 2. The shell clears its own flag, which is the whole of
-                    //    what LinuxShell::RunScript does for itself.
+                    // 2. The flag is cleared, which is the whole of what
+                    //    Shell::RunScript does for itself.
                     asig.interrupt->store(0, std::memory_order_release);
 
                     /*
@@ -566,10 +571,9 @@ int main()
                     check(second_b && ETCS::resolve_entity_anywhere(second_b->rid),
                           "and the line the signalled run never reached ran this time");
 
-                    ETCS::IWireThread* aw2 = static_cast<ETCS::IWireThread*>(
-                        again->getInterfacePointer(ETCS::Buffer("Threaded")));
-                    check(aw2 && !aw2->Halted(),
-                          "and the shell went through all of it un-halted");
+                    Gate_* ag = gate_of(again);
+                    check(ag && ag->IsOpen(),
+                          "and the shell went through all of it with its skin open");
                 }
                 again->call("Shell.Delete", "", ctx);
             }
@@ -579,13 +583,13 @@ int main()
         ETCS::GlobalNames::getInstance().clear();
     }
 
-    // -- 4e. The detach topology of a script IS the Shell's child tree -------
+    // -- 4e. The detach topology of a script IS the registry's creator tree --
     //
     // The structural claim, tested as structure rather than as a count. A
-    // script that detaches two jobs, one of which detaches a third, should
-    // produce exactly that shape under the shell that ran it -- because each
-    // detached job is a Thread entity whose own detaches become ITS children.
-    // No registry is consulted anywhere; the tree is the record.
+    // script that detaches two jobs, one of which detaches a third, leaves
+    // exactly that shape in the registry: each job records the thread that
+    // detached it (DetachedExecutor::creator), and a job detached by the main
+    // script has none. The shell the script ran on is not part of the record.
     {
         ETCS::Entity* top = ETCS::spawn_entity("ShellProvider", "Shell", env, loader);
         check(top != nullptr, "a shell to run a nested topology");
@@ -599,61 +603,43 @@ int main()
                                                  "detach st_mid.etcs\ndetach st_leaf.etcs\nexit\n"),
                   "a three-level detach topology on disk");
 
-            ETCS::SignalContext sig{};
-            void* tw = top->getInterfacePointer(ETCS::Buffer("Threaded"));
-            if (tw) sig = static_cast<ETCS::IWireThread*>(tw)->Signals();
-
-            ETCS::ExecutionContext tctx(top, &sig);
+            Closure& tc = closure("st_4e");
+            ETCS::ExecutionContext tctx(top, &tc.sig);
             tctx.is_root = true;
             ETCS::run_root_script("st_top.etcs", tctx);
 
             /*
-             * Wait by POLLING THE SHAPE, not by draining.
-             *
-             * shutdown_detached_executors() sets g_sig_term globally and joins
-             * every job -- correct at exit, poisonous in the middle of a run:
-             * it terminates the world for every test after this one, and the
-             * final drain then joins an already-joined set. That is exactly how
-             * this file started hanging intermittently, on a different test
-             * each time depending on ordering.
+             * Wait on the members' own ends, not on a clock and not by
+             * draining. shutdown_detached_executors() sets g_sig_term globally
+             * -- correct at exit, poisonous in the middle of a run. A job that
+             * detaches does so before it finishes, so by the time every main
+             * member has finished the whole tree has been created.
              */
-            std::vector<std::pair<ETCS::Buffer, ETCS::RID>> kids;
-            for (int i = 0; i < 200; ++i)      // <= 2s, then assert what is there
-            {
-                kids.clear();
-                top->getTypedChildren(kids);
-                if (kids.size() == 2)
-                {
-                    int gk_total = 0;
-                    for (const auto& k : kids)
-                    {
-                        ETCS::Entity* c = top->getTypedChild(k.first, k.second);
-                        if (!c) continue;
-                        std::vector<std::pair<ETCS::Buffer, ETCS::RID>> gk;
-                        c->getTypedChildren(gk);
-                        gk_total += static_cast<int>(gk.size());
-                    }
-                    if (gk_total >= 1) break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            check(kids.size() == 2,
-                  "the top script's two detaches are the shell's two children");
+            ETCS::DetachedRegistry& reg = ETCS::DetachedRegistry::getInstance();
+            reg.await_main_members();
 
-            // One of those children detached in turn, so exactly one grandchild
-            // subtree exists -- the nesting, not just the count.
-            int with_children = 0, total_grandkids = 0;
-            for (const auto& k : kids)
+            int mids = 0, leaves_of_main = 0, leaves_of_mid = 0, others = 0;
             {
-                ETCS::Entity* c = top->getTypedChild(k.first, k.second);
-                if (!c) continue;
-                std::vector<std::pair<ETCS::Buffer, ETCS::RID>> gk;
-                c->getTypedChildren(gk);
-                if (!gk.empty()) ++with_children;
-                total_grandkids += static_cast<int>(gk.size());
+                std::lock_guard<std::mutex> lock(reg.mutex_);
+                const ETCS::DetachedExecutor* mid = nullptr;
+                for (const auto& e : reg.executors_)
+                    if (e->script == "st_mid.etcs" && !e->creator) { mid = e.get(); ++mids; }
+                for (const auto& e : reg.executors_)
+                {
+                    if (e->script == "st_mid.etcs") continue;
+                    if (e->script != "st_leaf.etcs") { ++others; continue; }
+                    if (!e->creator)            ++leaves_of_main;
+                    else if (e->creator == mid) ++leaves_of_mid;
+                    else                        ++others;
+                }
             }
-            check(with_children == 1 && total_grandkids == 1,
-                  "and the one that detached again has exactly one child of its own");
+            check(mids == 1 && leaves_of_main == 1,
+                  "the top script's two detaches are two rows with no creator");
+            check(leaves_of_mid == 1 && others == 0,
+                  "and the one that detached again is the creator of exactly one row");
+            check(children_of(top).empty(),
+                  "none of it is a child of the shell the script ran on");
+            reg.join_main_members();
 
             std::remove("st_top.etcs");
             std::remove("st_mid.etcs");
@@ -762,38 +748,56 @@ int main()
 
     // -- 5. A halted shell stops accepting work -----------------------------
     //
-    // Cooperative, per ontology/Threaded.h: the flag is the whole request. What
-    // matters here is that Detach honours it, so a shell in teardown cannot
-    // spawn a job into an arena that is being reclaimed.
+    // The skin closes one way. Halt is the Gate's Close, the latch is the
+    // whole request, and what matters here is that the shell honours it: one
+    // in teardown makes no child into an arena that is being reclaimed.
     {
         ETCS::Entity* dying = ETCS::spawn_entity("ShellProvider", "Shell", env, loader);
         check(dying != nullptr, "a second shell spawns independently");
         if (dying)
         {
             dying->call("Shell.Create", "", ctx);
-            ETCS::IWireThread* dw = static_cast<ETCS::IWireThread*>(
-                dying->getInterfacePointer(ETCS::Buffer("Threaded")));
+            Gate_* dg = gate_of(dying);
 
-            check(dw && dw->Detach(ETCS::Buffer("before.etcs")) != 0,
-                  "it detaches while running");
-            check(dw && dw->Halt(),  "the first Halt places the request");
-            check(dw && dw->Halted(), "and a body polling it would see it");
-            check(dw && dw->Detach(ETCS::Buffer("after.etcs")) == 0,
-                  "a halted shell refuses to detach -- 0, not a silent no-op");
+            dying->call("Shell.Detach", "before.etcs", ctx);
+            check(children_of(dying).size() == 1, "it makes a child while open");
+
+            dying->call("Shell.Halt", "", ctx);
+            check(dg && !dg->IsOpen(), "Halt closes the skin");
+            check(dying->hasTag(ETCS::Buffer("halted")),
+                  "and the request is a flag on the state surface");
+            check(dg && !dg->Open(ETCS::Buffer("")),
+                  "a halted skin does not open again");
+
+            dying->call("Shell.Detach", "after.etcs", ctx);
+            check(children_of(dying).size() == 1,
+                  "a halted shell refuses to make a child");
 
             dying->call("Shell.Delete", "", ctx);
+        }
+
+        // And from the other side: closing the skin by family IS the halt.
+        ETCS::Entity* closed = ETCS::spawn_entity("ShellProvider", "Shell", env, loader);
+        if (closed)
+        {
+            closed->call("Shell.Create", "", ctx);
+            Gate_* cg = gate_of(closed);
+            check(cg && cg->Close() && !cg->IsOpen(), "Gate's Close is the same one-way halt");
+            closed->call("Shell.Detach", "after_close.etcs", ctx);
+            check(children_of(closed).empty(), "and the shell honours it the same way");
+            closed->call("Shell.Delete", "", ctx);
         }
     }
 
     // -- 6. Report is a read, not a mutation --------------------------------
     sh->call("Shell.Report", "", ctx);
-    check(has_iface(sh, "Thread"), "the shell is intact after reporting");
+    check(has_iface(sh, "Gate"), "the shell is intact after reporting");
 
     /*
      * -- The console is a process resource, claimed by ONE shell -------------
      *
-     * A Shell is an ordinary entity of which there can be many -- every
-     * detached script is one -- and there is exactly one stdin. So the console
+     * A Shell is an ordinary entity of which there can be many, and there is
+     * exactly one stdin. So the console
      * is claimed by RID, and a shell that was never handed it cannot take it
      * by asking. Not a security boundary; the same kind of statement Pixels_
      * makes about owning its buffer.

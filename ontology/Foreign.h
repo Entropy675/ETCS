@@ -44,11 +44,10 @@
 // SECRETS ARE FILLED AT THE EDGE. A question names a secret; the leaf
 // resolves it after the trace has seen the line, writes it only onto
 // the far wire, and redacts it in its own logs.
-// WHAT WAS DATABASE. A separate family once held CreateConnection,
-// CloseConnection, ExecuteRaw, InitializeSchema and a bound-statement
-// surface (Prepare/Bind/Step/Column/Finalize). A database is a stranger
-// that remembers: an engine that does not speak ETCS, spoken to in its
-// own language, behind a skin. So a database TYPE claims Foreign and Gate:
+//
+// A DATABASE IS A STRANGER THAT REMEMBERS: an engine that does not speak
+// ETCS, spoken to in its own language, behind a skin. So a database TYPE
+// claims Foreign and Gate:
 // a connection is its skin (Open with the connection string, Close),
 // a statement is an Exchange, and Speaks is its language. The bound
 // statement is one engine's spelling of SQL, so it is the type's; bulk

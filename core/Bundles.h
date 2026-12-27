@@ -18,8 +18,8 @@
 #include "MemoryArena.h"
 // Every path here goes through ETCS_API.h first (it includes Bundles.h;
 // Entity.h and EventNode.h reach it ahead of this). Asserted rather than
-// assumed, and deliberately given no fallback -- a second definition quietly
-// disagreeing with the real one is the failure this epoch exists to remove.
+// assumed, and deliberately given no fallback -- a fallback is a second
+// definition that can quietly disagree with the real one.
 #ifndef ETCS_MAX_MODULE_TAGS
 #  error "Bundles.h needs ETCS_API.h first -- ETCS_MAX_MODULE_TAGS is undefined."
 #endif
@@ -106,9 +106,9 @@ static_assert(::std::is_trivially_copyable_v<TagMask>,
 #else
 #define ETCS_DL_PREFIX ""
 #endif
-// <cxxabi.h> at FILE scope [2026-12-04]: included inside namespace ETCS it opened ETCS::std wherever
-// the standard library had not already pulled it in [libc++, the Android NDK], and every plain std:: in
-// ETCS then resolved to that empty namespace. libstdc++ always had it included earlier, which hid this.
+// <cxxabi.h> at FILE scope: included inside namespace ETCS it opens ETCS::std wherever
+// the standard library has not already pulled it in [libc++, the Android NDK], and every plain std:: in
+// ETCS then resolves to that empty namespace. libstdc++ always has it included earlier, which hides this.
 #if defined(__GNUC__) && !defined(__EMSCRIPTEN__)
 #include <cxxabi.h>
 #endif
@@ -251,20 +251,15 @@ inline bool compareManifests(Manifest& ours, Manifest* theirs, const ::std::stri
         ::std::string key(key_c);
         ::std::string their_hash(their_hash_c);
         /*
-     * CORE COUNTS AS A CONTRACT, and leaving it out was the hole.
+     * CORE COUNTS AS A CONTRACT, and leaving it out is a hole.
      *
      * ONTOLOGY and HEADER are contracts because they define DISPATCH SHAPES.
-     * Core was treated as informational on the reasoning that it is
-     * implementation -- the wrong distinction, because core is where the types
+     * Treating core as informational on the reasoning that it is
+     * implementation is the wrong distinction, because core is where the types
      * that CROSS THE DSO BOUNDARY live. A layout disagreement is the same
      * failure one level down and presents worse: a wrong vtable slot usually
      * crashes, a wrong function-pointer slot in a plain struct quietly does
      * something else.
-     *
-     * Found exactly that way. Adding a slot to RIDListHandle and rebuilding
-     * only the loader left every module calling through the old layout.
-     * Nothing crashed; the renderer presented zero frames, the window stayed
-     * blank, and the handshake printed CORE:RIDList.h as [ OK ].
      *
      * The cost is that a partial rebuild after a core change refuses to run
      * instead of running wrongly. Deliberate trade.
@@ -327,7 +322,7 @@ using StreamFunc = void(*)(ETCS::Entity*, ETCS::MBuffer&, ETCS::SignalContext);
 // invalidated by an unrelated sibling exiting. The id is internal and never
 // displayed; drift in it is meaningless.
 //
-// The REPL-visible flag is now "active_scope_<label>" with no address at all,
+// The REPL-visible flag is "active_scope_<label>" with no address at all,
 // shared by every live call of that label. Removing it (Entity::removeTag)
 // interrupts ALL of them -- the coarse verb. Targeting one goes through
 // interruptAt(label, index) instead. Two granularities, two interfaces, rather
@@ -347,12 +342,11 @@ struct Scope
     // developer body points local authority at that flag while inheriting the
     // caller's authority through `up`.
     //
-    // Previously Scope stored a copy of the CALLER's context. For a REPL
-    // dispatch that comes from WIRE_CONTEXT(), whose .interrupt is null, so
-    // the old `if (ctx.interrupt)` guard was false and interruptLabel/
-    // interruptAll silently did nothing. Had it been non-null it would have been
-    // &g_sig_int -- interrupting one scope would have raised a process-wide
-    // SIGINT.
+    // The CALLER's own .interrupt would not do. For a REPL dispatch the
+    // caller's context comes from WIRE_CONTEXT(), whose .interrupt is null, so
+    // interruptLabel/interruptAll would silently do nothing. Were it non-null
+    // it would be &g_sig_int -- interrupting one scope would raise a
+    // process-wide SIGINT.
     struct Entry
     {
         SignalFlag flag{0};
@@ -370,7 +364,7 @@ struct Scope
     // server's lifetime, so vector growth must not move them; and SignalFlag
     // (::std::atomic) is neither copyable nor movable, so a by-value vector
     // could not reallocate at all. Indirection buys insertion order and O(1)
-    // indexed access that the previous unordered_map could not provide.
+    // indexed access that an unordered_map could not provide.
     ::std::vector<::std::unique_ptr<Entry>> entries;
     uint64_t next_id_ = 1;
     struct Registration
@@ -430,7 +424,7 @@ struct Scope
         return r;
     }
     // The COARSE verb -- every live call carrying this label. What removing
-    // the shared "active_scope_<label>" flag now means. Returns how many were
+    // the shared "active_scope_<label>" flag means. Returns how many were
     // signalled, so tagModifyImpl knows whether this key was a scope at all or
     // should fall through to ordinary flag removal.
     size_t interruptLabel(const ::std::string& label)
@@ -524,10 +518,8 @@ struct PairScope
 // process. So `SetPosition` and `Render` emit the SAME ordering mask, and a
 // position write serializes against a projection it cannot touch.
 //
-// That is measurable, and it measures badly: against a control picking one
-// uniform bit in ten events, real module masks lose by ~8x (EventStream
-// suite). A real mask losing to noise is not the price of the guarantee; it is
-// the union being far wider than the dependency it stands for.
+// That is not the price of the guarantee; it is the union being far wider
+// than the dependency it stands for.
 //
 // ── WHAT REPLACES IT ───────────────────────────────────────────────────────
 //
@@ -701,10 +693,10 @@ struct ScopeTag
  * Identity, not a pointer, because of when ~ScopeTag runs. A ScopeTag lives for
  * a stream call's whole body -- a frame clock lasts as long as its window -- so
  * the destructor runs in the trampoline's epilogue, and for an edge that ended
- * BECAUSE its entity retired, that entity is what just went away. The old body
- * dereferenced `e` twice there (unregisterScope, then removeTag), which was two
- * of this epoch's crash sites: the second showed up as tagModifyImpl on the
- * ordering thread, servicing an event whose target was gone.
+ * BECAUSE its entity retired, that entity is what just went away. Dereferencing
+ * `e` there (unregisterScope, then removeTag) is two crash sites: the second
+ * shows up as tagModifyImpl on the ordering thread, servicing an event whose
+ * target is gone.
  *
  * `e` remains for construction and as the moved-from sentinel only.
  */
@@ -716,7 +708,7 @@ struct ScopeTag
     ETCS::Buffer  tag;
     // The derived context for this call (see Scope::registerContext). Held by
     // value and copied on move: it is only pointers, and the flag it points at
-    // lives in the entity's Scope map, never in this guard.
+    // lives in the entity's Scope, never in this guard.
     ETCS::SignalContext scope_ctx;
     // Registry identity, assigned by Scope::registerContext and COPIED on
     // move. This is why identity can't be `this`: PRODUCE's trampoline
@@ -796,7 +788,7 @@ struct ModuleBundle
      * <Tag>_MakeChild, resolved WITH the rest of the catalog rather than at the
      * spawn that needs it. A receiver-scoped spawn (`main.spawn(Mod::Type x)`)
      * is the only thing that reaches for this symbol, and resolving it there
-     * made it the program's only dlsym after load -- which the browser cannot
+     * makes it the program's only dlsym after load -- which the browser cannot
      * afford: emscripten's dlsym blocks the calling thread until every other
      * live pthread has replayed the new table entry, and a thread that waits by
      * spinning rather than sleeping never replays it (see make_typed_child).
@@ -839,9 +831,8 @@ struct ModuleBundle
 //
 // Not an interface -- no virtual call anywhere, matching the zero-cost-dispatch
 // stance. Just the kind-tag idiom DLInEvent::Kind already uses, so Module and
-// attachModule don't each assume every owner is an Entity. A bare Root never
-// was one; it only appeared to satisfy that assumption while it publicly
-// inherited Entity, which is the coupling this removes.
+// attachModule don't each assume every owner is an Entity. A bare Root is
+// not one.
 //
 // getRID()/module()/asEntity()/asRoot() are DEFINED in Entity.h after Root's
 // class body -- the same out-of-line split Module's own methods use.
@@ -861,8 +852,8 @@ struct LifetimeOwner
     // ENTIRELY on kind, never on the pointer -- so Kind::Entity with a null
     // as_entity would report "present" while holding nothing, and the first
     // .module()/.getRID()/.asEntity() dereferences null. That is exactly what
-    // happened when findNextCandidateScope/findRootCandidate genuinely found
-    // no survivor (the common case) and returned nullptr into
+    // happens when findNextCandidateScope/findRootCandidate genuinely find
+    // no survivor (the common case) and return nullptr into
     // promoteOrVacate(LifetimeOwner).
     LifetimeOwner(ETCS::Entity* e) : kind(e ? Kind::Entity : Kind::None), as_entity(e) {}
     LifetimeOwner(ETCS::Root* r)   : kind(r ? Kind::Root   : Kind::None), as_root(r) {}
@@ -880,7 +871,7 @@ struct LifetimeOwner
 };
 // ── Module ────────────────────────────────────────────────────────────────────
 // Lives here, not DynamicLoader.h, because Entity needs Module COMPLETE at the
-// point class Entity is declared -- Module is Entity's first member now, not a
+// point class Entity is declared -- Module is Entity's first member, not a
 // separately-allocated pointer.
 //
 // registerLoader/getTagAddress/validateManifest/~Module are declared here and
@@ -894,7 +885,7 @@ private:
  * PRIVATE so it cannot be closed from outside. Every dlclose/FreeLibrary
  * for a module goes through unmapLibrary() below -- that is the invariant,
  * and this access specifier is what enforces it rather than a convention
- * four call sites each had to remember (three did).
+ * each call site has to remember.
  */
     library_handle_t library_handle = nullptr;
 public:
@@ -912,14 +903,14 @@ public:
     }
     /*
  * THE teardown path for a mapped module, and the only place a library
- * handle is ever closed. Every step exists because skipping it broke
+ * handle is ever closed. Every step exists because skipping it breaks
  * something real, and the order is load-bearing:
  *   1. raise this module's own flags, so work it spawned observes the stop
  *      while its code is still mapped
  *   2. purge the loader's ridMirror rows published BY THIS MODULE -- their
  *      RIDLists live in this module's image, so a later bare-RID scan walks
  *      unmapped memory. By module, never by name: the name is shared across
- *      providers, and dropping by it took other modules' live lists with it.
+ *      providers, and dropping by it takes other modules' live lists with it.
  *      Before the close, not after: the rows must not stay reachable once
  *      the code behind them is gone
  *   3. _Cleanup -- stops the module's ordering thread and drains its pool.
@@ -952,7 +943,7 @@ public:
     // Forwarding-proxy parent, always set the moment attachModule touches this
     // token, pointing at the one permanent loader-owned global Module for this
     // name. Every accessor defers to it unconditionally; no per-entity Module
-    // holds real state (library_handle, module_arena, type_catalog) anymore.
+    // holds real state (library_handle, module_arena, type_catalog).
     // Only the global instance has parent == nullptr.
     Module* parent = nullptr;
     // GLOBAL-INSTANCE-ONLY: which entity's or Root's module_ token is the
@@ -985,7 +976,7 @@ public:
         , filename(getBinDir() + ETCS_DL_PREFIX + name + DL_EXTENSION)
         , hosting_entity(&owner)
     {}
-    // Root-hosted counterpart. Root no longer derives from Entity, so ordinary
+    // Root-hosted counterpart. Root does not derive from Entity, so ordinary
     // overload resolution on *this picks between the two.
     Module(const ::std::string& modName, Root& owner)
         : name(modName)
@@ -1002,10 +993,10 @@ public:
         , filename(getBinDir() + ETCS_DL_PREFIX + name + DL_EXTENSION)
         , hosting_entity(nullptr)
     {}
-    // Defined in DynamicLoader.h. Body is now just dlclose/cleanupModule,
-    // reached only by the global instance at process shutdown. Election and
-    // vacate logic moved to MemoryArena's run_entity_delete callback, which
-    // runs before ~Entity() ever does.
+    // Defined in DynamicLoader.h. Body is just unmapLibrary(), reached only
+    // by the global instance at process shutdown, and the Root-relinquish
+    // branch. Election and vacate logic lives in MemoryArena's
+    // run_entity_delete callback, which runs before ~Entity() ever does.
     ~Module();
     // Called by MemoryArena's run_entity_delete for a global-scope entity, and
     // by changeModuleImpl for a Root giving up its module. No-op if this token

@@ -44,10 +44,10 @@
 // the compiler command line, or #define before including this header) to
 // enable the child-page pool's own verbose per-slab/per-chunk/per-page
 // tracing: every slab mint and unmap, every Chunk creation, every carved-
-// page acquire and release. Added during, and what actually found, the
-// cross-DSO singleton mismatch global_arena_ documents. Kept behind this
-// flag rather than deleted, because the same CLASS of bug -- a page minted
-// or resolved against the wrong arena instance -- could resurface. Off by
+// page acquire and release. Kept behind this flag rather than deleted,
+// because it is what finds one CLASS of bug -- a page minted or resolved
+// against the wrong arena instance, as in the cross-DSO singleton
+// mismatch global_arena_ documents. Off by
 // default: at real churn rates it is far too verbose for anything but an
 // active investigation. The pool's own
 // always-on diagnostics (the "no owning slab found" warning, the
@@ -88,7 +88,7 @@ inline thread_local int etcs_cascade_depth = 0;
 // The entity whose record destructor is running on this thread, if any
 // (MemoryArena::runRecordDtor): its record is already out of the chain, or
 // in a chain the loop running it is about to drop, so a search for it from
-// its own ~Entity (forget) can only come back empty -- and it was a walk of
+// its own ~Entity (forget) can only come back empty -- and it is a walk of
 // every live sibling per delete. Set while the object is still whole, since
 // a record's own pointer is not comparable with an Entity* once it is not.
 inline thread_local Entity* etcs_destructing_entity = nullptr;
@@ -100,31 +100,12 @@ inline thread_local Entity* etcs_destructing_entity = nullptr;
  * __cxa_finalize on dlclose for a module arena, __run_exit_handlers at
  * process exit for the loader's.
  *
- * It used to hold `static const ::std::vector<::std::string> units`. A
- * function-local static is registered for destruction on its FIRST CALL, and
- * destroyed in reverse order of registration -- so `units` was registered
- * when something first logged a byte count, which is strictly LATER than the
- * arena's own construction, and therefore destroyed strictly EARLIER than the
- * arena. Every teardown log after that point read a freed vector and streamed
- * a freed ::std::string.
- *
- * Reproduced under ASAN on both exit paths, from the current dev branch:
- *
- *   heap-use-after-free ... READ of size 8
- *     formatBytesToString
- *     MemoryArena::memoryTeardown
- *     ~MemoryArena
- *     __cxa_finalize                     <- module unloaded mid-run
- *
- *   heap-use-after-free ... READ of size 2
- *     ... same three frames ...
- *     __run_exit_handlers                <- ordinary process exit
- *
- * Whether that fault is visible depends on whether the freed block still
- * happens to hold intact string data, which is why it presented as an
- * INTERMITTENT segfault at the end of a run rather than a reliable one, and
- * why which scripts hit it looked arbitrary: it is decided by the order in
- * which arenas happen to tear down relative to the first byte-count log.
+ * A function-local static is registered for destruction on its FIRST CALL,
+ * and destroyed in reverse order of registration -- so one in here would be
+ * registered when something first logged a byte count, which is strictly
+ * LATER than the arena's own construction, and therefore destroyed strictly
+ * EARLIER than the arena. Every teardown log after that point would read
+ * freed memory.
  *
  * String literals have static storage duration and no destructor at all, so
  * there is nothing left to destroy early. constexpr makes that checkable
@@ -163,18 +144,15 @@ inline long long getOSPageSize()
 
 // ---------------------------------------------------------------------------
 // PageOrigin — which of allocatePage's own three tiers actually served a
-// given request. Used by the GLOBAL arena's own child-page pool to
-// decide, for EACH slab it mints, whether that specific slab's own
-// address can be trusted via arithmetic (ExplicitHuge only — the OS
-// guarantees 2MB alignment for a genuine MAP_HUGETLB mapping) or must be
-// tracked through an explicit per-page registry instead (TransparentHuge/
-// Plain — ordinary anonymous mappings with no alignment guarantee at
-// all, even though TransparentHuge may LATER be backed by huge pages via
-// khugepaged, which happens after the fact and carries no
-// address-alignment promise at allocation time). This decision is made
-// fresh at EVERY mint, never assumed from a prior one — see
+// given request. Used by the GLOBAL arena's own child-page pool, for
+// EACH slab it mints, to record whether that specific slab landed a
+// genuine MAP_HUGETLB mapping (ExplicitHuge) and to say once when a mint
+// fell all the way back to plain pages (Plain). Informational only:
+// every page of every slab is tracked through the explicit per-page
+// registry whichever tier served it (see resolveSlabLocked's own comment).
+// Read fresh at EVERY mint, never assumed from a prior one — see
 // MemoryArena::Slab::hugepage_aligned's own comment for why a single,
-// process-wide snapshot isn't safe (vm.nr_hugepages is a finite,
+// process-wide snapshot would be wrong (vm.nr_hugepages is a finite,
 // depletable reservation, not a fixed host capability).
 // ---------------------------------------------------------------------------
 enum class PageOrigin : uint8_t { ExplicitHuge, TransparentHuge, Plain };
@@ -184,10 +162,9 @@ enum class PageOrigin : uint8_t { ExplicitHuge, TransparentHuge, Plain };
 // Tries explicit huge pages first on Linux, falls back to madvise THP, then plain mmap.
 //
 // origin_out — optional; when non-null, records which tier actually
-// served this request. Every EXISTING call site is unaffected (defaults
-// to nullptr) — only MemoryArena's own slab-minting path passes a real
-// pointer, to determine once, at first mint, whether address arithmetic
-// is trustworthy for its own child-page pool.
+// served this request. Defaults to nullptr — only MemoryArena's own
+// slab-minting path passes a real pointer, to see which tier each
+// slab's own mint actually landed.
 // tryHuge is read only on the __linux__ branch below: no other platform has
 // an explicit huge-page request to make, and a wasm build would otherwise
 // report the parameter dead in every module that includes this.
@@ -273,17 +250,16 @@ private:
         char*     base                  = nullptr;
         long long live_pages            = 0; // checked-out count; unmap-eligible at 0
         // Whether THIS slab's own mint actually landed a genuine
-        // MAP_HUGETLB mapping (PageOrigin::ExplicitHuge), decided once,
-        // at THIS slab's own mint time -- see resolveSlabLocked's own
-        // comment for why this can no longer be a single process-wide
-        // decision. vm.nr_hugepages is a finite, depletable reservation,
+        // MAP_HUGETLB mapping (PageOrigin::ExplicitHuge), recorded once,
+        // at THIS slab's own mint time, never once for the whole
+        // process. vm.nr_hugepages is a finite, depletable reservation,
         // not a fixed host capability: the first several mints in a
         // process's life can genuinely get real huge pages while a
         // LATER one, once that reservation is exhausted, silently falls
         // through to an ordinary (non-2MB-aligned) mmap -- a single
-        // latched-at-first-mint flag would keep trusting address
-        // arithmetic for that later slab's pages regardless, since
-        // nothing ever re-checked.
+        // latched-at-first-mint flag would be wrong for that later
+        // slab. Informational only (a TLB/performance signal): no page
+        // is resolved by it -- see resolveSlabLocked's own comment.
         bool      hugepage_aligned      = false;
         // This slab's OWN free-page stack -- fixed-size, embedded
         // directly in the struct rather than a separate heap container
@@ -309,8 +285,7 @@ private:
         // MemoryArena::allocateNewChunk's own comment for the full
         // routing. false: this Chunk backs the TRUE GLOBAL arena's own
         // direct bump-allocation content (Entity::operator new and
-        // similar), minted via a direct allocatePage call exactly as
-        // every Chunk always was before this pool existed.
+        // similar), minted via a direct allocatePage call.
         bool      from_pool = false;
 
         // Diagnostic only -- see MemoryArena::scope_tag_'s own comment.
@@ -344,7 +319,7 @@ private:
         Chunk& operator=(const Chunk&) = delete;
     };
 
-    // DestructorRecord — as_entity added. Non-null iff T (at the allocate<T>
+    // DestructorRecord — as_entity is non-null iff T (at the allocate<T>
     // call site) derives from Entity; lets a caller holding only a void*
     // record walk this chain looking for live Entities without needing to
     // know the concrete T of each entry (RIDList<T*> instances, sub-arenas,
@@ -404,20 +379,15 @@ private:
     // Genuinely type-agnostic, by design -- nothing here or in
     // tryAcquireFromFreeList/releaseToFreeList below knows or cares
     // whether the caller is an Entity, a DestructorRecord, or an
-    // ArenaAllocator-backed container's own internal node. That
-    // agnosticism wasn't fully realized at first: this started as
-    // reclaimEntity's own private mechanism (Entity outer-shell bytes
-    // only), grew a second caller for DestructorRecord's own separate
-    // allocation, and only THEN got these public entry points so
-    // ArenaAllocator<T>::allocate/deallocate could reach it too --
-    // meaning EVERY ArenaAllocator-backed container in this codebase
-    // (tags/flags_/typed_children_/interface_pointers_ on Entity, every
-    // RIDList<T>'s own node storage, anything else built on it) now
-    // individually reclaims its own erased nodes, not just Entity outer
-    // shells. The three original callers (allocate<T>, registerDtorLocked,
-    // reclaimEntity) were rewritten to route through these same
-    // primitives too, rather than leaving two parallel implementations
-    // of the identical idea.
+    // ArenaAllocator-backed container's own internal node. The public
+    // entry points are there so ArenaAllocator<T>::allocate/deallocate
+    // can reach it too -- meaning EVERY ArenaAllocator-backed container
+    // in this codebase (tags/flags_/typed_children_/interface_pointers_
+    // on Entity, every RIDList<T>'s own node storage, anything else
+    // built on it) individually reclaims its own erased nodes, not just
+    // Entity outer shells. allocate<T>, registerDtorLocked and
+    // reclaimEntity route through these same primitives too, rather
+    // than a parallel implementation of the identical idea.
     // -------------------------------------------------------------------
     struct FreeBlockKey
     {
@@ -444,7 +414,7 @@ private:
     // instead. releaseToFreeListLocked does NOT zero -- zeroing doesn't
     // need the lock, so the public wrapper does it before ever taking
     // the lock; a caller that already holds the lock and wants zeroing
-    // is expected to have already done its own (reclaimEntity does).
+    // is expected to have already done its own.
     void* tryAcquireFromFreeListLocked(long long size, long long alignment)
     {
         auto it = free_blocks_.find(FreeBlockKey{size, alignment});
@@ -500,13 +470,9 @@ public:
 private:
     // ---------------------------------------------------------------------
     // Standard carve/dedication threshold. getOSPageSize(), not a
-    // hardcoded literal -- superseding the old smallPageSize (2048)
-    // constant, which predates this pool and was never actually reached
-    // in practice anyway (DEFAULT_ARENA_START_PAGE == 4096 already
-    // dominated it via chunkSize_'s own ::std::max). Any child request up
-    // to and including this size is served from the pool's carved pages;
-    // anything larger is treated as a dedicated blob -- see
-    // allocateNewChunk's own comment.
+    // hardcoded literal. Any child request up to and including this
+    // size is served from the pool's carved pages; anything larger is
+    // treated as a dedicated blob -- see allocateNewChunk's own comment.
     // ---------------------------------------------------------------------
     static long long kStandardPageSize()
     {
@@ -550,7 +516,8 @@ private:
     MemoryArena* parent_ = nullptr;
 
     // -----------------------------------------------------------------------
-    // global_arena_ — THE actual fix for a real, confirmed bug: MemoryArena::
+    // global_arena_ — the global root whose pool this arena draws from,
+    // held as a pointer and never re-resolved. MemoryArena::
     // getInstance()'s function-local static is a PER-DSO singleton (same
     // -fvisibility=hidden isolation ThreadPool::getInstance()/EventNode::
     // getInstance() already document elsewhere) -- but acquireChildPage/
@@ -565,7 +532,7 @@ private:
     // for the same object correctly used the MODULE's -- two entirely
     // separate pools, silently, for the same logical arena.
     //
-    // The fix: never re-resolve getInstance() from a call site that might be
+    // The rule: never re-resolve getInstance() from a call site that might be
     // running as the wrong DSO's code. Resolve it EXACTLY ONCE, at
     // construction time -- guaranteed correct, since arena construction only
     // ever happens via the OWNING module's addTag<T>/allocate<T> flow -- and
@@ -573,7 +540,7 @@ private:
     // which DSO's compiled copy of acquireChildPage/releaseChildPage runs
     // stops mattering: poolMutex_/page_registry_ are ordinary instance data,
     // identical in every copy of the class layout. getInstance() picking the
-    // wrong OBJECT was the only thing ever wrong; the method logic never was.
+    // wrong OBJECT is all that can go wrong; the method logic never does.
     //
     // nullptr for the true global root itself (never needs to route
     // anywhere) and for every DEDICATED/blob chunk (bypasses the pool
@@ -607,12 +574,10 @@ private:
     DestructorRecord*   dtorHead_     = nullptr;   // newest
     /*
      * BOTH ENDS, AND BOTH LINKS. The chain is a LIFO through `prev`, and the
-     * cascade takes it oldest-first (oldestEntity): reached by walking to the
-     * tail, that was a walk of every live sibling per delete, and reclaiming
-     * the oldest (unlinkRecord, from the head) was another -- twenty thousand
-     * children under one node took 84 s to cascade, where a chain of twenty
-     * thousand took 0.4. The tail and `next` make each of those one read and
-     * one splice.
+     * cascade takes it oldest-first (oldestEntity). Reached by walking to the
+     * tail, that would be a walk of every live sibling per delete, and
+     * reclaiming the oldest (unlinkRecord, from the head) another. The tail
+     * and `next` make each of those one read and one splice.
      */
     DestructorRecord*   dtorTail_     = nullptr;   // oldest
     bool                isTeardown_   = false;
@@ -649,13 +614,12 @@ private:
     ::std::unordered_map<char*, Slab*>  page_registry_;     // per-PAGE owner lookup -- populated
                                                             // for EVERY page of every slab,
                                                             // unconditionally; the sole
-                                                            // resolution path now -- see
+                                                            // resolution path -- see
                                                             // resolveSlabLocked's own comment
-    // Log-suppression only now -- see hugepage_aligned's own comment for
-    // why the actual trust decision moved onto each Slab individually.
-    // Set the first time ANY mint in this process's life falls back off
-    // ExplicitHuge, so sustained depletion (every later mint also
-    // falling back) doesn't spam the log once for every single slab.
+    // Log-suppression only. Set the first time ANY mint in this
+    // process's life falls all the way back to plain pages, so sustained
+    // depletion (every later mint also falling back) doesn't spam the
+    // log once for every single slab.
     bool  hugepage_fallback_warned_ = false;
 
     // --- Private Helpers (must be called under lock) ---
@@ -680,8 +644,8 @@ private:
     // Mints one fresh 2MB slab, carves it into kStandardPageSize() pages
     // into ITS OWN free_slots (never a pool-wide list), and marks it
     // available. Records THIS mint's own actual origin on the slab
-    // itself (see hugepage_aligned's own comment) -- purely informational
-    // now; every page gets registered into page_registry_ regardless
+    // itself (see hugepage_aligned's own comment) -- purely informational;
+    // every page gets registered into page_registry_ regardless
     // (see resolveSlabLocked's own comment for why).
     void mintSlabLocked()
     {
@@ -691,13 +655,12 @@ private:
 
         Slab* slab = new Slab{};
         slab->base            = base;
-        // Purely informational now (TLB/performance signal) -- no longer
-        // read by any resolution-path logic. See resolveSlabLocked's own
-        // comment for why address arithmetic was dropped entirely rather
-        // than kept as a per-slab-gated fast path: the two-tier design
-        // meant a page's resolvability depended on this flag being
+        // Purely informational (TLB/performance signal) -- not read by
+        // any resolution-path logic. See resolveSlabLocked's own comment
+        // for why there is no per-slab-gated address-arithmetic fast
+        // path: a page's resolvability would depend on this flag being
         // correct, on top of the arithmetic itself being correct -- two
-        // things that had to independently agree, rather than one single
+        // things that have to independently agree, rather than one single
         // code path with nothing to disagree with itself.
         slab->hugepage_aligned = (origin == PageOrigin::ExplicitHuge);
 
@@ -706,7 +669,7 @@ private:
          * plain pages. THP-madvise is what a stock system gives (no reserved
          * vm.nr_hugepages) and still backs the slab with huge pages where it
          * can, and elsewhere -- a browser, a Mac -- there is no huge page to
-         * ask for. Said every run by every module, it was noise.
+         * ask for. Said every run by every module, it would be noise.
          */
 #ifdef __linux__
         const bool missed = (origin == PageOrigin::Plain);
@@ -735,7 +698,7 @@ private:
         {
             char* page = base + i * page_size;
             slab->free_slots[slab->free_count++] = page;
-            page_registry_[page] = slab; // unconditional now -- see resolveSlabLocked
+            page_registry_[page] = slab; // unconditional -- see resolveSlabLocked
         }
 
         slabs_by_base_[base] = slab;
@@ -749,18 +712,18 @@ private:
     // Resolves a checked-out (or being-returned) page's owning Slab* --
     // ALWAYS via the explicit per-page registry, unconditionally
     // populated for every page of every slab at mint time (see
-    // mintSlabLocked, above). No address-arithmetic fallback anymore --
-    // that two-tier design (registry for non-aligned slabs, arithmetic
-    // for aligned ones) meant correctness depended on the per-slab
-    // hugepage_aligned flag being right, on top of the arithmetic itself
-    // being right: two things that had to independently agree with each
-    // other, rather than one single, uniform accounting surface with
-    // nothing left to disagree. One extra hash-map entry per page at
-    // mint time (this pool's own churn is nowhere near the LMAX ring/
-    // GapReorderBuffer hot path this codebase actually optimizes for) is
-    // a small, bounded cost for removing an entire class of resolution
-    // failure outright, rather than trying to prove the two-tier version
-    // correct after the fact.
+    // mintSlabLocked, above). No address-arithmetic path for aligned
+    // slabs -- a two-tier design (registry for non-aligned slabs,
+    // arithmetic for aligned ones) would make correctness depend on the
+    // per-slab hugepage_aligned flag being right, on top of the
+    // arithmetic itself being right: two things that have to
+    // independently agree with each other, rather than one single,
+    // uniform accounting surface with nothing left to disagree. One
+    // extra hash-map entry per page at mint time (this pool's own churn
+    // is nowhere near the LMAX ring/GapReorderBuffer hot path this
+    // codebase actually optimizes for) is a small, bounded cost for
+    // removing an entire class of resolution failure outright, rather
+    // than trying to prove a two-tier version correct.
     Slab* resolveSlabLocked(char* page_addr)
     {
         auto it = page_registry_.find(page_addr);
@@ -772,8 +735,8 @@ private:
     // (that's what live_pages==0 means: free_count == kMaxPages), so it
     // must currently be present in available_slabs_ too; removed here
     // via a linear search bounded by TOTAL SLAB COUNT, not total free
-    // page count -- the whole reason free-page tracking moved onto each
-    // Slab individually rather than staying one flat pool-wide list.
+    // page count -- the whole reason free-page tracking lives on each
+    // Slab individually rather than in one flat pool-wide list.
     void unmapSlabLocked(Slab* slab)
     {
         ETCS_ARENA_DEBUG_LOG("MemoryArena", "unmapSlabLocked: releasing slab base="
@@ -809,8 +772,8 @@ private:
             // global_arena_ (cached at construction), NEVER a fresh
             // MemoryArena::getInstance() call here -- see global_arena_'s
             // own comment for why re-resolving getInstance() from this
-            // call site is exactly the bug that was silently minting
-            // pages from the wrong DSO's singleton.
+            // call site would silently mint pages from the wrong DSO's
+            // singleton.
             buf    = global_arena_->acquireChildPage(sz, useHugePages_);
             pooled = true;
         }
@@ -877,11 +840,11 @@ private:
         // record ever allocated shares the exact same (size, alignment)
         // key regardless of which entity type it originally described.
         // Populated by reclaimEntity's own reclaim of the record itself
-        // (below in this file), not just the outer-shell bytes it was
-        // already recycling -- see that method's own comment for why
-        // the record's own backing bytes needed this too, not just the
-        // entity's. Already holds allocationMutex_ (registerDtor<T>'s
-        // own caller took it), so the "Locked" variant, not the public,
+        // (below in this file), alongside the entity's outer-shell
+        // bytes -- see that method's own comment for why the record's
+        // own backing bytes need this too, not just the entity's.
+        // Already holds allocationMutex_ (registerDtor<T>, the caller,
+        // took it), so the "Locked" variant, not the public,
         // lock-taking tryAcquireFromFreeList.
         long long recSize  = static_cast<long long>(sizeof(DestructorRecord));
         long long recAlign = static_cast<long long>(alignof(DestructorRecord));
@@ -918,9 +881,9 @@ public:
     // parent: internal only -- see parent_'s own comment. Never pass this
     // explicitly at an ordinary call site; allocate<T>'s own special case
     // for T == MemoryArena is the only thing that ever supplies it, and
-    // every existing call site (Entity()'s own init list,
-    // MemoryArena::getInstance()'s own function-local static) keeps
-    // working completely unchanged, since it defaults to nullptr.
+    // every call site (Entity()'s own init list,
+    // MemoryArena::getInstance()'s own function-local static) leaves it
+    // out, since it defaults to nullptr.
     // global_arena: internal only, same rules as parent -- see
     // global_arena_'s own comment for why this HAS to be threaded in as a
     // constructor argument (set before this ctor's own body runs its
@@ -1034,10 +997,9 @@ public:
     //     a direct allocatePage call sized to fit, returned directly to
     //     the OS the instant it's released. Nothing pooled, nothing
     //     shared -- by construction this mapping only ever serves that
-    //     one caller. This is the same treatment a single object bigger
-    //     than one page already got informally (see memoryTeardown's own
-    //     long-standing isLarge diagnostic) -- generalized here into an
-    //     explicit, uniform rule rather than an incidental side effect.
+    //     one caller. A single object bigger than one page falls under
+    //     this same rule (see memoryTeardown's own isLarge diagnostic)
+    //     -- explicit and uniform, rather than an incidental side effect.
     //   - otherwise: CARVED. Popped from whichever slab in
     //     available_slabs_ currently has room, minting a fresh 2MB slab
     //     first if none does. Slices of a REAL 2MB huge page when the
@@ -1131,46 +1093,27 @@ public:
     // allocate<T> — reserves memory and constructs T in place, then
     // registers its destructor via registerDtor<T> (below).
     //
-    // This used to build its own, separate, INLINE DestructorRecord right
-    // here (object + record combined into one bump-allocated block, the
-    // record as a "footer" immediately after the object) rather than
-    // calling registerDtor<T> -- and that inline copy only ever set
-    // ptr/dtor/prev/as_entity, never run_entity_delete. Since this
-    // function is the ONLY path any real entity in this codebase is ever
-    // constructed through (_make_##Name, addTag<T>, spawn<T> all route
-    // here, never anywhere else), that meant deleteEntity's own callback
-    // lookup (see its own comment below) silently found nothing to call
-    // for every entity that ever existed: no promoteOrVacate, no
-    // reparenting, no actual C++ destructor invocation -- the entity just
-    // sat inert in the arena until memoryTeardown()'s own unconditional,
-    // whole-chain walk eventually reached it, however much later that
-    // happened to be (often not until process exit).
+    // The DestructorRecord is built in exactly ONE place,
+    // registerDtor<T>, never as a second, inline copy here (object +
+    // record combined into one bump-allocated block, the record as a
+    // "footer" immediately after the object). This function is the ONLY
+    // path any real entity in this codebase is ever constructed through
+    // (_make_##Name, addTag<T>, spawn<T> all route here, never anywhere
+    // else), so a copy here that falls out of step with registerDtor<T>'s
+    // is wrong for every entity at once.
     //
-    // registerDtor<T>'s own doc comment (below) already describes this
-    // exact calling relationship -- "only ever happens from a call site
-    // (MemoryArena::allocate<T>...)" -- strongly suggesting this function
-    // used to call it directly before some earlier refactor inlined a
-    // second, incomplete copy here instead and left that comment stale.
-    // Routing through registerDtor<T> again, rather than writing a THIRD
-    // copy of the same run_entity_delete lambda inline, is what makes
-    // that specific class of drift structurally impossible going
-    // forward: there is exactly one place this logic is written now, not
-    // two (or three) that can silently diverge again.
+    // The cost: object and DestructorRecord are not combined into a
+    // single bump allocation -- registerDtor<T> reserves the record
+    // separately, via registerDtorLocked. Nothing in this codebase reads
+    // a DestructorRecord's address from outside dtorHead_'s own chain
+    // traversal, so nothing depends on that adjacency; one additional
+    // reservation per non-trivially-destructible object is negligible
+    // next to this arena's actual throughput requirements (the LMAX ring
+    // and GapReorderBuffer carry this system's real performance budget,
+    // not entity construction, which is a comparatively rare, cold-ish
+    // path: module bootstrap, addTag<T> children, spawns).
     //
-    // The one behavioral difference from the old inline version: object
-    // and DestructorRecord are no longer combined into a single bump
-    // allocation -- registerDtor<T> does its own, separate bump
-    // allocation for the record via registerDtorLocked. Nothing in this
-    // codebase reads a DestructorRecord's address from outside
-    // dtorHead_'s own chain traversal, so nothing depends on that
-    // adjacency; the cost is one additional bump-pointer reservation per
-    // non-trivially-destructible object, negligible next to this arena's
-    // actual throughput requirements (the LMAX ring and GapReorderBuffer
-    // carry this system's real performance budget, not entity
-    // construction, which is a comparatively rare, cold-ish path: module
-    // bootstrap, addTag<T> children, spawns).
-    //
-    // IMPORTANT: the lock is still held ONLY around the bump-pointer
+    // IMPORTANT: the lock is held ONLY around the bump-pointer
     // reservation for T itself -- NOT across T's constructor, and NOT
     // across registerDtor<T>'s own separate critical section either. If
     // any lock spanned construction, any T whose constructor itself
@@ -1179,9 +1122,7 @@ public:
     // ::std::mutex is non-recursive. Entity is exactly such a T: its
     // constructor allocates an entity-local MemoryArena out of this same
     // global instance. registerDtor<T> is called here only AFTER T's
-    // constructor has already fully run (unlocked) -- the same invariant
-    // this function always had, just expressed across two functions
-    // instead of duplicated inline.
+    // constructor has already fully run (unlocked).
     //
     // as_entity/run_entity_delete capture: if constexpr
     // (::std::is_base_of<Entity, T>) inside registerDtor<T> -- this only
@@ -1211,13 +1152,13 @@ public:
                 ::std::lock_guard<::std::mutex> lock(allocationMutex_);
                 // Check this arena's own free list first, via the SAME
                 // primitive ArenaAllocator<T>/registerDtorLocked/
-                // reclaimEntity all now share (tryAcquireFromFreeListLocked,
+                // reclaimEntity all share (tryAcquireFromFreeListLocked,
                 // above) -- a previously reclaimed, exact-size-and-alignment
                 // block is exactly as valid as fresh bump-allocated space,
                 // and reusing it is what actually closes the "outer-shell
                 // bytes never come back" gap under repeated addTag<T> churn
                 // of the same concrete type. Falls through to ordinary bump
-                // allocation on a miss -- unchanged from before. The
+                // allocation on a miss. The
                 // "Locked" variant, not tryAcquireFromFreeList itself:
                 // allocationMutex_ is already held right here, and that
                 // public entry point takes the same lock itself, which
@@ -1333,8 +1274,7 @@ public:
                                 // outer-shell memory once ~T() has run,
                                 // including e->local_arena_ itself, so
                                 // reading e->getArena() after that call
-                                // reads zeroed garbage (this is exactly
-                                // what crashed immediately once).
+                                // reads zeroed garbage.
                                 //
                                 // reclaimEntity, not evokeDestructor -- see
                                 // that method's own comment. Safe here:
@@ -1392,9 +1332,9 @@ public:
                             // chain.
                             //
                             // ASKED OF THE CHAIN, AFTER. Asking the child lists
-                            // after inverted it once: a successful migration
-                            // empties them, and the arena was reclaimed out
-                            // from under the children it still hosted. The
+                            // after would invert it: a successful migration
+                            // empties them, and the arena would be reclaimed out
+                            // from under the children it still hosts. The
                             // chain does not empty on a migration, so after the
                             // reparent it answers for every kind at once:
                             // migrated or orphaned children hosted here keep
@@ -1489,11 +1429,10 @@ public:
      * taking its children with it -- ends up in this function to run ~T(),
      * and nothing reclaims an entity without passing through it.
      *
-     * Hooking the cascade alone was the first attempt and it was half a
-     * mechanism: a script calling X.Delete() goes straight to a DestroyEvent
-     * and never touches destroyChildEntitiesFirst, so exactly the entry point
-     * the family was added to cover was the one still uncovered. Caught by a
-     * release that never logged.
+     * Hooking the cascade alone would be half a mechanism: a script calling
+     * X.Delete() goes straight to a DestroyEvent and never touches
+     * destroyChildEntitiesFirst, so exactly the entry point the family is
+     * there to cover would be the one left uncovered.
      *
      * Before unlinkRecord and before the destructor, so the object is still
      * whole and still findable. Idempotent by construction, so the earlier
@@ -1537,7 +1476,7 @@ public:
         // never sees DestructorRecord's own static type at that memset
         // call site regardless of what's actually being passed in --
         // -Wclass-memaccess only fires when a properly-typed pointer is
-        // passed to memset directly, which this no longer does.
+        // passed to memset directly, which this does not do.
         releaseToFreeList(raw, size, alignment);
         releaseToFreeList(rec,
             static_cast<long long>(sizeof(DestructorRecord)),
@@ -1571,43 +1510,41 @@ public:
     // deleteEntity — THE entry point for properly deleting an arena-
     // resident entity. delete_children only changes anything for a
     // non-global target: true cascades the whole subtree; false
-    // (default) reparents children instead, preserving prior behavior.
+    // (default) reparents children instead.
     // Meaningless for a global-scope target -- already a full cascade
     // either way (see registerDtor<T>'s own comment).
     //
     // Looks up target's own run_entity_delete callback WITHOUT unlinking
     // its record -- the callback itself unlinks+destructs via its own
-    // evokeDestructor call, once it's finished any election/reparenting
+    // reclaimEntity call, once it's finished any election/reparenting
     // work that needs target still fully intact.
     /*
  * destroyChildEntitiesFirst — destroy every ENTITY this arena holds, oldest
  * first, before anything destroys the entity that OWNS the arena.
  *
- * WHY THIS EXISTS. A subtree teardown used to run the parent's ~T() and only
- * then walk the arena, so the observed order for a three-level tree was
+ * WHY THIS EXISTS. Running the parent's ~T() and only then walking the arena
+ * gives this order for a three-level tree:
  *
  *     parent  child_b  child_a  grandchild
  *
  * -- exactly inverted. A child's destructor legitimately reaches its parent
  * (to unregister, to hand back a token, to log what it belonged to), and
- * every one of those reads a destroyed object. It survived because the
- * children in this codebase mostly do not look up; the first one that does
- * would have been a use-after-free with no obvious cause.
+ * every one of those would read a destroyed object.
  *
  * Only ENTITY records are touched. The parent's own container allocations
  * live in this same arena and its ~T() still needs them, so they are left
- * exactly where they are -- this is the one reason the fix is not simply
+ * exactly where they are -- this is the one reason it is not simply
  * "reclaim the arena first", which would pull the parent's own members out
  * from under its destructor.
  *
  * Oldest first, and deterministic. dtorHead_ is a LIFO stack, so taking the
  * head would destroy siblings newest-first -- an order nothing chose and
- * nothing can rely on. Walking to the tail destroys them in the order they
+ * nothing can rely on. Starting from the tail destroys them in the order they
  * were attached, which is what "first in, first out" says and what a reader
  * of the script that spawned them expects.
  *
- * Depth is free: each callback is the same cascade, so a child destroys ITS
- * children before itself by the same path, all the way down.
+ * Depth is free: a child's own arena is drained by the same cascade before
+ * the child itself goes, so ITS children go before it, all the way down.
  *
  * Terminates because each callback reclaims the entity it was given, which
  * unlinks that record from this chain -- so the search that follows cannot
@@ -1629,8 +1566,8 @@ public:
  * way. ETCS::IWireLifecycle is the slot core declares for exactly this
  * (core/InterfaceWire.h), the family inherits it as its first non-virtual
  * base, and the interface pointer the family already registers is therefore
- * bit-identical to a wire pointer. Same arrangement IWireWrapper has had with
- * the transport all along; it is a standard now rather than one file's trick.
+ * bit-identical to a wire pointer. Same arrangement IWireWrapper has with
+ * the transport.
  *
  * The call is idempotent by construction (LifecycleBase's exchange), so an
  * entity a script already deleted explicitly costs one atomic read here and
@@ -1643,15 +1580,9 @@ public:
  * runRecordDtor — the cleanup path, and the only place this arena runs a
  * destructor.
  *
- * Memory teardown and lifecycle are the same arena-side hook, and they were
- * split across seven call sites that each ran rec->dtor themselves. Three --
- * the whole-chain walks in reset(), clearEntities() and memoryTeardown() -- ran
- * destructors with no retire at all.
- *
- * Measured: a traced composited_scenes created 13 entities, destructed 13 and
- * retired 3. The other ten were addTag<T> children reclaimed by memoryTeardown's
- * raw walk, so none of the lifecycle machinery ran for the entities that make up
- * a scene graph. Now 13 of 13.
+ * Memory teardown and lifecycle are the same arena-side hook: the retire goes
+ * before the destructor, here, so no call site runs rec->dtor itself. One that
+ * does runs destructors with no retire at all.
  *
  * A record with no entity behind it (a Module, a nested arena) takes the same
  * path with that step skipped.
@@ -1722,9 +1653,9 @@ private:
      * owner somebody else finishes).
      *
      * DEPTH IS A VECTOR, NOT THE STACK. Each child's own children go before
-     * it, all the way down -- and that used to be a C++ frame per level, the
-     * callback re-entering destroyChildEntitiesFirst on the child's arena, so
-     * a branch deep enough was a stack overflow in a delete. Now a child is
+     * it, all the way down -- and as a C++ frame per level (the callback
+     * re-entering destroyChildEntitiesFirst on the child's arena), a branch
+     * deep enough would be a stack overflow in a delete. So a child is
      * Entered, its arena becomes the frame being drained, and it is Left when
      * that arena has no entity left. The order every destructor sees is
      * exactly the recursive one's.
@@ -1894,22 +1825,16 @@ public:
         }
  
         // Runs UNLOCKED -- see allocate<T>()'s own "constructor runs
-        // unlocked" comment for the identical reasoning, now applying
+        // unlocked" comment for the identical reasoning, applying
         // symmetrically to destruction: a destructor (an unordered_map's
         // own ~unordered_map(), for instance -- walking its own nodes
         // and calling ArenaAllocator<T>::deallocate() on each) can
         // legitimately need to call back into THIS SAME ARENA's own
         // allocation machinery, which itself takes allocationMutex_.
-        // Holding that lock across this whole loop (as this function
-        // used to) meant such a destructor would re-lock a non-
+        // Holding that lock across this whole loop is not an
+        // option: such a destructor would re-lock a non-
         // recursive ::std::mutex from the SAME thread -- undefined
-        // behavior, not a guaranteed clean deadlock -- and is exactly
-        // what a real, reproduced SIGFPE inside ::std::unordered_map's own
-        // operator[] traced back to (free_blocks_'s own bucket state
-        // corrupted by two logically-concurrent, unsynchronized mutations
-        // of the same map). This was invisible before ArenaAllocator's
-        // own deallocate() actually did anything -- the reentrant call
-        // was always POSSIBLE, just inert.
+        // behavior, not a guaranteed clean deadlock.
         while (rec) { runRecordDtor(rec); rec = rec->prev; }
  
         ::std::lock_guard<::std::mutex> lock(allocationMutex_);
@@ -1949,9 +1874,7 @@ public:
      * the full reasoning: a destructor legitimately calling back into this
      * same arena's own allocation machinery (which itself takes
      * allocationMutex_) would otherwise re-lock a non-recursive
-     * ::std::mutex from the same thread -- undefined behavior, and exactly
-     * what a real, reproduced SIGFPE inside ::std::unordered_map's own
-     * operator[] traced back to.
+     * ::std::mutex from the same thread -- undefined behavior.
      */
     void memoryTeardown()
     {
@@ -1970,7 +1893,7 @@ public:
                 if (!r)
                 {
                     // This chain is done: the nested arena whose chain it
-                    // was is destroyed now, after its contents, as before.
+                    // was is destroyed now, after its contents.
                     DestructorRecord* after = stack.back().after;
                     stack.pop_back();
                     if (after) runRecordDtor(after);

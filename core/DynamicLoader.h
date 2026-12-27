@@ -13,7 +13,7 @@
 #include <thread>
 #include <mutex>
 #include <chrono>
-// shared_mutex removed - all state mutation serialized by LoaderStream consumer.
+// No shared_mutex - all state mutation serialized by LoaderStream consumer.
 #include "../core_defs.h"
 #include "EventNode.h"
 #include "SignalContext.h"
@@ -66,8 +66,8 @@ namespace ETCS {
         // waits on is serviced by the loop it is driving, so a second of it
         // means the window will not clear on its own. The reorder snapshot names
         // which of the three ways it went wrong -- and without it the browser
-        // path had no stall diagnostics at all, which is why a blocked admission
-        // there read as "the script simply stopped".
+        // path has no stall diagnostics at all, so a blocked admission there
+        // reads as "the script simply stopped".
         constexpr unsigned STUCK = 5000;   // x200us
         unsigned spins = 0;
         while (!pred())
@@ -125,13 +125,11 @@ namespace ETCS {
     }
 
     /*
- * ONE MODULE'S, which is what the per-binary flag was always for.
+ * ONE MODULE'S, which is what the per-binary flag is for.
  *
- * Setting them together was never a policy, it was the only reachable
- * operation: the shell had one verb and the verb visited the whole map. But a
- * frame loop drowning a prompt is ONE module's lines, and moving all of them
+ * A frame loop drowning a prompt is ONE module's lines, and moving all of them
  * to files to get rid of it takes away every other module's output too --
- * which is the trade the person at the prompt was trying not to make.
+ * which is the trade the person at the prompt is trying not to make.
  *
  * Returns false for a scope nothing has registered, rather than silently doing
  * nothing: "RenderProvider is not loaded" and "RenderProvider now logs to a
@@ -155,14 +153,13 @@ namespace ETCS {
         return found ? it->second->get_log_to_file() : false;
     }
 
-    // What THE LOADER is doing -- its own flag and nothing else's. It used to
-    // be able to say "and every module's too", because the only setter moved
-    // them together; with the targeted one above that is no longer true, and a
-    // reader that assumed it would report the loader's answer for a module
-    // that had been set the other way.
+    // What THE LOADER is doing -- its own flag and nothing else's. It cannot
+    // say "and every module's too": the targeted setter above can set one
+    // module the other way, and a reader that assumed it could would report
+    // the loader's answer for that module.
     inline bool log_destination_is_file() { return ETCS::get_log_to_file(); }
 
-    // Every registered scope, for `log status` -- which now has to enumerate
+    // Every registered scope, for `log status` -- which has to enumerate
     // rather than generalise, for the reason just above.
     inline ::std::vector<::std::string> module_log_scopes()
     {
@@ -180,22 +177,17 @@ using namespace ETCS;
 /*
  * -- PendingUnloadRegistry ------------------------------------------------------
  * Tracks every RequestUnloadEvent-spawned delay-then-recheck thread
- * joinably, rather than the raw ::std::thread(...).detach() this used to
- * be (see the Kind::RequestUnload case below). A detached thread has NO
+ * joinably, never as a raw ::std::thread(...).detach() (see the
+ * Kind::RequestUnload case below). A detached thread has NO
  * handle anywhere at all, meaning nothing -- including, critically, the
- * process's own normal exit path -- could ever wait for it to finish.
+ * process's own normal exit path -- can ever wait for it to finish.
  *
- * A real, reproduced SIGSEGV traced to exactly that gap: SIGINT during
- * interactive module navigation causes ~Root() to fire a SYNCHRONOUS
- * vacate (ChangeModuleEvent), which itself fires a non-blocking
- * RequestUnloadEvent; ~Root() returns the instant the vacate alone is
- * acknowledged, with no idea the asynchronous 200ms recheck it just
- * triggered hasn't even started yet. The REPL loop then exits (interrupt
- * flag still set), main() returns, and the process's own exit sequence
- * proceeds concurrently with -- and can easily outrun -- that
- * still-pending recheck's own eventual dlclose() on a module whose
- * worker threads may still be mid-flight, tearing code out from under a
- * thread that's still executing it.
+ * The gap that leaves: a vacate (ChangeModuleEvent) is synchronous, but the
+ * RequestUnloadEvent it fires is not, so ~Root() returns with the 100ms
+ * recheck it triggered not yet started. If main() then returns, the
+ * process's own exit sequence runs concurrently with that recheck's
+ * eventual dlclose() on a module whose worker threads may still be
+ * mid-flight, tearing code out from under a thread that is executing it.
  *
  * Joined from drive_main_loop_then_exit (CommandExecutor.h), right alongside
  * shutdown_detached_executors() -- the process is never allowed to
@@ -207,8 +199,8 @@ struct PendingUnloadRegistry
 {
     // A recheck's thread, and whether its body has returned. A finished one is
     // joined at the next spawn rather than at exit: a joinable thread keeps its
-    // stack mapped until joined, and a process that spawns and deletes kept one
-    // stack per module emptied, for its whole life.
+    // stack mapped until joined, and a process that spawns and deletes would
+    // keep one stack per module emptied, for its whole life.
     struct Tracked
     {
         ::std::thread                        thread;
@@ -229,17 +221,11 @@ struct PendingUnloadRegistry
  * Returns false once the barrier has passed, and the caller drops the
  * recheck.
  *
- * Reproduced, on pristine main, with any loader that owns a module
- * outliving its last entity: main() deletes its entities, calls
- * join_all(), prints, returns -- and THEN static destruction vacates
- * the module's lifetime_owner, firing one last RequestUnloadEvent.
- * The thread that fired for it was tracked into a registry nobody
- * would ever join again, so ~vector<::std::thread> destroyed a joinable
- * thread and the process aborted with "terminate called without an
- * active exception" AFTER a completely successful run. Loaders were
- * papering over it by calling join_all() at exactly the right moment,
- * which is a convention, not a guarantee -- and the one ordering that
- * defeats it is the one nobody writes down.
+ * The barrier is there for static destruction: after main() has called
+ * join_all() and returned, vacating a module's lifetime_owner fires one
+ * last RequestUnloadEvent. A thread tracked for it would sit in a registry
+ * nobody joins again, and ~vector<::std::thread> destroying a joinable
+ * thread aborts the process.
  *
  * Dropping the recheck at that point loses nothing: its whole job is
  * to dlclose a module, and the process is already unmapping everything
@@ -271,11 +257,9 @@ struct PendingUnloadRegistry
  * JOINED WITH THE LOCK RELEASED. A recheck finishes only when the loader's
  * ordering thread handles its event, and that thread takes this lock itself
  * whenever an initial RequestUnload reaches it (spawn). Joining under the
- * lock was a three-way deadlock: main holding the lock and joining a
+ * lock is a three-way deadlock: main holding the lock and joining a
  * recheck, the recheck spinning on an event queued behind the ordering
- * thread, the ordering thread waiting for the lock. Reproduced at the end
- * of PaintRouterKeysTesterLoader, rarely: DatabaseProvider's initial fire
- * still in flight when main reached here, RenderProvider's recheck pending.
+ * thread, the ordering thread waiting for the lock.
  *
  * So each round takes the threads out under the lock and joins them
  * outside it. A recheck spawned meanwhile is accepted (the barrier is not
@@ -325,13 +309,12 @@ private:
 };
 /*
  * -- Module --------------------------------------------------------------------
- * Full definition now lives in Bundles.h (moved there so Entity can hold a
+ * Full definition lives in Bundles.h (so Entity can hold a
  * Module module_ member directly -- see that header's own comment for the
  * full reasoning). Only the methods needing EventNode/SignalContext/complete-
- * Entity are defined here, out-of-line, exactly where their bodies used to
- * live -- validateManifest, registerLoader, getTagAddress, and ~Module()
- * (new: needs the shared survivor-search logic below for its one special
- * case).
+ * Entity are defined here, out-of-line -- validateManifest, registerLoader,
+ * getTagAddress, and ~Module() (needs the shared survivor-search logic below
+ * for its one special case).
  */
 // Thin wrapper over the shared, symmetric comparison (Bundles.h) -- this is
 // the LOADER's own half; RegisterDynamicLoader below runs the same check on
@@ -389,8 +372,8 @@ bool ETCS::Module::registerLoader(EventNode& st)
  * MIRROR, DO NOT MERGE. Every name this module publishes gets a row in the
  * loader's ridMirror tagged with this module's name -- not a write into
  * st.ridMap, which is the loader's OWN lists and has room for one handle per
- * name. Nine providers publish "Deletable"; a write would have kept the last
- * and lost eight, which is exactly what it did.
+ * name. Every provider publishes "Lifecycle"; a write keeps the last and loses
+ * the rest.
  *
  * NO KEY REWRITING. The name goes across as the module spelled it. The
  * distinction between providers is the row, so there is nothing to encode into
@@ -524,13 +507,13 @@ ETCS::ModuleBundle ETCS::Module::getTagAddress(const ::std::string& tag)
  * Module instance (parent set the moment attachModule ever touches it) --
  * no per-entity Module ever holds real content (library_handle,
  * module_arena, type_catalog) itself, and nothing ever transfers content
- * between Module instances (adoptOwnershipFrom is gone). What moves
+ * between Module instances. What moves
  * instead is a single pointer on the global instance itself,
  * lifetime_owner, tracking which entity's (or Root's) own module_ token
  * is currently the elected one.
  *
  * The election/vacate DECISION and the actual promotion/vacate
- * BOOKKEEPING are now two separate things, living in two separate
+ * BOOKKEEPING are two separate things, living in two separate
  * places, for a structural reason: an arena-resident (non-stack) entity's
  * destructor only ever runs when something explicitly walks the arena's
  * own dtor records and calls it -- nothing does that "for free" the way
@@ -549,8 +532,8 @@ ETCS::ModuleBundle ETCS::Module::getTagAddress(const ::std::string& tag)
  * via that arena's own dtor chain), and by
  * EventNode::LoaderStream::changeModuleImpl for a Root giving up its
  * module (survivor always Root-kind, found via root_registry). A bare
- * Entity Root still converts implicitly to LifetimeOwner at both call
- * sites, so neither caller needed to change for this. A no-op if this
+ * Entity Root converts implicitly to LifetimeOwner at both call
+ * sites. A no-op if this
  * token was never the elected lifetime_owner in the first place -- most
  * global-scope entities dying are ordinary proxies, not the owner.
  */
@@ -566,26 +549,26 @@ void ETCS::Module::promoteOrVacate(LifetimeOwner survivor)
         survivor = LifetimeOwner();
     }
     /*
- * Deliberately does NOT search root_registry here anymore, even
- * though it used to. This function is compiled once per translation
+ * Deliberately does NOT search root_registry here.
+ * This function is compiled once per translation
  * unit that includes DynamicLoader.h -- an ordinary member
  * definition, not an event handler -- and gets INVOKED from
  * registerDtor<T>'s own captured lambda (MemoryArena.h), which is
  * itself compiled into whichever module first instantiated
  * allocate<T> for the dying entity's own type. A Root-search block
- * gated behind #ifdef ETCS_LOADER right here meant the LOADER's own
- * compiled copy had it while every MODULE's own separately-compiled
- * copy did not (ETCS_LOADER is never defined in a module build) --
+ * gated behind #ifdef ETCS_LOADER right here would mean the LOADER's own
+ * compiled copy has it while every MODULE's own separately-compiled
+ * copy does not (ETCS_LOADER is never defined in a module build) --
  * and the call always resolves to whichever binary's copy the dying
  * entity's own T was compiled in, silently skipping the search for
  * every entity that dies inside its own hosting module, which is the
- * ordinary case. Moved to requestUnloadImpl instead (DynamicLoader.h)
+ * ordinary case. requestUnloadImpl searches instead (DynamicLoader.h)
  * -- a function that only ever exists inside the loader binary in
  * the first place, so there is no which-copy ambiguity left to have.
  * The vacated module already waits 100ms there before actually
  * unloading, checking whether anything reclaimed lifetime_owner in
  * the meantime -- checking root_registry there too is the same kind
- * of check, just covering the population this function can no longer
+ * of check, just covering the population this function cannot
  * safely search itself.
  */
     if (survivor)
@@ -603,7 +586,7 @@ void ETCS::Module::promoteOrVacate(LifetimeOwner survivor)
         << "' lifetime_owner vacated -- RequestUnloadEvent fired.");
 }
 /*
- * ~Module() - two genuinely separate cases now, not one:
+ * ~Module() - two genuinely separate cases:
  *
  * 1. The ONE, PERMANENT GLOBAL instance, at actual process shutdown (the
  *    loader's own MemoryArena::getInstance() tearing down) -- identified
@@ -627,12 +610,12 @@ void ETCS::Module::promoteOrVacate(LifetimeOwner survivor)
  *    exactly the right, C++-guaranteed moment for Root's own module_
  *    member, is the one correct place to relinquish the token -- but NOT
  *    unconditionally: see changeModuleImpl's own comment for why this
- *    now searches root_registry for a sibling Root ALREADY attached to
+ *    searches root_registry for a sibling Root ALREADY attached to
  *    the same module before ever vacating outright. A module with TWO
  *    live Roots would otherwise incorrectly vacate the instant either
  *    one destructed, even while the other is still actively using it.
  *
- * Only a Root's own module_ member can ever reach branch 2 now (never an
+ * Only a Root's own module_ member can ever reach branch 2 (never an
  * Entity's) -- an Entity that was ever the elected lifetime_owner always
  * gets decided via MemoryArena's own run_entity_delete callback calling
  * promoteOrVacate BEFORE ~Entity() (and hence this destructor) ever
@@ -646,10 +629,9 @@ void ETCS::Module::promoteOrVacate(LifetimeOwner survivor)
  * and why their order is load-bearing. Defined here because steps 1-3 need
  * EventNode complete.
  *
- * This is the whole sequence ~Module and requestUnloadImpl used to open-code
- * separately (each carrying a "same as the other one" comment), and that
- * attachModule's own failure paths did NOT: its generic catch closed the
- * handle bare, skipping both the _Cleanup that stops the module's ordering
+ * One copy of the whole sequence, for ~Module, requestUnloadImpl and
+ * attachModule's own failure paths alike: closing the
+ * handle bare skips both the _Cleanup that stops the module's ordering
  * thread (a hang at dlclose's static-dtor join) and the ridMap purge (rows
  * absorbed by registerLoader left pointing into unmapped memory).
  */
@@ -683,11 +665,11 @@ void ETCS::Module::unmapLibrary(ETCS::EventNode* node)
  * 2. Drop the loader-mirror rows THIS module published.
  *
  * BY MODULE, which is the only key that is this module's to drop. Dropping by
- * NAME erased whichever provider happened to own the row -- and since the row
- * was shared, unloading one module took another's still-live list down with
- * it, or left a handle into memory about to be unmapped, depending on load
- * order. The mirror carries the publisher on the row precisely so this step
- * can be exact.
+ * NAME would erase whichever provider happened to own the row -- and with the
+ * row shared, unloading one module would take another's still-live list down
+ * with it, or leave a handle into memory about to be unmapped, depending on
+ * load order. The mirror carries the publisher on the row precisely so this
+ * step can be exact.
  *
  * Before the close, not after: a row must not stay reachable once the code
  * behind its RIDList is gone.
@@ -731,7 +713,7 @@ ETCS::Module::~Module()
     else if (parent && hosting_entity.kind == LifetimeOwner::Kind::Root)
     {
         /*
- * Was gated on is_lifetime_owner alone -- wrong now that
+ * Not gated on is_lifetime_owner:
  * attachModule registers every attaching Root, not just the
  * owner. Any Root-hosted token needs unregistering here, owner
  * or not, or root_registry accumulates dangling Root*s.
@@ -963,7 +945,7 @@ ETCS::Entity* ETCS::ModuleBundle::operator()()
     /*
  * Wire the entity's module identity - set on the ordering thread,
  * before the entity is ever returned to a caller. Plain strings only
- * (no cached Module* here at all anymore) - see Entity::source_module_'s
+ * (no cached Module* here at all) - see Entity::source_module_'s
  * own comment for why a cached pointer would go dangling across a
  * later module-scope election that this entity has no part in.
  */
@@ -1072,10 +1054,8 @@ bool ETCS::WorkBundle::operator()(ETCS_RID_SIZE rid, const ETCS::Buffer& conjuga
     return true;
 }
 /*
- * Stream counterpart. Same ungating, same reasoning -- and this one needed the
- * logs more than its sibling did: its two guards were bare `return`s with no
- * message even inside the loader, so a stream dispatch failing here was
- * invisible in both scopes rather than only one.
+ * Stream counterpart. Same reasoning, and every guard says why it refused: a
+ * bare `return` here makes a failed stream dispatch invisible.
  */
 bool ETCS::WorkBundle::operator()(ETCS_RID_SIZE rid, const ETCS::Buffer& conjugate_key,
                                   ETCS::MBuffer& tagbuff, ETCS::SignalContext ctx)
@@ -1144,7 +1124,7 @@ bool ETCS::WorkBundle::operator()(ETCS_RID_SIZE rid, const ETCS::Buffer& conjuga
  * otherwise complete -- the one direction the build cannot catch, since the
  * trampoline is defined, has external linkage and is simply never referenced;
  * and a call aimed at the wrong type reads as somebody else's surface entirely.
- * The old line named only what was asked for, which answers none of the three.
+ * Naming only what was asked for answers none of the three.
  *
  * ONE FUNCTION FOR BOTH DISPATCH PATHS, so a second recording site cannot drift
  * from the first.
@@ -1175,7 +1155,7 @@ inline void etcs_report_unreached_action(const ETCS::Buffer& tag,
  * its WorkBundle refused to dispatch -- never that the action ran and produced
  * no output, which is ordinary. A caller inspecting only the buffer afterward
  * cannot tell "wrote nothing" from "never ran", which is exactly how a missing
- * action came to look like a successful response echoing the request back.
+ * action comes to look like a successful response echoing the request back.
  */
 bool ETCS::ModuleBundle::operator()(ETCS_RID_SIZE rid, const ETCS::Buffer& conjugate_key,
                                     const ETCS::Buffer& work,
@@ -1276,13 +1256,11 @@ inline ETCS::Entity* etcs_tagmodify_target(const ETCS::DLInEvent& evt)
 #ifdef ETCS_LOADER
 /*
  * mask_for - the ordering mask, from the event alone, BEFORE the handler runs.
- * That ordering is the restructure: a mask returned by the handler can only
- * order the handler's RESULT, which is why the buffer used to be inert.
+ * A mask returned by the handler can only order the handler's RESULT.
  * Computed here, it decides whether the handler may start.
  *
  * Everything below is answerable pre-dispatch, and not by luck -- carrying
- * tagmodify_mask and origin_extra_mask ON the event, earlier in this epoch, is
- * what made it so.
+ * tagmodify_mask and origin_extra_mask ON the event is what makes it so.
  *
  * LOADER SCOPE THROUGHOUT: every bit is a module bit from GetModuleBit. Tag
  * bits never appear here; OriginScopeMask is the conversion.
@@ -1325,7 +1303,7 @@ ETCS::TagMask ETCS::EventNode::LoaderStream::mask_for(
  * unrelated indices into one word. A TagModify only reaches this
  * stream from loader-compiled code, whose TAG_MASK is never
  * assigned (no ETCS_TAG_DECLARE in a loader build) and so already
- * fail-shut to all() -- the same answer, now on purpose.
+ * fail-shut to all() -- the same answer, on purpose.
  */
             return ETCS::TagMask::all();
         /*
@@ -1365,17 +1343,16 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
  */
     ETCS::Cross();
     /*
- * NO HANDLER BELOW RELEASES ITS CALLER. Every completion store moved to
+ * NO HANDLER BELOW RELEASES ITS CALLER. Every completion store is in
  * on_emit (EventNode.h), called when this event's slot commits -- because
  * releasing a blocked caller IS the commit, and ordering it is the job.
  *
- * That retires a bug class this file was full of: a completion store woke
- * the caller, the caller returned, its stack frame (where evt lives) was
+ * A completion store in a handler is a bug class: the store wakes
+ * the caller, the caller returns, its stack frame (where evt lives) is
  * reused, and anything read from evt afterwards -- sendAckIfNeeded's
- * evt.reply_to, most famously -- was garbage. One reproduced SIGSEGV,
- * latent in every other case. It cannot recur: the flag is not set until
- * this function has returned, so evt is alive throughout. sendAckIfNeeded's
- * position is now taste, not safety.
+ * evt.reply_to, for one -- is garbage. Here the flag is not set until
+ * this function has returned, so evt is alive throughout, and
+ * sendAckIfNeeded's position is taste, not safety.
  */
     DLInEvent& evt = *ref.ptr;
     switch (evt.kind)
@@ -1392,7 +1369,7 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
  * function pointer can't capture arbitrary constructor
  * args). conjugate_key still carries "module:tag" in the
  * usual form; only the attachModule step is needed here.
- * attachModule now returns success/failure rather than a
+ * attachModule returns success/failure, not a
  * reference -- evt.prebuilt_entity is already the correct
  * entity to hand back on success, no different than what
  * it was handed in as.
@@ -1447,7 +1424,7 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
                                 evt.conjugate_key, evt.addtag_trampoline);
             sendAckIfNeeded(evt);
             /*
- * rid_out relaxed, here; ready_out is the release and moved to
+ * rid_out relaxed, here; ready_out is the release and is stored by
  * on_emit. The caller's acquire-load of it publishes this write
  * along with everything else the handler did.
  */
@@ -1457,17 +1434,15 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
         case DLInEvent::Kind::EntityUnload:
         {
             /*
- * Both the root case (reached when ~Entity() couldn't call
- * entityUnloadImpl directly -- wasn't already on this
- * ordering thread) and the explicit child-target case (e.g.
- * removeTag's entity-relation deletion) now converge on the
+ * Both the root case and the explicit child-target case (e.g.
+ * removeTag's entity-relation deletion) converge on the
  * same call: entityUnloadImpl determines target's correct
  * parent arena and delegates to MemoryArena::deleteEntity,
  * which is the ONLY thing that actually runs target's own
  * destructor at all -- nothing destructs an arena-resident
  * entity except through this explicit path, so target is
- * always still fully alive at this point; there's no longer
- * an "already destructed" case to distinguish here.
+ * always still fully alive at this point; there is no
+ * "already destructed" case to distinguish here.
  */
             entityUnloadImpl(evt.unload_target, evt.unload_delete_children);
             sendAckIfNeeded(evt);
@@ -1489,11 +1464,10 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
  * Masked all() by mask_for, not evt.tagmodify_mask -- see that
  * case for why tag bits stay out of a loader-scope mask.
  *
- * The read-before-store discipline this function used to follow is
- * gone with it: nothing here stores a completion flag, on_emit does
+ * Nothing here stores a completion flag: on_emit does
  * once the slot may commit, and the event stays alive until then
- * for the very reason the discipline existed -- a caller cannot pop
- * its frame while spinning on a flag nobody has set.
+ * -- a caller cannot pop its frame while spinning on a flag
+ * nobody has set.
  */
             // Re-resolved by RID: an entity retired while this sat in the ring is refused.
             ETCS::Entity* const live = etcs_tagmodify_target(evt);
@@ -1540,37 +1514,19 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
             if (!evt.request_unload_recheck)
             {
                 /*
- * Initial, non-blocking fire -- unchanged in spirit: never
- * block THIS ordering thread for the 100ms delay. What
- * changed is .detach() -> tracked via
- * PendingUnloadRegistry (this file), and the spawned
- * thread now WAITS for its own recheck to genuinely
+ * Initial, non-blocking fire: never
+ * block THIS ordering thread for the 100ms delay. The
+ * delay runs on a thread tracked via
+ * PendingUnloadRegistry (this file), never detached, and
+ * that thread WAITS for its own recheck to genuinely
  * finish before returning, via a stack-local done flag
  * (request_unload_done) rather than firing the recheck
- * and forgetting about it entirely.
- *
- * This closes a real, reproduced SIGSEGV: a detached
- * thread has no handle ANYWHERE, so nothing -- including
- * the process's own normal exit path -- could ever wait
- * for it. SIGINT during interactive navigation causes
- * ~Root() to fire a SYNCHRONOUS vacate (ChangeModuleEvent)
- * that itself fires THIS non-blocking RequestUnloadEvent;
- * ~Root() returns the instant the vacate is acknowledged,
- * with no idea the asynchronous recheck it just triggered
- * hasn't even started yet. The REPL loop then
- * exits (interrupt flag still set) and main() returns,
- * letting the process's own exit sequence proceed
- * concurrently with -- and easily outrun -- that
- * still-pending recheck's own eventual dlclose() on a
- * module whose worker threads may still be mid-flight.
- * Tracking this thread (and joining every tracked entry
- * from drive_main_loop_then_exit, CommandExecutor.h, right
- * alongside shutdown_detached_executors()) closes that
- * window: the process is never allowed to actually exit
- * while any recheck is still in progress. An empty
- * registry -- nothing was ever mid-unload, the
- * overwhelmingly common case -- joins nothing and costs
- * nothing.
+ * and forgetting about it entirely. Every tracked entry
+ * is joined from drive_main_loop_then_exit
+ * (CommandExecutor.h), so the process is never allowed to
+ * actually exit while any recheck is still in progress --
+ * see PendingUnloadRegistry's own comment for what
+ * a detached thread does here.
  */
                 // spawn(), not track(): refused once join_all() has run,
                 // which is what keeps a last-gasp vacate during static
@@ -1580,8 +1536,7 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
                 {
                     ::std::this_thread::sleep_for(::std::chrono::milliseconds(100));
                     /*
- * Stack-allocated, unlike the old heap-allocated
- * recheck_evt -- safe now specifically because this
+ * Stack-allocated -- safe specifically because this
  * thread blocks on `done` below before its own frame
  * ever pops, exactly the same stack-lifetime contract
  * every OTHER synchronous DLInEvent-based call in this
@@ -1613,11 +1568,9 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
                              << "' unload recheck skipped -- the process is past its join "
                                 "barrier, so the mapping goes with the exit.");
                 /*
- * This event (the FIRST fire) is still heap-allocated by
- * RequestUnloadEvent::operator()() -- delete it here,
- * exactly as before. Only the RECHECK event's own
- * allocation strategy changed (heap -> stack), not this
- * one's.
+ * This event (the FIRST fire) is heap-allocated by
+ * RequestUnloadEvent::operator()() -- delete it here.
+ * Only the RECHECK event is stack-allocated.
  * No completion: heap-allocated by
  * RequestUnloadEvent::operator()() with nothing waiting on it.
  * The RECHECK fire below has the blocked thread behind it.
@@ -1631,13 +1584,8 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
  * thread's own while(!done) spin), not heap-allocated the
  * way the first fire's own event is. NEVER delete this one:
  * its owning thread's own stack frame is what releases it,
- * once the store below wakes that thread's own spin and lets
- * it return. Every read of `evt` happens BEFORE the store,
- * never after -- the same ordering discipline this session's
- * TagModifyEvent fix (Entity.h) already established, for
- * exactly the same reason: signalling completion first and
- * reading the event's own fields afterward risks reading
- * memory the other side has already reclaimed.
+ * once on_emit's store wakes that thread's own spin and lets
+ * it return.
  */
             requestUnloadImpl(target);
             return {ETCS::DispatchKind::Inline, &evt};
@@ -1721,12 +1669,8 @@ void ETCS::EventNode::LoaderStream::claimLifetime(ETCS::Module* global_mod, ETCS
  * Explicit hand-off, not a search result: the current owner
  * being Root-kind means it was never spawned through the
  * ontology dispatch system at all -- i.e. it's a bootstrap
- * entity, not a real, dispatchable type. This is the direct,
- * structural version of a check that used to be inferred from a
- * side-channel string field (whether the current owner's own
- * source tag was empty) -- now that Root and Entity are
- * genuinely distinct types rather than one polymorphically
- * masquerading as the other, "is the current owner a bootstrap
+ * entity, not a real, dispatchable type. Root and Entity are
+ * genuinely distinct types, so "is the current owner a bootstrap
  * Root" is something LifetimeOwner::kind can just say directly,
  * with no heuristic involved.
  *
@@ -1776,7 +1720,7 @@ void ETCS::EventNode::LoaderStream::claimLifetime(ETCS::Module* global_mod, ETCS
  *      happen, exactly once per module name for the whole process.
  *
  *   3. entity.module().parent = global_mod, unconditionally -- every
- *      attach is now structurally just a forwarding proxy.
+ *      attach is structurally just a forwarding proxy.
  *
  *   4. If global_mod->lifetime_owner is vacant, THIS entity/Root claims
  *      it: is_lifetime_owner = true, lifetime_owner = entity. Otherwise
@@ -1789,13 +1733,11 @@ void ETCS::EventNode::LoaderStream::claimLifetime(ETCS::Module* global_mod, ETCS
  * Root has no dispatch surface at all -- Root::changeModule() and every
  * bootstrap call site pass "" unconditionally). Ordering-thread only.
  *
- * Returns success/failure rather than a reference now: the only caller
- * that ever propagated the old ETCS::Entity* return value as something
- * further used was loadImpl's own vacant-branch tail, which already
- * holds the exact same pointer it passed in as `entity` -- there was
- * never any information in the return value a caller didn't already
- * have. Returning bool removes an awkward ambiguity a two-kind `entity`
- * parameter would otherwise create for the return type too.
+ * Returns success/failure, not the entity: a caller already
+ * holds the exact same pointer it passed in as `entity`, so a returned
+ * one would carry no information the caller doesn't already
+ * have. Returning bool also avoids the ambiguity a two-kind `entity`
+ * parameter would otherwise create for the return type.
  */
 bool ETCS::EventNode::LoaderStream::attachModule(
     const ::std::string& module_name, ETCS::LifetimeOwner entity,
@@ -1848,8 +1790,7 @@ bool ETCS::EventNode::LoaderStream::attachModule(
  * ::std::terminate -- killing every future Load/Resolve/Destroy/
  * AddTag/ChangeModule. A caller's try/catch around its blocking
  * evt() cannot help: it enqueues and spins on an atomic, and the
- * throw is on a different thread. That is exactly what crashed the
- * navigator on `Root> exot`.
+ * throw is on a different thread.
  *
  * NOT the class of failure RegisterDynamicLoader's abort() guards:
  * that one covers a module that loaded and then violated a
@@ -1980,8 +1921,8 @@ bool ETCS::EventNode::LoaderStream::attachModule(
  * unmapLibrary, not a bare close: reaching this catch from
  * catalogTypes/discoverActions means registerLoader ALREADY
  * completed, so the module's ordering thread is running and its
- * ridMap rows are already absorbed. Closing bare stranded the
- * thread (dlclose then hangs joining it in ~EventStream) and left
+ * ridMap rows are already absorbed. Closing bare strands the
+ * thread (dlclose then hangs joining it in ~EventStream) and leaves
  * those rows pointing into unmapped memory. A missing _Make or
  * _List export on a declared tag is enough to get here.
  */
@@ -1998,8 +1939,8 @@ bool ETCS::EventNode::LoaderStream::attachModule(
     /*
  * Register any Root attaching here as a hand-off candidate for this
  * module, regardless of path (bootstrap, ordinary resolve, or
- * Root::changeModule()) -- previously only changeModuleImpl did this,
- * leaving ordinarily-attached Roots invisible to findRootCandidate.
+ * Root::changeModule()) -- a Root left unregistered would be
+ * invisible to findRootCandidate.
  * Only reached once per (root, module): already_valid above returns
  * early on every later attach for the same pair.
  */
@@ -2032,8 +1973,7 @@ bool ETCS::EventNode::LoaderStream::attachModule(
  * branch (after a raw _Make, which bypasses ModuleBundle
  * entirely), and spawn<T>'s prebuilt path via
  * on_event's Kind::Load. Wiring it at each of those instead would
- * be three places to keep in agreement, and the bootstrap branch
- * is exactly the one an earlier pass missed.
+ * be three places to keep in agreement.
  *
  * Idempotent by construction: a second attach for the same pair
  * returns early at the already_valid check far above, so this
@@ -2056,7 +1996,7 @@ bool ETCS::EventNode::LoaderStream::attachModule(
         else
         {
             /*
- * Now a hard failure, not a note. Every entity must be reachable
+ * A hard failure, not a note. Every entity must be reachable
  * by a signal; an entity with no provider and no dispatch table
  * is one that will sit through an interrupt indefinitely, and
  * this branch is the only way a root-level entity can end up
@@ -2129,7 +2069,7 @@ void ETCS::EventNode::LoaderStream::changeModuleImpl(
         return; // relinquish-only
  
     /*
- * attachModule registers root itself on success now -- no separate
+ * attachModule registers root itself on success -- no separate
  * call needed here.
  */
     attachModule(target_module, root, ""); // Root* -> LifetimeOwner
@@ -2139,9 +2079,9 @@ void ETCS::EventNode::LoaderStream::changeModuleImpl(
  * entityUnloadImpl - THE Kind::EntityUnload handler. Determines target's
  * correct parent arena and delegates to MemoryArena::deleteEntity, which
  * is the ONLY thing that actually runs target's own destructor at all
- * now (via its own run_entity_delete callback -- see registerDtor<T>'s
- * own comment, MemoryArena.h). No root-vs-child branching needed here
- * anymore: deleteEntity's own callback handles both cases internally
+ * (via its own run_entity_delete callback -- see registerDtor<T>'s
+ * own comment, MemoryArena.h). No root-vs-child branching needed here:
+ * deleteEntity's own callback handles both cases internally
  * (module-root election-and-evoke, or child reparent-and-evoke). Always a genuine Entity* -- Root
  * never reaches this at all (see EntityUnloadEvent's own comment,
  * EventNode.h).
@@ -2152,8 +2092,7 @@ void ETCS::EventNode::LoaderStream::changeModuleImpl(
  *   calling MemoryArena::getInstance() directly from loader-compiled
  *   code (this function's own compilation context), which would resolve
  *   to the LOADER's own arena instead of whichever module target
- *   actually lives in -- the same cross-DSO hazard this session traced
- *   and fixed elsewhere for event routing.
+ *   actually lives in.
  *
  *   CHILD (parent_ != nullptr): the arena its record is in -- its
  *   parent's, or for a module root (a child made under another module's
@@ -2190,7 +2129,7 @@ void ETCS::EventNode::LoaderStream::requestUnloadImpl(ETCS::Module* target)
     }
  
     /*
- * Second resolution moment, now covering Roots too: root_registry
+ * Second resolution moment, covering Roots too: root_registry
  * holds EVERY Root that ever attached to this module (attachModule's
  * own registerRoot call, unconditional -- not only whichever one
  * happened to claim ownership), so an ordinary proxying Root that
@@ -2218,9 +2157,9 @@ void ETCS::EventNode::LoaderStream::requestUnloadImpl(ETCS::Module* target)
         << "' RequestUnload recheck: still vacant after the delay -- "
            "unloading now.");
     // Loader-side bookkeeping first: nothing new can find this module while
-    // its mapping is being torn down. (The signal-raise that used to sit here
-    // is unmapLibrary's step 1 now -- see its comment for why it is
-    // module-scoped rather than process-wide.)
+    // its mapping is being torn down. (The signal-raise is unmapLibrary's
+    // step 1 -- see its comment for why it is module-scoped rather than
+    // process-wide.)
     module_registry.erase(module_name);
     // Before the library goes: the trampoline it holds lives in that DSO.
     ETCS::module_log_nodes().erase(module_name);
@@ -2228,8 +2167,8 @@ void ETCS::EventNode::LoaderStream::requestUnloadImpl(ETCS::Module* target)
     type_catalog_registry.erase(module_name);
 
     /*
- * The ridMap purge, _Cleanup and close that used to be open-coded here are
- * now unmapLibrary's steps 2-4 (Bundles.h) -- same sequence, one copy, so
+ * The ridMap purge, _Cleanup and close are unmapLibrary's steps 2-4
+ * (Bundles.h) -- one copy of the sequence, so
  * attachModule's failure paths get it too. The registry erases above stay
  * here: they are the LOADER's bookkeeping, not the module's mapping.
  */
@@ -2240,7 +2179,7 @@ void ETCS::EventNode::LoaderStream::requestUnloadImpl(ETCS::Module* target)
  * sendAckIfNeeded - see its own declaration comment (EventNode.h). A
  * no-op if evt.reply_to is null (loader-originated call). Otherwise
  * enqueues a Kind::Ack onto reply_to->stream and returns -- see the body
- * below for why it no longer waits, and why the event is heap-allocated.
+ * below for why it does not wait, and why the event is heap-allocated.
  */
 void ETCS::EventNode::LoaderStream::sendAckIfNeeded(DLInEvent& evt)
 {
@@ -2249,20 +2188,18 @@ void ETCS::EventNode::LoaderStream::sendAckIfNeeded(DLInEvent& evt)
  * Heap-allocated, deliberately -- the identical reasoning
  * RequestUnloadEvent::operator()() already documents: enqueue() copies only
  * the 8-byte POINTER, never the event's own contents, and nothing blocks
- * here any more, so a stack-allocated DLInEvent would already be dead by
+ * here, so a stack-allocated DLInEvent would already be dead by
  * the time the consuming ordering thread ever read it. ModuleProxy::
  * on_event's own Kind::Ack case is this allocation's terminus.
  *
- * NO LONGER BLOCKS on an ack_done flag. That wait was a synchronous,
- * cross-stream round-trip performed from INSIDE on_event, and it deadlocked
- * outright: this ordering thread sat here waiting for an Ack the module's
- * own ModuleProxy could not reach, because ModuleProxy was itself parked
- * waiting for an earlier sequence that this very in-flight event was still
- * holding open -- two ordering threads each waiting on the other, with the
- * originating caller spinning on its own completion flag behind them (a
- * real, reproduced hang: 1.5M progressiveYield spins into the watchdog).
- * The ack is a sync point for the RECEIVING side; the loader never needed
- * its completion, so it no longer waits for one.
+ * DOES NOT BLOCK on the ack. The ack is a sync point for the RECEIVING
+ * side; the loader does not need its completion. Waiting for it is a
+ * synchronous, cross-stream round-trip performed from INSIDE on_event, and
+ * it deadlocks outright: this ordering thread sits here waiting for an Ack
+ * the module's own ModuleProxy cannot reach, because ModuleProxy is itself
+ * parked waiting for an earlier sequence that this very in-flight event is
+ * still holding open -- two ordering threads each waiting on the other, with
+ * the originating caller spinning on its own completion flag behind them.
  */
     DLInEvent* ack_evt = new DLInEvent();
     ack_evt->kind = DLInEvent::Kind::Ack;
@@ -2276,10 +2213,10 @@ void ETCS::EventNode::LoaderStream::sendAckIfNeeded(DLInEvent& evt)
 /*
  * resolveImpl - attaches a module to the given entity's or Root's own
  * .module_ slot, with no spawn_tag: proxy onto the live anchor if one
- * exists, or attachModule's bootstrap path if vacant. A thin wrapper now
- * that both "resolve" and "spawn" ultimately go through the same, single
- * attach path - there is no separate transient-browse mechanism anymore
- * (bindModule, formerly here, is gone). A resolve-only call (no type
+ * exists, or attachModule's bootstrap path if vacant. A thin wrapper:
+ * both "resolve" and "spawn" ultimately go through the same, single
+ * attach path - there is no separate transient-browse mechanism.
+ * A resolve-only call (no type
  * being spawned from the module) is exactly attachModule with an empty
  * spawn_tag: attachModule's own tail (entity.setModuleSource/addTag) is
  * gated on spawn_tag being non-empty, so passing "" here correctly
@@ -2333,8 +2270,8 @@ ETCS::Entity* ETCS::EventNode::LoaderStream::loadImpl(
         /*
  * ModuleBundle::operator()() above already constructed the
  * entity and wired its dispatch table (setModuleSource/addTag) --
- * it does NOT touch the entity's own module_ member at all (that
- * predates Module becoming an Entity member). Without this call,
+ * it does NOT touch the entity's own module_ member at all.
+ * Without this call,
  * result->module_ stays completely vacant -- no library_handle,
  * no module_arena, nothing -- which is exactly what a stream
  * dispatch reading module_arena/signal wiring out of it would
@@ -2392,9 +2329,8 @@ ETCS::Entity* ETCS::EventNode::LoaderStream::loadImpl(
  * bootstrap_root's own module_ may or may not have claimed
  * lifetime_owner already; either way this entity ends up correctly
  * attached, claiming lifetime_owner itself only if it's still
- * vacant). attachModule returns success/failure now, so the entity
- * pointer this function already holds is what gets returned, not
- * whatever attachModule itself would have handed back.
+ * vacant). attachModule returns success/failure, so the entity
+ * pointer this function already holds is what gets returned.
  */
     if (!attachModule(module_name, entity, tag_type)) return nullptr;
     return entity;
@@ -2409,13 +2345,12 @@ ETCS::Entity* ETCS::EventNode::LoaderStream::loadImpl(
  * live Entity* BEFORE removing it from tracking, then delegates to
  * MemoryArena::deleteEntity on its correct parent arena -- the same
  * determination entityUnloadImpl uses (root: module_.parent->module_arena;
- * child: getParent()->getArena()). This is the actual fix for a real gap:
- * an earlier version of this function only ever removed the RID from the
- * module's own RIDList tracking, and NOTHING then triggered the entity's
- * own destructor at all -- the underlying object just sat in memory,
+ * child: getOwningArena()). Only removing the RID from the
+ * module's own RIDList tracking would leave NOTHING to trigger the entity's
+ * own destructor at all -- the underlying object would just sit in memory,
  * fully intact, until the whole arena eventually tore down on its own,
  * however much later that happened to be (sometimes not until process
- * exit). deleteEntity is what actually runs it now.
+ * exit). deleteEntity is what actually runs it.
  */
 bool ETCS::EventNode::LoaderStream::destroyImpl(const ::std::string& conjugate_key, ETCS::RID rid,
                                                  bool delete_children)
@@ -2448,20 +2383,17 @@ bool ETCS::EventNode::LoaderStream::destroyImpl(const ::std::string& conjugate_k
  */
     if (target) target->beginRetire();
     /*
- * Fan in -- the inverse of the fanout that published this entity, replacing the
- * loop that used to be here.
+ * Fan in -- the inverse of the fanout that published this entity.
  *
- * Why the removal matters, kept from what stood here: without it those lists
- * grow without bound in the module's root arena (measured at ~94MB over six
- * hours of one polling page), and every entry past the first is a dangling
+ * Why the removal matters: without it those lists grow without bound in the
+ * module's root arena, and every entry past the first is a dangling
  * Entity*, so anything iterating an aggregate walks freed memory.
  *
- * Why it is a call now: what was here walked getTags() and built "Module:Tag"
- * keys, while fanout inserts under the bare names getInterfaceFamilies()
- * returns. The two never named the same key, so the aggregates this was written
- * to clean were never cleaned by it. etcs_supertype_fanin reads the same
- * accessor the insert does and covers both scopes. Position unchanged: before
- * awaitQuiesced, while target still resolves.
+ * Why it is a call: fanout inserts under the bare names getInterfaceFamilies()
+ * returns, and etcs_supertype_fanin reads the same accessor the insert does
+ * and covers both scopes. A removal that walks getTags() and builds
+ * "Module:Tag" keys never names the same key, so it cleans nothing. Position:
+ * before awaitQuiesced, while target still resolves.
  */
     if (target) ETCS::etcs_supertype_fanin(target);
     // Presence was established by the invoke_contains check above, and fan-in
@@ -2495,38 +2427,20 @@ bool ETCS::EventNode::LoaderStream::destroyImpl(const ::std::string& conjugate_k
 }
  
 /*
- * addTagImpl - gives the child a real dispatch table before the trampoline
- * runs its typed_children_/module-registry bookkeeping, mirroring exactly
- * what ModuleBundle::operator()() already does for a top-level spawn
- * (result->addTag(tag, *this)) -- addTag<T>-created children were never
- * getting this. Without it, an addTag<T>-created entity's own `tags` map
- * stayed permanently empty: hasTag()/call()/getAllActions() all read that
- * map, so every addTag<T>-created entity (e.g. a per-connection
- * ConnectionState spawned by HTTPParser::Listen, per its own doc comment)
- * was fully visible and correctly counted via `list`/the module-level
- * RIDList registry the trampoline DOES populate, but completely uncallable
- * via .etcs or the REPL action menu.
- *
- * Resolution goes through type_owner_index (bare tag -> owning module
- * name), NOT through the parent's own module -- an earlier version of this
- * fix assumed the child shares its parent's module, which is wrong for any
- * cross-module addTag<T> relationship. The type itself is the correct key
- * into this machinery, exactly as it already is everywhere else in this
- * file (loadImpl, isTypedActionStream).
  * addTagImpl - gives the child a real dispatch table AND full module
  * identity (source/source_tag/source_module_) before the trampoline runs,
  * so an addTag<T> child is a first-class module citizen from birth:
  * dispatchable, menu-visible, staleness-checkable, identical to a
- * top-level spawn. This is what closes the original SocketConnectionState
- * REPL-invisibility bug - an addTag<T>-created connection is now callable
- * via .etcs and the REPL action menu, not merely list-visible.
+ * top-level spawn. Without the dispatch table its own `tags` map stays
+ * empty, and hasTag()/call()/getAllActions() all read that map: an
+ * addTag<T>-created connection would be list-visible but uncallable
+ * via .etcs and the REPL action menu.
  *
  * The TYPE is the resolution key (type_owner_index: bare tag -> owning
  * module), never the parent's module - cross-module addTag<T> is valid.
  * On a vacant registry we call attachModule DIRECTLY: we are already
  * on the ordering thread, so an event round-trip to ourselves would
- * deadlock (contrast Entity::operator delete's root case, which fires
- * EntityUnloadEvent precisely because it runs off-thread).
+ * deadlock.
  *
  * Uses `tag` (== T::TAG, set once at the addTag<T> call site - see
  * Entity.h) directly for the type_owner_index/catalog lookup, NOT
@@ -2655,19 +2569,19 @@ bool ETCS::EventNode::LoaderStream::isTypedActionStream(
  
 /*
  * -- ModuleProxy::on_event body ------------------------------------------------
- * Module scope only. Three cases now: TagModify is handled LOCALLY
+ * Module scope only. Three cases: TagModify is handled LOCALLY
  * (never forwarded - see TagModifyEvent's own comment for why); Ack is
  * the loader's own sync-back after finishing a memory-altering event for
- * this module (see DLInEvent::reply_to's own comment) - just signals
- * done, no actual work; anything else falls through to a forwarding path
- * that's now effectively dead code for the five memory-altering event
+ * this module (see DLInEvent::reply_to's own comment) - no actual
+ * work; anything else falls through to a forwarding path
+ * that's effectively dead code for the five memory-altering event
  * kinds (Load/Resolve/Destroy/AddTag/EntityUnload), since each of THEIR
- * own operator()() methods enqueues directly onto getLoader().stream now,
+ * own operator()() methods enqueues directly onto getLoader().stream,
  * never through this module's own stream at all - see each one's own
  * comment for why routing through a possibly-already-stopped local
- * stream first was the actual cause of a real hang this session traced
- * and fixed. The fallback remains only as a safety net for anything else
- * that might still target EventNode::getInstance().stream directly.
+ * stream first hangs. The fallback remains only as a safety net for
+ * anything else that might still target
+ * EventNode::getInstance().stream directly.
  */
 #ifndef ETCS_LOADER
  
@@ -2701,7 +2615,7 @@ ETCS::DispatchResult ETCS::EventNode::ModuleProxy::on_event(
  * The loader's own sync-back after finishing one of Load/Resolve/
  * Destroy/AddTag/EntityUnload for this module (see DLInEvent::
  * reply_to's own comment, EventNode.h, and sendAckIfNeeded's own
- * comment, DynamicLoader.h). Nothing to do but signal done - its
+ * comment, DynamicLoader.h). Nothing to do here - its
  * entire purpose is being ordered relative to whatever this
  * module's own ordering thread processes next, not any actual
  * work.
@@ -2709,9 +2623,9 @@ ETCS::DispatchResult ETCS::EventNode::ModuleProxy::on_event(
         ETCS_LOG("ModuleProxy", "Ack received from loader.");
         /*
  * Heap-allocated by sendAckIfNeeded; this is its terminus. Nothing
- * waits on an ack any more (see that function's own comment), so there
+ * waits on an ack (see that function's own comment), so there
  * is no completion flag to store -- being ordered on THIS module's own
- * ordering thread was always the ack's entire purpose.
+ * ordering thread is the ack's entire purpose.
  */
         delete &evt;
         return {ETCS::DispatchKind::Inline, nullptr};
@@ -2764,9 +2678,8 @@ inline void etcs_boot_runtime_threads()
  * Each module's node, through its own trampoline (EventNode::arm_runtime):
  * this starts the module's ordering thread AND its ThreadPool workers, both
  * of which are that image's own objects. ETCS::emscripten_deferred_module_nodes
- * is the list registerLoader filled -- the ETCS:: one, spelled out because a
- * second, global-scope definition of the same name once shadowed it here and
- * drained an always-empty list.
+ * is the list registerLoader filled -- the ETCS:: one, spelled out so that a
+ * global-scope definition of the same name cannot shadow it here.
  */
     for (ETCS::EventNode* mod_node : ETCS::emscripten_deferred_module_nodes())
     {
@@ -2793,13 +2706,13 @@ inline void etcs_boot_runtime_threads()
  * deferral was protecting against no longer holds and there is nothing left to
  * wait for.
  *
- * LEAVING THEM DEFERRED FOREVER WAS NOT A SAFE DEFAULT, it was a silent one. A
+ * LEAVING THEM DEFERRED FOREVER IS NOT A SAFE DEFAULT, it is a silent one. A
  * stream edge -- `producer() -> consumer()` -- enqueues onto this pool
  * (ETCS_MODULE_EXPORT_STREAM, ETCS_API.h), so with no workers the producer is
  * queued and never runs: the edge is stated, nothing refuses it, and no event
  * ever arrives. A window's input pump IS such an edge
- * (window_events.etcs: ProduceEvents -> ConsumeEvents), so on the web it was
- * accepted and dead. Arming here is what makes a detached pump actually pump.
+ * (window_events.etcs: ProduceEvents -> ConsumeEvents), so on the web it would
+ * be accepted and dead. Arming here is what makes a detached pump actually pump.
  */
     ETCS_LOG("ETCS", "[trace] etcs_boot: arming ThreadPool workers");
     ETCS::ThreadPool::getInstance().arm_emscripten_workers();
@@ -2813,7 +2726,7 @@ inline const bool _core_init = []() {
     WIRE_ROOT_SIGNAL_CONTEXT();
     /*
  * Single producer - LoaderStream consumer is the sole writer of ridMap,
- * active_bundles, and active_modules. Replaces the old shared_mutex.
+ * active_bundles, and active_modules.
  */
     ETCS::MemoryArena::getInstance();
     dynamicLoader.node = &ETCS::EventNode::getInstance();
@@ -2835,7 +2748,7 @@ inline const bool _core_init = []() {
  * with default visibility specifically so a dlopen'd module's own
  * static-init can dlsym(RTLD_DEFAULT, ...) it back independently, without
  * the loader calling into the module first. See ETCS_MODULE_EXPORT_MAIN's static-init
- * block (ETCS_API.h) for the module's half -- the two no longer wait on
+ * block (ETCS_API.h) for the module's half -- the two do not wait on
  * each other; each runs at its own natural moment (this one already ran,
  * as part of the loader's own process start, long before any dlopen;
  * the module's runs the instant dlopen() maps it). Deliberately not
@@ -2862,12 +2775,11 @@ void* ETCS_GetLoaderManifest()
  * across the dlopen boundary (extern "C") - an uncaught exception trying
  * to unwind through that boundary is exactly what "terminate called
  * without an active exception" looks like when the unwinder can't resolve
- * a handler on the other side (see this session's own notes on
- * -fvisibility=hidden hiding RTTI across it).
+ * a handler on the other side (-fvisibility=hidden hides RTTI across it).
  *
- * Both catch blocks below CRASH deliberately, rather than logging and
- * returning nullptr the way an earlier version of this did. That earlier
- * behavior let Module::registerLoader detect the null EventNode* and fail
+ * The catch blocks below CRASH deliberately, rather than logging and
+ * returning nullptr. Returning nullptr
+ * would let Module::registerLoader detect the null EventNode* and fail
  * the load "gracefully" - but graceful failure here is the wrong instinct:
  * ETCS scripts are meant to execute deterministically, and a module that
  * fails to load for a structural reason (the OS not having finished
@@ -2878,16 +2790,15 @@ void* ETCS_GetLoaderManifest()
  * that some later, unrelated line might behave differently around,
  * exactly the kind of thing determinism can't tolerate. Better to stop
  * the whole process here, loudly, with a message that names the actual
- * condition - which also surfaces what amounts to a third invariant this
- * session settled on: a root-hosted Module cannot be created and destroyed
+ * condition - which also surfaces what amounts to a third invariant:
+ * a root-hosted Module cannot be created and destroyed
  * repeatedly in a tight cycle; doing so risks racing the OS's own
  * asynchronous post-dlclose teardown, and the crash here is what makes
  * that impossible to do silently rather than merely slow.
  *
- * The manifest check is no longer done here. It used to run as this
- * function's first statement, fed a loader manifest pointer passed in as a
- * second argument -- moved to a static-init lambda in ETCS_MODULE
- * (ETCS_API.h) instead, which dlsym(RTLD_DEFAULT)s ETCS_GetLoaderManifest
+ * The manifest check is not done here. It runs in
+ * ETCS_MODULE_EXPORT_MAIN's static-init block
+ * (ETCS_API.h), which dlsym(RTLD_DEFAULT)s ETCS_GetLoaderManifest
  * back on its own the instant dlopen() maps this library. That runs before
  * this function is ever called (dlopen's static-init completes before
  * dlopen() itself returns to the loader), so by the time control reaches
@@ -2906,7 +2817,7 @@ extern "C" ETCS_API ETCS::EventNode* RegisterDynamicLoader(void* ptr)
         dynamicLoader.node = static_cast<ETCS::EventNode*>(ptr);
         ETCS_LOG("DynamicLoader", "Passed EventNode! " << ptr);
         /*
- * No signal wiring here. Re-registering ::std::signal() per module used to
+ * No signal wiring here. Re-registering ::std::signal() per module would
  * silently steal OS signal disposition from the loader (process-global,
  * last dlopen wins). The loader instead hands this module its real root
  * SignalContext* via RegisterRootSignalContext() below, called from
@@ -3022,9 +2933,9 @@ bool ETCS::drainEntityScopes(ETCS::Entity* target, const char* who)
 /*
  * -- Event operator() definitions ---------------------------------------------
  * Defined here - getLoader() and stream are fully resolved.
- * In loader scope: enqueues directly into LoaderStream.
- * In module scope: enqueues into ModuleProxy which re-enqueues into LoaderStream.
- * Either way the loader's consumer is the only fulfiller.
+ * In either scope: enqueues directly onto getLoader().stream, so the loader's
+ * consumer is the only fulfiller. TagModifyEvent is the exception: it orders
+ * on this side's own stream.
  */
  
 inline ETCS::Entity* ETCS::LoadEvent::operator()()
@@ -3049,7 +2960,7 @@ inline ETCS::Entity* ETCS::LoadEvent::operator()()
 #endif
     // Straight to the loader's own stream, never this side's own possibly
     // torn-down local one -- see EntityUnloadEvent below for the hang that
-    // routing memory-altering events through a dead local stream caused.
+    // routing memory-altering events through a dead local stream causes.
     if (!getLoader().stream.enqueue(DLInEventPtr{&evt}))
     {
         /*
@@ -3103,8 +3014,7 @@ inline bool ETCS::DestroyEvent::operator()()
     ETCS_ASSERT_NOT_ORDERING_THREAD("DestroyEvent");
     ETCS_ASSERT_NO_LIFETIME_HOLD("DestroyEvent");
     /*
- * THE expected drain point. `target` is optional only because the older
- * two-and-three-arg constructors predate it; when supplied, no caller has
+ * THE expected drain point. `target` is optional; when supplied, no caller has
  * to remember to signal-and-wait by hand, which is the whole point.
  */
     if (!ETCS::drainEntityScopes(target, "DestroyEvent")) return false;
@@ -3170,8 +3080,8 @@ inline ETCS::RID ETCS::AddTagEvent::operator()()
 /*
  * EntityUnloadEvent - blocking, same spin pattern as AddTagEvent. Fired
  * unconditionally from removeTag's own entity-relation deletion
- * (tagModifyImpl, Entity.h) -- its only remaining caller now that
- * ~Entity() no longer triggers anything itself (see entityUnloadImpl's
+ * (tagModifyImpl, Entity.h) -- its only caller:
+ * ~Entity() triggers nothing itself (see entityUnloadImpl's
  * own comment for why). By the time this returns, entityUnloadImpl has
  * determined target's correct parent arena and MemoryArena::deleteEntity
  * has fully run: election-and-evoke (module root) or reparent-and-evoke
@@ -3179,13 +3089,12 @@ inline ETCS::RID ETCS::AddTagEvent::operator()()
  * even starts, on the loader's own ordering thread.
  *
  * Targets getLoader().stream directly, never this side's own local
- * stream -- this is THE event whose old behavior (routing through
- * EventNode::getInstance(), which resolves to a MODULE's own, possibly
- * already-stopped ModuleProxy when fired from module-side code) caused
- * the original hang this session traced: an entity destructing during a
+ * stream. EventNode::getInstance() resolves to a MODULE's own, possibly
+ * already-stopped ModuleProxy when fired from module-side code, and
+ * routing through it hangs: an entity destructing during a
  * module's own atexit sweep would enqueue onto that same module's own,
  * by-then-dead ordering thread, and spin forever waiting for a done flag
- * nothing was left alive to set.
+ * nothing is left alive to set.
  */
 inline void ETCS::EntityUnloadEvent::operator()()
 {
@@ -3312,18 +3221,9 @@ inline bool ETCS::TagModifyEvent::operator()()
  * falling back to the type's whole TAG_CLOSURE while no frame has settled.
  * Resolved at the EMIT site and never by the handler -- see
  * DLInEvent::tagmodify_mask's own comment (EventNode.h) for why that lookup
- * was outright wrong on the loader's side.
+ * is outright wrong on the loader's side.
  */
-    evt.tagmodify_mask      = ETCS::CausalEdgeMask(target->myTagMask(),
-                                                   target->myTagClosure())
-                            | extra_mask;
-    /*
- * Fail shut. An empty mask means the emitting type has no contract identity
- * at all, and a type the ordering system has never heard of is the last
- * thing to grant independence from it -- same reasoning as DispatchResult.
- */
-    if (!evt.tagmodify_mask.any())
-        evt.tagmodify_mask  = ETCS::TagMask::all();
+    evt.tagmodify_mask      = ETCS::etcs_emit_mask(*target, extra_mask);
     /*
  * A REFUSED ENQUEUE ANSWERS "not mine", and that is the right answer: the
  * stream is already cleaning up, so there is no ordering left to join and
@@ -3410,11 +3310,11 @@ inline ETCS::Entity* ETCS::CreateEvent::operator()()
 #endif
  
 /*
- * RequestUnloadEvent - the non-blocking counterpart to the old, blocking
- * unload path (see its own declaration comment, EventNode.h, for the
+ * RequestUnloadEvent - non-blocking
+ * (see its own declaration comment, EventNode.h, for the
  * full reasoning). Enqueues DIRECTLY onto getLoader().stream regardless
  * of which side (loader or module) fires it -- the exact same reasoning
- * as EntityUnloadEvent's own fix earlier this session: EventNode::
+ * as EntityUnloadEvent's: EventNode::
  * getInstance() resolves to THIS side's own, potentially-already-torn-
  * down local instance when called from module-side code, never what's
  * actually needed here (the loader's own LoaderStream, which is where
@@ -3429,8 +3329,8 @@ inline ETCS::Entity* ETCS::CreateEvent::operator()()
  * destroyed (the enclosing function long since returned) by the time the
  * ordering thread gets to it -- a genuine use-after-free. on_event's own
  * Kind::RequestUnload case is responsible for deleting this heap
- * allocation once fully consumed, for both the initial fire and the
- * delayed recheck it spawns.
+ * allocation once fully consumed; the delayed recheck it spawns
+ * carries its own, stack-allocated event.
  */
 inline void ETCS::RequestUnloadEvent::operator()()
 {

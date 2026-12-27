@@ -51,6 +51,7 @@
 
 #include "Buffer.h"
 #include "MemoryArena.h"
+#include "CoreOwned.h"
 
 namespace ETCS
 {
@@ -123,12 +124,12 @@ public:
     void release(IOSubmission* p)
     {
         // Return the bytes, not just run the destructor. Without this the
-        // "pool" pools nothing: every submission permanently consumed
+        // "pool" pools nothing: every submission permanently consumes
         // sizeof(IOSubmission) from the module root arena, which at three
         // submissions per HTTP request (accept + recv + send) is ~2KB per
         // request -- invisible per request, tens of MB over a day of polling,
-        // and entirely independent of entity lifetime, which is why it
-        // survived every entity-teardown fix.
+        // and entirely independent of entity lifetime, so no entity
+        // teardown returns it.
         //
         // Destructor first, THEN release: releaseToFreeList memsets the
         // block, and the SignalContext/::std::function members must have
@@ -546,8 +547,8 @@ private:
     // io_uring_get_sqe bumps the SQ tail non-atomically and liburing gives no
     // thread-safety without SQPOLL. Every pool worker calls submit().
     ::std::mutex       submit_mutex_;
-    // Used only on the io_uring paths, which are compiled out everywhere
-    // io_uring is not (the browser included) -- so it is a live member of a
+    // Used only on the kernel IO backend paths, which are compiled out where
+    // there is none (the browser included) -- so it is a live member of a
     // Linux build and a dead one of a wasm build, and only the second gets to
     // say so.
     [[maybe_unused]] IOSubmissionPool sub_pool_;
@@ -582,18 +583,13 @@ public:
         // REVERSE of first-construction order, and nothing enforces which
         // of the two the rest of the codebase happens to touch first.
         //
-        // That's not a theoretical concern -- it's what a real, reproduced
-        // SIGSEGV traced back to: at process exit, if MemoryArena ever
-        // gets first-constructed AFTER ThreadPool (entirely possible,
-        // depending on which singleton some unrelated static initializer
-        // happens to touch first), MemoryArena is torn down FIRST at exit
-        // -- while ThreadPool's own worker threads are still alive and
-        // still capable of running a queued task that touches entity
+        // If MemoryArena were first-constructed AFTER ThreadPool (entirely
+        // possible, depending on which singleton some unrelated static
+        // initializer happens to touch first), it would be torn down FIRST
+        // at exit -- while ThreadPool's own worker threads are still alive
+        // and still capable of running a queued task that touches entity
         // memory, since ~ThreadPool() (the thing that actually stops and
-        // joins them) hasn't run yet. The crash traced to exactly that: a
-        // worker thread's own do_recv/send callback still executing,
-        // concurrently, while ~MemoryArena()'s static destructor was
-        // already mid-walk through the same arena's dtor chain.
+        // joins them) has not run yet.
         //
         // This line forces MemoryArena to always be constructed (and, by
         // the reverse rule, always destructed AFTER) before ThreadPool's
@@ -611,7 +607,9 @@ public:
         if (io_uring_queue_init(RING_ENTRIES, &ring_, 0) < 0)
             throw ::std::runtime_error("[IO] Failed to init io_uring");
 #elif defined(ETCS_IO_POLL)
-        wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        // The pool's, not the module's: the guard's sweep runs before this
+        // pool's last wake, and a swept wake fd is a wake that never lands.
+        { ETCS::CoreOwned mine; wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); }
         if (wake_fd_ < 0)
             throw ::std::runtime_error("[IO] Failed to create the poll wake fd");
 #elif defined(_WIN32)
@@ -742,7 +740,7 @@ public:
     // long as this DSO is mapped.
     //
     // This is the CROSS-DSO half of the ordering problem the constructor
-    // below already solves intra-DSO by pinning MemoryArena ahead of itself.
+    // above already solves intra-DSO by pinning MemoryArena ahead of itself.
     // That trick works because both singletons are ours; it cannot reach the
     // loader's statics, which register with __cxa_atexit before this module
     // was ever dlopen'd and are therefore torn down after it.
@@ -808,13 +806,12 @@ public:
                 // Cancel EVERY pending io_uring operation on this fd, not just
                 // the first match -- plain flags=0 only retires one, which is
                 // fine for SocketConnectionState (at most one op in flight per
-                // connection) but silently left the rest of a multi-deep accept
-                // window (ConnectionManager::CloseConcrete, kAcceptWindow > 1)
-                // permanently un-retired: inflight_ decremented by exactly one
-                // and then never moved again, hanging the drain wait forever
-                // with both io_completion_loop threads parked on cqes that
-                // were never coming. IORING_ASYNC_CANCEL_ALL is what the
-                // comment above always claimed this did.
+                // connection) but silently leaves the rest of a multi-deep
+                // accept window (ConnectionManager::CloseConcrete,
+                // kAcceptWindow > 1) permanently un-retired: inflight_
+                // decrements by exactly one and then never moves again,
+                // hanging the drain wait forever with both io_completion_loop
+                // threads parked on cqes that are never coming.
                 io_uring_prep_cancel_fd(sqe, heap_sub->fd, IORING_ASYNC_CANCEL_ALL);
                 break;
         }

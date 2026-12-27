@@ -23,11 +23,13 @@
  *           The pair frame's inner face -- Causal gives each side a frame of
  *           the other; an Agent's frame of an Agent includes a frame of that
  *           one's frame.
- *   Next    reading the self frame: from `seq`, the next line about `about`
+ *   Next    reading its thoughts: from `seq`, the next line about `about`
  *           (its own RID for its own thoughts, a peer's for its model of them).
  *
- * ONE STORE. A model is not kept beside the self frame; it is in it. Each self
- * line's first 8 bytes are the RID it is about, the rest are the words.
+ * ONE STORE, AND IT IS THE AGENT'S. A model is not kept beside the agent's
+ * thoughts; it is among them. Each thought's first 8 bytes are the RID it is
+ * about, the rest are the words. Causal keeps no line, so the words are held
+ * here, and the self frame holds their count and chain.
  *
  * THE GAP IS A QUESTION. Between an agent's model of another and that other's
  * own self lies the gap that pairing narrows. Only a witness that holds both
@@ -44,8 +46,8 @@ public:
 
     virtual bool Think(const ETCS::Buffer& line) = 0;
     virtual bool Model(uint64_t peer, const ETCS::Buffer& line) = 0;
-    // From `seq` on, the next self-frame line about `about`: its words in
-    // `out`, `seq` moved past it. False when there is none.
+    // From `seq` on, the next thought about `about`: its words in `out`,
+    // `seq` moved past it. False when there is none.
     virtual bool Next(uint64_t about, uint64_t& seq, ETCS::Buffer& out) = 0;
 };
 

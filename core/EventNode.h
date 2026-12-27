@@ -106,10 +106,9 @@ struct DLInEvent
     // Resolve and Destroy (int8_t); every other kind signals with a bare bool
     // and writes its outputs to their own slots.
     //
-    // It exists because releasing the caller moved into on_emit (emitting a
-    // slot IS the commit, and the commit is what the buffer orders). The
-    // handler still computes everything; it no longer decides when the caller
-    // may see it.
+    // It exists because on_emit releases the caller (emitting a slot IS the
+    // commit, and the commit is what the buffer orders). The handler computes
+    // everything; it does not decide when the caller may see it.
     uint64_t           release_value = 0;
     // Resolve: entity or Root whose module_ slot gets filled. LifetimeOwner
     // -- the navigator's own nav_root (a Root) and CommandExecutor's ordinary
@@ -177,11 +176,11 @@ struct DLInEvent
     // can be joined. Null on the first fire: its only job is to spawn the
     // recheck, and nothing waits on that.
     ::std::atomic<bool>* request_unload_done = nullptr;
-    // (ack_done removed.) The Ack carries no result slot at all now: nothing
+    // The Ack carries no result slot at all: nothing
     // waits on it. sendAckIfNeeded enqueues a heap-allocated Ack and returns
     // immediately, and ModuleProxy::on_event deletes it -- see sendAckIfNeeded's
-    // own comment (DynamicLoader.h) for the ordering-inversion deadlock the old
-    // blocking round-trip caused.
+    // own comment (DynamicLoader.h) for the ordering-inversion deadlock a
+    // blocking round-trip causes.
     // ChangeModule only — Root::changeModule()'s own event, and
     // ~Module()'s own relinquish-only use at natural Root destruction
     // (see EventNode::LoaderStream::changeModuleImpl's own comment,
@@ -227,7 +226,7 @@ struct LoadEvent : Event
     // built on the calling thread before this event fired (spawn<T>,
     // spawn<T>(arena)). Same principle addTagTrampoline<T> uses: construct
     // first, because a bare function pointer cannot capture arbitrary
-    // constructor arguments the way a lambda could. nullptr is the original
+    // constructor arguments the way a lambda could. nullptr is the
     // runtime-string path: resolve conjugate_key's tag via Make().
     ETCS::Entity* prebuilt = nullptr;
     // Set by the runtime-string spawn(module,tag,root) — the entity or
@@ -285,7 +284,7 @@ struct DestroyEvent : Event
     bool                 delete_children;
     ::std::atomic<int8_t>  result{-1}; // -1 = pending, 0 = false, 1 = true
     // Optional. Non-null enables the caller-thread scope drain in
-    // operator()(); null keeps the old behaviour byte-for-byte. Every real
+    // operator()(); null skips the drain. Every real
     // call site is a self-destroy that already holds the pointer -- but
     // resolving RID->Entity* means touching ridMap, which is ordering-thread
     // property, so the event cannot recover it on its own.
@@ -337,8 +336,8 @@ struct AddTagEvent : Event
 // commit independently.
 //
 // Acquired at the emit site rather than resolved by the HANDLER, and that
-// distinction is a fix rather than a refactor: the handler used to call
-// GetTagBit on whichever EventNode serviced the event, and the LOADER's own
+// distinction is load-bearing: a handler calling GetTagBit would ask
+// whichever EventNode serviced the event, and the LOADER's own
 // tag_bit_index is never populated there. See DLInEvent::tagmodify_mask.
 //
 // extra_mask is the only mask a CALLER supplies — TAG-scope bits beyond the
@@ -360,7 +359,7 @@ struct TagModifyEvent : Event
     ::std::atomic<bool> changed{false};
     // The fail-shut substitution an empty mask needs — a type with no tag
     // block, so nothing ever assigned its TAG_MASK — is made in operator()(),
-    // where the mask is now acquired. Kept out of TAG_MASK's own default,
+    // where the mask is acquired. Kept out of TAG_MASK's own default,
     // which must stay empty-until-assigned for ETCS_TAG_DECLARE's alias guard.
     TagModifyEvent(ETCS::Entity* t, const ETCS::Buffer& key, bool remove, Impl fn,
                     const ETCS::TagMask& extra = ETCS::TagMask{})
@@ -457,14 +456,13 @@ struct ChangeModuleEvent : Event
         : Event(target_module.c_str()), root(r) {}
     void operator()();
 };
-// RequestUnloadEvent — the non-blocking counterpart to the old, blocking
-// unload path. Fired from a per-entity Module token's own ~Module() the
-// moment it discovers it was the elected lifetime_owner AND no survivor
-// exists in its own module's arena to hand off to immediately (see
-// Module::~Module()'s own comment). Deliberately NOT waited on — enqueue
+// RequestUnloadEvent — the non-blocking unload request. Fired from
+// Module::promoteOrVacate the moment a token that was the elected
+// lifetime_owner has no survivor to hand off to immediately (see its
+// own comment, Bundles.h). Deliberately NOT waited on — enqueue
 // and return, full stop. This is what makes it safe to call from
 // anywhere, including synchronously inside a memory arena's own teardown
-// walk (exactly where the old, blocking EntityUnloadEvent path used to
+// walk (exactly where a blocking EntityUnloadEvent would
 // deadlock): there is no wait here for anything else to still be alive.
 // The loader runs the delay on a PendingUnloadRegistry thread rather than
 // blocking its ordering thread — see on_event's Kind::RequestUnload case.
@@ -532,13 +530,13 @@ public:
     // glance — plain ::std::unordered_map, default (heap) allocator. There's
     // exactly one of these per module, constructed and destructed as a
     // single static-lifetime unit alongside EventNode itself; arena-
-    // backing it bought nothing but a real hazard: EventNode::~EventNode()
-    // (= default) destructs this at dlclose()-time, well after
+    // backing it buys nothing but a real hazard: EventNode::~EventNode()
+    // destructs this at dlclose()-time, well after
     // Name##_Cleanup() has already explicitly torn the arena down --
     // meaning an ArenaMap's own bucket array would be living inside
     // already-munmap'd pages by the time this container tries to walk it.
-    // Managing that ordering explicitly (clearing it before teardown) was
-    // the first fix tried; removing the dependency entirely is the better
+    // Managing that ordering explicitly (clearing it before teardown) is
+    // one fix; removing the dependency entirely is the better
     // one, since heap memory's lifetime doesn't depend on MemoryArena's
     // teardown schedule at all. Written only from the EventStream consumer
     // thread — no external lock needed.
@@ -558,9 +556,7 @@ public:
  * point sits at a DIFFERENT OFFSET in a loader build than in a module build.
  * The loader reads this pointer out of a MODULE's EventNode, so it has to live
  * in the part of the layout both builds agree on: the prefix, with ridMap and
- * scope, which is exactly why those two were already the only things the
- * loader touched. Declared below the fork it was read as garbage and called --
- * a jump to 0x400000000, found the first time this ran.
+ * scope. Declared below the fork it would be read as garbage and called.
  */
     void (*set_log_to_file)(bool) = nullptr;
     bool (*get_log_to_file)()     = nullptr;
@@ -618,29 +614,27 @@ public:
  * the answer is a SET, and that is the whole reason this is a second structure
  * rather than more rows in the first.
  *
- * IT REPLACES THE "Module:Tag" PREFIX, and the prefix was the wrong fix for
- * the right problem. Qualifying the key did keep N providers' lists apart, but
- * it did it by encoding the distinction in a STRING that every reader then had
- * to parse back out -- and in a build where the module's map IS the loader's
+ * NO "Module:Tag" PREFIX, and the prefix is the wrong fix for the right
+ * problem. Qualifying the key does keep N providers' lists apart, but it does
+ * it by encoding the distinction in a STRING that every reader then has to
+ * parse back out -- and in a build where the module's map IS the loader's
  * map (a module compiled without -fvisibility=hidden under dylink, the kernel
- * path later) the prefixed row was a duplicate alias of a row already there
- * and every bare-family collect counted its members twice. Collapsing the
- * prefix fixed that and cost the distinction: `st.ridMap[name] = handle` is
- * an OVERWRITE, so with Deletable claimed by nine providers the loader's
- * mirror held whichever loaded last and resolve_in_family answered null for
- * the other eight.
- * Measured: an ImageSurface that resolved as a Deletable stopped resolving the
- * moment a LayoutProvider Layout existed.
+ * path later) the prefixed row is a duplicate alias of a row already there
+ * and every bare-family collect counts its members twice. Collapsing the
+ * prefix fixes that and costs the distinction: `st.ridMap[name] = handle` is
+ * an OVERWRITE, so with one family claimed by every provider the loader's
+ * mirror holds whichever loaded last and resolve_in_family answers null for
+ * the rest.
  *
- * So the distinction moves out of the key and into the structure. No prefix
+ * So the distinction is in the structure, not in the key. No prefix
  * anywhere, N rows per name; and in a build with one image the map is simply
  * EMPTY -- every lookup answers out of ridMap, and nothing is counted twice.
  * One shape, correct in both, rather than a spelling that is correct in one.
  *
  * THE MODULE NAME RIDES ALONG rather than being parsed off a key. It is what
- * unmapLibrary needs to drop exactly its own rows (dropping by NAME erased
- * whichever provider happened to own the row, which is how unloading one
- * module could take another's live list with it), and what the ambiguity
+ * unmapLibrary needs to drop exactly its own rows (dropping by NAME erases
+ * whichever provider happens to own the row, which is how unloading one
+ * module would take another's live list with it), and what the ambiguity
  * report needs to name the two providers a caller has to choose between.
  *
  * Declared here, immediately after ridMap, because this class has an
@@ -648,7 +642,7 @@ public:
  * MODULE's EventNode: a member added before the fork shifts both builds
  * identically, so the offsets the two sides agree on stay agreed. Added after
  * it, it would exist at one offset in a loader build and another in a module
- * one. See set_log_to_file's comment for what that cost last time.
+ * one. See set_log_to_file's comment for what that costs.
  */
     struct MirrorRow
     {
@@ -670,7 +664,7 @@ public:
     }
 
     // Drop every row `module` published. By MODULE, never by name -- the name
-    // is shared and dropping by it is what took other providers' live lists
+    // is shared and dropping by it takes other providers' live lists
     // down with an unload. Returns how many rows went, which is what the
     // teardown log reports.
     size_t DropMirror(const ETCS::Buffer& module)
@@ -697,19 +691,19 @@ public:
     // from that SAME string, so there's no hand-maintained duplicate to
     // drift out of sync.
     //
-    // NO LONGER ON THE DISPATCH PATH. A TagModifyEvent now carries its own
+    // NOT ON THE DISPATCH PATH. A TagModifyEvent carries its own
     // mask, stamped at the call site from the emitting type's static
     // TAG_MASK (WIRE_TYPE_IDENTITY, ETCS_API.h), computed at COMPILE time
-    // by ETCS::etcs_tag_index over the same Tags string. This map remains
+    // by ETCS::etcs_tag_index over the same Tags string. This map exists
     // for DecodeTagClosureMask -- naming which types were actually
     // colliding when diagnosing a reorder stall -- which is the one job
     // that genuinely needs the reverse mapping at runtime.
     //
-    // That split also fixed a real hole rather than merely moving work:
-    // RegisterTagBitIndex is only ever called from module-compiled code,
-    // so the LOADER's own copy of this map is permanently empty, and
-    // LoaderStream::on_event's old GetTagBit lookup returned an empty
-    // mask for every tag modification originating loader-side.
+    // Dispatch must not go through it: RegisterTagBitIndex is only ever
+    // called from module-compiled code, so the LOADER's own copy of this
+    // map is permanently empty, and a GetTagBit lookup in
+    // LoaderStream::on_event would return an empty mask for every tag
+    // modification originating loader-side.
     //
     // Populated exactly once, at static-init time, from module-compiled
     // code (see ETCS_MODULE_EXPORT_MAIN) — meaning it lands on THIS
@@ -717,13 +711,9 @@ public:
     // every other per-module static already does.
     ::std::unordered_map<::std::string, uint8_t> tag_bit_index;
     ::std::vector<::std::string>                 bit_tag_names; // reverse — index is the bit position
-    // Overflow is FATAL, not truncating. A tag past the budget used to get
-    // no entry here at all, so GetTagBit returned an empty mask, so
-    // acquire() set no blocked_by_ bits for it -- meaning two operations
-    // on the SAME type stopped serializing against each other. That is
-    // precisely the guarantee the mask exists to provide, lost silently,
-    // at dispatch time, several layers away from the declaration that
-    // caused it.
+    // Overflow is FATAL, not truncating: a tag past the budget would get no
+    // bit of its own, and two operations on that type would not be ordered
+    // by it.
     //
     // The real guard is the static_assert on the Tags string in
     // ETCS_MODULE_EXPORT_MAIN, which fails the BUILD. This is the backstop
@@ -745,12 +735,12 @@ public:
         }
     }
     // An empty mask if tag_name isn't in this module's own bit index. That
-    // still means "fully independent", and it is still the correct answer
+    // means "fully independent", and it is the correct answer
     // for a FOREIGN tag -- a different module has its own EventNode and
     // its own reorder buffer, so there is nothing here to order against.
-    // It is no longer reachable by overflow (see RegisterTagBitIndex), and
-    // no longer reachable by an empty loader-side index either, since
-    // dispatch no longer calls this at all.
+    // It is not reachable by overflow (see RegisterTagBitIndex), and
+    // not reachable by an empty loader-side index either, since
+    // dispatch does not call this at all.
     TagMask GetTagBit(const ::std::string& tag_name) const
     {
         auto it = tag_bit_index.find(tag_name);
@@ -812,7 +802,7 @@ public:
         // instant it's loaded — resolveImpl (a thin wrapper over
         // attachModule) publishes here on a vacant bootstrap exactly like
         // any other attachModule call does; there is no separate,
-        // unpublished "browse" path anymore.
+        // unpublished "browse" path.
         ArenaMap<::std::string, Module*> module_registry{
             ArenaAllocator<::std::pair<const ::std::string, Module*>>(
                 &MemoryArena::getInstance())};
@@ -851,7 +841,7 @@ public:
         // assignment relies on.
         //
         // Wraps at TAG_BITS (module TAG_BITS+1 shares module 1's bit,
-        // etc.), and the wrap stays deliberate here in a way it never was
+        // etc.), and the wrap is deliberate here in a way it cannot be
         // for tags: module count is genuinely unbounded, and sharing a
         // bit over-serializes two unrelated modules, which is slow and
         // correct. Tags could not use this trick, because there the
@@ -886,7 +876,7 @@ public:
         // cross-module stream call.
         //
         // reply_to->scope reads the MODULE's own EventNode across the dlopen
-        // boundary. Already done, by this same file: Module::registerLoader
+        // boundary. Already done, in DynamicLoader.h: Module::registerLoader
         // reads node->scope and node->ridMap off exactly this pointer. It is a
         // string literal in the module's .rodata, live as long as the module
         // is, and `scope` sits at the same offset in both the ETCS_LOADER and
@@ -1037,9 +1027,8 @@ public:
         // Attaches (or re-attaches) a module to an entity's or Root's own
         // .module_ slot with no spawn_tag — proxy onto the live anchor if
         // one exists, or the module's real anchor if vacant. A thin
-        // wrapper over attachModule now: there is no separate "transient
-        // browse" path anymore (bindModule, formerly here, is gone) — a
-        // module resolved this way is published to module_registry
+        // wrapper over attachModule: there is no separate "transient browse"
+        // path — a module resolved this way is published to module_registry
         // immediately, the same as any other attachModule bootstrap,
         // since a loaded .so must always correspond to exactly one
         // canonical registry entry the instant it's loaded, regardless
@@ -1068,8 +1057,8 @@ public:
         // than a genuine Entity, since Root has no dispatch surface at
         // all). Returns success/failure rather than the attached
         // reference -- every caller either already holds the reference it
-        // passed in, or only ever checked the old return value for
-        // null/non-null. Ordering-thread only.
+        // passed in, or only needs to know whether the attach
+        // succeeded. Ordering-thread only.
         bool          attachModule(const ::std::string& module_name,
                                     ETCS::LifetimeOwner entity,
                                     const ::std::string& spawn_tag);
@@ -1174,10 +1163,8 @@ public:
     // cleanupModule. __cxa_atexit is ONE global list torn down in reverse
     // registration order, and the loader's statics register before this module
     // was ever dlopen'd -- so the loader's MemoryArena is destroyed LAST and
-    // this EventNode FIRST. The exit-path ridMap.clear() therefore ran against
-    // a destroyed unordered_map: reproduced under ASan as a 104-byte
-    // heap-use-after-free in _Hashtable::clear(), writing into a bucket array
-    // already freed by __run_exit_handlers.
+    // this EventNode FIRST. An exit-path ridMap.clear() would therefore run
+    // against a destroyed unordered_map.
     inline static ::std::atomic<bool> s_alive{false};
     static bool alive() { return s_alive.load(::std::memory_order_acquire); }
 

@@ -8,6 +8,6 @@
 # them on one thread would reintroduce exactly the queueing the split removes.
 
 requires window [Window]
-requires scene [Drawable3D]
+requires scene [Drawable]
 
 window.ProducePointer() -> scene.ConsumeLook()

@@ -14,17 +14,18 @@ struct ProducerLiveness
 {
     /*
  * PRODUCER LIVENESS -- the one thing about a stream pair that neither
- * side could previously observe.
+ * side can observe without it.
  *
  * DEFINE_STREAM_FUNC_PRODUCE enqueues its body onto the MODULE's own
  * ThreadPool and returns immediately, which is what makes a produce
- * side concurrent at all. The consequence was that nothing anywhere
- * owned that body's lifetime: the loader's stream call blocks on the
+ * side concurrent at all. The consequence is that nothing else
+ * owns that body's lifetime: the loader's stream call blocks on the
  * CONSUMER, and the future it got back from the enqueue completes when
- * the TRAMPOLINE returns, not when the body does. So `the pair is
- * finished` meant one half of what every caller reads it as, and a
- * produce body kept running -- still holding `self` -- through the
- * teardown, the closure drain, and the Deletes that followed.
+ * the TRAMPOLINE returns, not when the body does. Without this flag
+ * `the pair is finished` would mean one half of what every caller reads
+ * it as, and a produce body would keep running -- still holding `self`
+ * -- through the teardown, the closure drain, and the Deletes that
+ * follow.
  *
  * This is the flag that makes the other half observable. Raised on the
  * trampoline's own thread BEFORE the enqueue (so it is already set when
@@ -103,10 +104,10 @@ struct SharedPage : ProducerLiveness
     /*
  * A TOMBSTONED PAGE IS A FAIL STATE, NOT AN ABORT.
  *
- * This was an assert, on the reasoning that a write after teardown is a
- * causal violation. It is -- but the process aborting is not what a caller
- * can do anything with, and a live body meeting a dead page stays reachable
- * wherever a pair is torn down without awaitProducers.
+ * A write after teardown is a causal violation, and still not an assert:
+ * the process aborting is not what a caller can do anything with, and a
+ * live body meeting a dead page stays reachable wherever a pair is torn
+ * down without awaitProducers.
  *
  * Nullptr is the answer every caller above already handles -- stageAndFlush
  * returns false, writeRaw returns false, and the produce loop ends the way it

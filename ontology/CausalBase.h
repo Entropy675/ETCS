@@ -4,6 +4,7 @@
 #include "Gate.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -14,17 +15,17 @@
  * CausalBase: the accounting of crossings, and nothing about what decides one.
  *
  * Rows on their own move both ways (Impulse, PoseUnder). What makes a crossing
- * history -- the tick, the frame lines, the witness -- is passing a Gate: every
+ * history -- the tick, the frames, the witness -- is passing a Gate: every
  * party's skin (a Gate claimed on the same type) that encloses one side and
  * not the other must be open, or nothing leaves.
  *
- * The family's whole state is here: the rows, the clock, and the records. A
+ * The family's whole state is here: the rows, the clock, and the accounts. A
  * concrete type adds physics by calling Impulse and Cross; it never writes the
- * rows or the records any other way, so the ledger and the record cannot drift
- * apart (both are written in the one place a crossing happens).
+ * rows or the accounts any other way, so the ledger and the accounts cannot
+ * drift apart (both are written in the one place a crossing happens).
  *
- * Frames are append only. A line is a Buffer copied in; it is never edited
- * or removed, and a read past the head is refused rather than clamped.
+ * An account only grows: a head and a chain, folded from each line as it
+ * passes. The line itself is not kept (Causal.h).
  */
 ETCS_SUPERTYPE_BASE(Causal)
 {
@@ -69,7 +70,7 @@ ETCS_SUPERTYPE_BASE(Causal)
             to->FrameUnder(me, line);
             // Siblings have a shared environment, and it witnesses the pair.
             // Across a standing edge the container is itself a party; its
-            // frame of the member is the record.
+            // frame of the member is the account.
             Causal_* env = Environment();
             if (env && env == to->Environment()) env->WitnessUnder(me, them, line);
         }
@@ -78,21 +79,20 @@ ETCS_SUPERTYPE_BASE(Causal)
         return true;
     }
 
-    uint64_t CausalTicks() const override
-    {
-        ::std::lock_guard<::std::recursive_mutex> lk(const_cast<CausalBase*>(this)->TreeMutex());
-        return m_ticks;
-    }
+    // One number, read without the tree's lock: finding that lock walks the
+    // parents, and an order made of clocks (AgentBase.h) is read by a parent
+    // that is holding its own list. Whoever needs the clock and the rows of
+    // one moment holds TreeMutex() for both.
+    uint64_t CausalTicks() const override { return m_ticks.load(::std::memory_order_relaxed); }
 
-    // Rows, clock, and the digest of every line appended here (Causal.h:
+    // Rows, clock, and the digest of every line that passed here (Causal.h:
     // values only; the members are the state surface's). The digest is folded
-    // at append time from the same call that appends, so it is the record and
-    // not a copy of it -- which is also why this costs the same however long
-    // the history: nothing here needs a cache.
+    // as the line passes, in the same call that adds to the account, so this
+    // costs the same however long the history: nothing here needs a cache.
     uint64_t CausalHash() override
     {
         ::std::lock_guard<::std::recursive_mutex> lk(TreeMutex());
-        uint64_t h = fixed_mix(m_rows.Hash(), static_cast<int64_t>(m_ticks));
+        uint64_t h = fixed_mix(m_rows.Hash(), static_cast<int64_t>(CausalTicks()));
         return fixed_mix(h, static_cast<int64_t>(m_story));
     }
 
@@ -121,39 +121,28 @@ ETCS_SUPERTYPE_BASE(Causal)
     {
         ::std::lock_guard<::std::recursive_mutex> lk(TreeMutex());
         auto it = m_frames.find(peer);
-        return it == m_frames.end() ? 0 : it->second.size();
+        return it == m_frames.end() ? 0 : it->second.head;
     }
 
     uint64_t FrameChain(uint64_t peer) override
     {
         ::std::lock_guard<::std::recursive_mutex> lk(TreeMutex());
-        auto it = m_chains.find(peer);
-        return it == m_chains.end() ? 0 : it->second;
-    }
-
-    bool FrameLine(uint64_t peer, uint64_t seq, ETCS::Buffer& out) override
-    {
-        ::std::lock_guard<::std::recursive_mutex> lk(TreeMutex());
         auto it = m_frames.find(peer);
-        if (it == m_frames.end() || seq >= it->second.size()) return false;
-        out = it->second[seq];
-        return true;
+        return it == m_frames.end() ? 0 : it->second.chain;
     }
 
     uint64_t WitnessHead(uint64_t a, uint64_t b) override
     {
         ::std::lock_guard<::std::recursive_mutex> lk(TreeMutex());
         auto it = m_witness.find(pairKey(a, b));
-        return it == m_witness.end() ? 0 : it->second.size();
+        return it == m_witness.end() ? 0 : it->second.head;
     }
 
-    bool WitnessLine(uint64_t a, uint64_t b, uint64_t seq, ETCS::Buffer& out) override
+    uint64_t WitnessChain(uint64_t a, uint64_t b) override
     {
         ::std::lock_guard<::std::recursive_mutex> lk(TreeMutex());
         auto it = m_witness.find(pairKey(a, b));
-        if (it == m_witness.end() || seq >= it->second.size()) return false;
-        out = it->second[seq];
-        return true;
+        return it == m_witness.end() ? 0 : it->second.chain;
     }
 
     // The topmost Causal entity's mutex. Recursive because a crossing holds it
@@ -170,18 +159,17 @@ ETCS_SUPERTYPE_BASE(Causal)
 
     void FrameUnder(uint64_t peer, const ETCS::Buffer& line) override
     {
-        m_frames[peer].push_back(line);
-        uint64_t& c = m_chains[peer];
-        c = fixed_mix(fixed_mix(c, static_cast<int64_t>(m_frames[peer].size())),
-                      static_cast<int64_t>(lineDigest(line)));
-        fold(peer, line);
+        const uint64_t d = lineDigest(line);
+        m_frames[peer].add(d);
+        fold(peer, d);
     }
 
     void WitnessUnder(uint64_t a, uint64_t b, const ETCS::Buffer& line) override
     {
         const auto k = pairKey(a, b);
-        m_witness[k].push_back(line);
-        fold(k.first ^ (k.second * 0x9e3779b97f4a7c15ull), line);
+        const uint64_t d = lineDigest(line);
+        m_witness[k].add(d);
+        fold(k.first ^ (k.second * 0x9e3779b97f4a7c15ull), d);
     }
 
     static const ETCS::Buffer& causalKey() { static const ETCS::Buffer k("Causal"); return k; }
@@ -195,8 +183,8 @@ ETCS_SUPERTYPE_BASE(Causal)
 
     // Asked, not composed: a body that has let go of what it holds has a skin
     // that will not open again, whatever its Gate says. The skin's one-way
-    // stages run open -> halted -> stopped -> released -> deleted; Halt is the
-    // Gate's own Close (ThreadedBase), Release is this, Delete takes the body.
+    // stages run open -> closed -> released -> deleted; Close is the Gate's
+    // own, Release is this, Delete takes the body.
     static const ETCS::Buffer& lifecycleKey() { static const ETCS::Buffer k("Lifecycle"); return k; }
     static bool releasedSkin(Causal_* c)
     {
@@ -259,7 +247,7 @@ private:
     Derived* self() { return static_cast<Derived*>(this); }
 
     /*
-     * A VALUE CHANGE STAYS AT THE BODY. Rows, clock and records are the value
+     * A VALUE CHANGE STAYS AT THE BODY. Rows, clock and accounts are the value
      * surface (Causal.h, CausalHash), so a write to them marks this body's own
      * observer edges and climbs nowhere: one hop, MarkObservedLocal. Only a
      * state change (a body entering or leaving, a tag) climbs, and the tag
@@ -267,10 +255,8 @@ private:
      * descends only where the state surface moved; a value that shifted under
      * an unmarked child is read by whoever asks that RID, and by nobody else.
      *
-     * Was Entity::markStateChange, which climbed to every Observable ancestor
-     * on every impulse and crossing -- every value change pushed up the state
-     * surface. A container that wants its members' values now holds its own
-     * Observe edge on them.
+     * A container that wants its members' values holds its own Observe edge
+     * on them.
      */
     static void valueChanged(Causal_* c)
     {
@@ -290,18 +276,29 @@ private:
         return d;
     }
 
-    void fold(uint64_t key, const ETCS::Buffer& line)
+    void fold(uint64_t key, uint64_t digest)
     {
-        const uint64_t d = lineDigest(line);
-        m_story = fixed_mix(fixed_mix(m_story, static_cast<int64_t>(key)), static_cast<int64_t>(d));
+        m_story = fixed_mix(fixed_mix(m_story, static_cast<int64_t>(key)), static_cast<int64_t>(digest));
     }
 
+    // One account of crossings: how many lines passed, and the chain over
+    // them in order.
+    struct Account
+    {
+        uint64_t head  = 0;
+        uint64_t chain = 0;
+        void add(uint64_t digest)
+        {
+            ++head;
+            chain = fixed_mix(fixed_mix(chain, static_cast<int64_t>(head)), static_cast<int64_t>(digest));
+        }
+    };
+
     OrderVector m_rows{};
-    uint64_t    m_ticks = 0;
+    ::std::atomic<uint64_t> m_ticks{0};   // written under the tree's lock
     uint64_t    m_story = 0;
-    ::std::map<uint64_t, ::std::vector<ETCS::Buffer>> m_frames;
-    ::std::map<uint64_t, uint64_t> m_chains;   // per frame: the chain over its lines
-    ::std::map<::std::pair<uint64_t, uint64_t>, ::std::vector<ETCS::Buffer>> m_witness;
+    ::std::map<uint64_t, Account> m_frames;                              // by peer
+    ::std::map<::std::pair<uint64_t, uint64_t>, Account> m_witness;      // by pair of members
     ::std::recursive_mutex m_tree_mu;
 };
 

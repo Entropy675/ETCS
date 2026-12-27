@@ -18,6 +18,13 @@ ifeq ($(OS),Windows_NT)
 else
     LIB_EXT := so
 endif
+# ace mingw make: Windows binaries from this host through MinGW-w64; they land
+# in bin/mingw/ so a tree that builds every target never mixes them with bin/.
+ifdef MINGW
+    export MINGW MINGW_TRIPLE
+    TARGET_DIR := ./bin/mingw
+    LIB_EXT    := dll
+endif
 # Web builds produce side modules named *.wasm. Host uname is still Linux
 # under emscripten, so LIB_EXT alone cannot name the artifact -- MODULE_EXTS
 # is every suffix a module target may leave in modules/<name>/.

@@ -60,7 +60,7 @@ Every entity carries a set of upper-case, origin-marked identifiers that answer 
 apart from — and in addition to — its own concrete `Module::Tag`. There are two kinds, and they
 behave differently, which matters as soon as anything checks them:
 
-- **Bare tags** — `Deletable`, `Gate`, `Parser` — are set once, when the entity is constructed,
+- **Bare tags** — `Deletable`, `Gate`, `Ephemeral` — are set once, when the entity is constructed,
   by whichever CRTP ancestor families its concrete type derives through. Fixed for the entity's
   whole life. Nothing a script can do adds or removes one; `unflag` reaches a completely separate,
   ordinary, freely-mutable set (see **Reserved operations**), never this one.

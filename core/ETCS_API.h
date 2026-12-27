@@ -53,10 +53,10 @@
  * THE MANIFEST CHECK IS DEFERRED, NOT SKIPPED, under emscripten -- see the
  * note on Name##_check_loader_manifest_ in ETCS_MODULE_EXPORT_MAIN for what
  * the deferral is about (re-entering the dynamic linker, not visibility) and
- * where it lands instead. It rode this macro as a SKIP until
- * -fvisibility=hidden made the comparison meaningful in the first place: with
- * shared visibility a module's getManifest() and the loader's could be the
- * same map, and the check compared a map with itself.
+ * where it lands instead. -fvisibility=hidden is what makes the comparison
+ * meaningful in the first place: with shared visibility a module's
+ * getManifest() and the loader's could be the same map, and the check would
+ * compare a map with itself.
  */
 
 #include <cstddef>  // size_t below: glibc brings it in through <vector>, musl does not
@@ -70,7 +70,7 @@ inline ::std::vector<void(*)()>& etcs_deferred_rid_registrars()
 /*
  * Returns HOW MANY ran, because otherwise nothing observable distinguishes
  * "deferred and flushed" from "skipped and lost" -- which is exactly the bug the
- * deferral fixes, and it was invisible in a browser log for precisely that
+ * deferral fixes, and it is invisible in a browser log for precisely that
  * reason. The caller logs the count.
  */
 inline size_t etcs_flush_deferred_rid_registrars()
@@ -112,7 +112,7 @@ inline size_t etcs_flush_deferred_rid_registrars()
 // same-type operations (which must serialize against each other) from
 // different-type ones (which may commit independently).
 //
-// The three ceilings were once independent numbers that quietly disagreed.
+// As independent numbers the three ceilings could quietly disagree.
 // Deriving them from one constant is what makes "the Tags string carries
 // exactly as many tags as the mask can represent" true rather than
 // approximately true.
@@ -146,23 +146,19 @@ inline size_t etcs_flush_deferred_rid_registrars()
 // that one is manifest/tag-discovery traffic; this is fds + one page
 // pointer + two pair masks + wrap-chain manifest + config.
 //
-// 2048 -> 4096 for the pair masks: TAG_WORDS uint64_t each as decimal text, so
-// up to 336 bytes together -- a sixth of the old budget, in a field that also
+// 4096 rather than 2048 for the pair masks: TAG_WORDS uint64_t each as decimal
+// text, so up to 336 bytes together -- a sixth of 2048, in a field that also
 // holds config. Cheaper than making config's headroom depend on tag count.
 #define MAX_MIRROR_TRANSPORT_SIZE       4096
 /*
  * HEADERS AND ANYTHING SIZED LIKE A HEADER. 64 KiB, which is what a request
  * line plus headers plus a parser accumulator actually needs.
  *
- * IT WAS RAISED TO 2 MiB and that was one constant doing four jobs. The reason
- * was real -- a .wasm asset is sent in ONE shot, so the send buffer had to hold
- * the whole binary -- but this macro also sizes the RECEIVE buffer, both TLS
- * ciphertext staging buffers, the HTTP parser's accumulator, and ETCS::NBuffer.
- * Measured: HttpServer.Start went from ~4 MiB to 160 MiB of committed RSS with
- * zero clients connected (8 pooled connections x ~16 MiB, memset in the
- * connection constructor so it is resident, not lazy), and sizeof(HtmlPage_)
- * went from 192 KiB to 6 MiB -- per entity, with FileHtmlPage creating one per
- * directory entry, in a bump arena that cannot reclaim them individually.
+ * ONE CONSTANT AT 2 MiB WOULD BE DOING FOUR JOBS. A .wasm asset is sent in
+ * ONE shot, so the send buffer has to hold the whole binary -- but this macro
+ * also sizes the RECEIVE buffer, both TLS ciphertext staging buffers, the HTTP
+ * parser's accumulator, and ETCS::NBuffer, per pooled connection and per
+ * entity that holds one.
  *
  * A CONSTANT IS THE WRONG SHAPE FOR ANY OF IT, which is why the split below is
  * a stopgap and says so. Two things replace it, and neither is a tuned number:
@@ -194,17 +190,12 @@ inline size_t etcs_flush_deferred_rid_registrars()
  * WHAT ONE SEND CALL MUST BE ABLE TO HOLD -- a whole response, headers and body
  * together, because there is no chunked path yet.
  *
- * 8 MiB, WHICH IS EXACTLY WHAT THE SEND BUFFER ALREADY HAD -- kSendBufSize was
- * ETCS_NETWORK_MAX_HEADER_SIZE * 4 against a 2 MiB macro. Stated as its own
- * number rather than as a multiple of the header size, because the multiple is
- * what tied the two together and made raising one raise the other.
+ * 8 MiB, AS ITS OWN NUMBER rather than as a multiple of the header size,
+ * because a multiple ties the two together and makes raising one raise the
+ * other.
  *
- * NOT a reduction. Splitting the constant must not quietly shrink the one
- * buffer the split exists to preserve: a 3 MiB etcs.wasm fits here and would
- * not have fitted a 2 MiB buffer, so picking the "tidier" number would have
- * turned a memory fix into a refusal to serve the very asset this was raised
- * for. The whole cost of the split lands on the four buffers that never needed
- * the room, and none of it on this one.
+ * NOT 2 MiB, the "tidier" number: a 3 MiB etcs.wasm fits here and would not
+ * fit a 2 MiB buffer, so the smaller number would be a refusal to serve it.
  *
  * A CEILING, not a target, once the send buffer can chunk and resize -- at
  * which point this stops being an allocation and becomes the refusal threshold
@@ -457,8 +448,8 @@ inline bool ETCS_SLEEP_MS(uint32_t ms)
 // myTagMask() is the virtual accessor Entity::addTag/removeTag reach it
 // through, since those are non-template members with no T in hand. Same
 // shape myTag()/getRID() already establish; Entity's own base implementation
-// returns an empty mask, so a type without this macro degrades to today's
-// behaviour rather than failing to compile.
+// returns an empty mask, so a type without this macro degrades to that
+// rather than failing to compile.
 #define WIRE_TYPE_IDENTITY(tag) \
 private: \
     const uint64_t m_rid = ETCS::generateRID<tag>(); \
@@ -473,7 +464,7 @@ public: \
      * Defaults to TAG -- right when they coincide and for a type with no tag \
      * block. ETCS_TAG_DECLARE overwrites it with the tag block's name, the \
      * only authoritative statement of contract identity; the CRTP family is \
-     * not one (PicoHTTPParser's is Parser, SocketConnectionState has two). \
+     * not one (PicoHTTPParser claims two, Ephemeral and Lifecycle).         \
      * \
      * Runtime, not constexpr: the typedef and the tag block are both parsed \
      * after this class. Assigned at static init, before any entity exists to \
@@ -539,9 +530,9 @@ public: \
 // for the locals ctx and root, auto registering ctx to globals.
 // Order matters: setParent must run BEFORE Root copies ctx by value, or
 // the copy stored inside root.ctx_ would be taken before parent
-// authority (interrupt_parent, etc.) was ever wired -- meaning
+// authority (`up`) was ever wired -- meaning
 // root.ctx_.isInterrupted() could never see a real SIGINT at all,
-// defeating the entire point of Root now carrying its own SignalContext.
+// defeating the entire point of Root carrying its own SignalContext.
 #define WIRE_CONTEXT()                          \
     ETCS::SignalContext ctx;                    \
     ctx.setParent(&ETCS::RootSignalContext());  \
@@ -596,7 +587,7 @@ public: \
 // to complete the "type provider" surface -- registering the family's own
 // aggregate presence and giving each constructed instance a legally-
 // resolvable interface pointer, without Entity.h (or this file) ever
-// needing to know any specific family (Parser_, Wrapper_, etc.) by name.
+// needing to know any specific family (Gate_, Wrapper_, etc.) by name.
 //
 // ETCS_SUPERTYPE_BASE(Name) opens an xxxBase.h's own CRTP class body,
 // publishing an aggregate RIDList<Name_*> for the family under the bare
@@ -664,15 +655,11 @@ public: \
     /* DEFERRED, NOT SKIPPED, and the difference is the whole family.       \
      * Under emscripten a module's static init runs while the loader is     \
      * still inside loadDynamicLibrary, so the publish waits for            \
-     * RegisterDynamicLoader (see ETCS_MODULE_STATIC_REACH_LOADER) -- but returning \
-     * early without queueing meant the family RIDList was never published  \
-     * AT ALL, and etcs_supertype_fanout skips any family its map has no    \
-     * row for. Every family insert silently did nothing in the browser:    \
-     * per-TYPE lists worked (they already deferred, so a shell resolved),  \
-     * and every resolve_in_family / collect_in_family / search_in_family   \
-     * answered null. That is the entire cross-family seam -- a camera      \
-     * found by family name, a surface, a device -- so it fails exactly     \
-     * when the render path starts asking, not when the shell does. */ \
+     * RegisterDynamicLoader (see ETCS_MODULE_STATIC_REACH_LOADER). Returning \
+     * early without queueing would leave the family RIDList unpublished,   \
+     * and etcs_supertype_fanout skips any family its map has no row for,   \
+     * so every resolve_in_family / collect_in_family / search_in_family    \
+     * would answer null. */ \
     inline bool _etcs_supertype_registered_##Name = []() { \
         if (!ETCS_MODULE_STATIC_REACH_LOADER) { \
             ETCS::etcs_deferred_rid_registrars().push_back(&_etcs_supertype_publish_##Name); \
@@ -715,11 +702,10 @@ public: \
 // own pasted token is required, not stylistic. `_implWork_##Type_##Name`
 // (single token `Type_` glued to the literal text) does NOT substitute the
 // Type parameter at all — `Type_` is a single identifier token that never
-// matches the macro parameter named `Type`, so it was silently emitting the
-// literal four characters "Type_" regardless of what was actually passed.
-// This was invisible for years because it only breaks when two DIFFERENT
-// types in the same module share an action name (both would generate the
-// identical symbol `_implWork_Type_ActionName`) — a collision the compiler
+// matches the macro parameter named `Type`, so it emits the literal
+// characters "Type_" whatever is passed, and two DIFFERENT types in the
+// same module that share an action name generate the identical symbol
+// `_implWork_Type_ActionName` — a collision the compiler
 // only catches as "redefinition", not as "wrong substitution". Writing
 // `##Type##_##Name` instead tokenizes as Type, then a separate `_` token,
 // then Name — three independently-substitutable pieces — so Type actually
@@ -761,15 +747,14 @@ public: \
 // Difference between produce/consume is non-blocking/blocking pair (when a call is made)
 // Consume function always determines lifetime of the stack frame
 //
-// unpack() now returns bool -- see MirrorBuffer::unpack's own comment
+// unpack() returns bool -- see MirrorBuffer::unpack's own comment
 // (MirrorBuffer.h) for why: a wrap chain's unwrap side can fail graceful
 // capability negotiation (a required Wrapper module/type isn't loadable
 // on this side), and that failure has to stop dispatch BEFORE the
 // developer's own _implProduce_/_implConsume_ body ever runs -- a
 // corrupted/un-unwrappable stream limping into the developer's own code
 // would be strictly worse than simply refusing the call. Both trampolines
-// below check the return and bail, logging why, rather than the old
-// unconditional `stream.unpack(data);` with no failure path at all.
+// below check the return and bail, logging why.
 //
 // ScopeTag registration timing (PRODUCE vs CONSUME) — the two trampolines
 // below are NOT symmetric, deliberately:
@@ -782,7 +767,7 @@ public: \
 //
 //   PRODUCE does not: the developer's body runs LATER, on a pool worker
 //   thread, via getThreadPool().enqueue(...). If ScopeTag were
-//   constructed INSIDE that enqueued lambda (as it used to be), there
+//   constructed INSIDE that enqueued lambda, there
 //   would be a real window -- between this function returning (having
 //   already handed `self` to the pool by raw pointer) and the pool
 //   actually starting that lambda -- where NOTHING is registered to
@@ -799,12 +784,9 @@ public: \
 // StreamWriteGuard (PRODUCE only) — closing the write end when the
 // producer body finishes is a contract of the produce/consume pairing,
 // not something each producer author should have to re-implement
-// correctly on every branch. It was previously delegated to the body,
-// and two producers got it wrong in the same way: HTTPParser::Listen's
-// three early returns (socket/bind/listen failure) and
-// HTTPParser::ProduceResponse's interrupt branch all returned WITHOUT
-// closing, stranding the paired consumer on a producer that had already
-// given up. On StrategyLMAX -- which is what a same-type produce/consume
+// correctly on every branch. A body that returns WITHOUT closing strands
+// the paired consumer on a producer that has already given up, and on
+// StrategyLMAX -- which is what a same-type produce/consume
 // pair resolves to -- there is no fd-level EOF to fall back on, so the
 // consumer simply blocks forever. The guard makes the close happen on
 // every path out of the body, including an exception.
@@ -991,12 +973,12 @@ namespace ETCS
     // compile time. ETCS_TAG_NOT_FOUND if the tag isn't listed.
     //
     // ETCS_TAG_DECLARE static_asserts on this, which closes a hole that
-    // has nothing to do with the tag budget: a type with a tag block but
-    // no entry in its module's Tags string used to compile, register a
-    // RIDList, spawn, and list correctly -- while silently getting no tag
-    // bit at all, so its same-type operations stopped serializing against
-    // each other. That was a build-time-knowable mistake diagnosed
-    // nowhere.
+    // has nothing to do with the tag budget: without the assert, a type
+    // with a tag block but no entry in its module's Tags string would
+    // compile, register a RIDList, spawn, and list correctly -- while
+    // silently getting no tag bit at all, so its same-type operations
+    // would stop serializing against each other. A build-time-knowable
+    // mistake, diagnosed nowhere else.
     constexpr size_t etcs_tag_index(const char* tags, const char* tag)
     {
         size_t index = 0, i = 0;
@@ -1069,7 +1051,7 @@ namespace ETCS
      * below it -- which is what lets ETCS_TAG_DECLARE resolve a type's \
      * own bit at COMPILE time (ETCS::etcs_tag_index) instead of looking \
      * it up by string at dispatch time. Requires this macro to precede \
-     * the tag blocks in the .cc, which was already the convention; the \
+     * the tag blocks in the .cc, which is the convention; the \
      * static_assert in ETCS_TAG_DECLARE turns a reorder into a "not \
      * declared in this scope" rather than anything subtle. */ \
     static constexpr const char* ETCS_MODULE_TAGS_STRING = Tags; \
@@ -1082,13 +1064,13 @@ namespace ETCS
      * to THIS module's own per-DSO singleton naturally, the same reason \
      * every other per-module static-init already lands correctly. \
      * \
-     * Retained even though dispatch no longer reads it: \
-     * DecodeTagClosureMask still needs the reverse mapping to name which \
+     * Dispatch does not read it; it is kept because \
+     * DecodeTagClosureMask needs the reverse mapping to name which \
      * types were actually colliding when diagnosing a stall. */ \
     /* Deferred rather than skipped under emscripten, same as the RIDLists: \
      * dropped entirely, DecodeTagClosureMask has no reverse mapping and a \
      * reorder stall in the browser cannot name the types that collided -- \
-     * the one job this map still exists for. */ \
+     * the one job this map exists for. */ \
     static void Name##_publish_tag_bit_index_() { \
         ::std::vector<::std::string> ordered_tags; \
         ::std::stringstream ss(Tags); \
@@ -1311,8 +1293,8 @@ namespace ETCS
      * at COMPILE time from the same string, with the same tokenization, \
      * that RegisterTagBitIndex uses at static-init. Two asserts, two \
      * genuinely different mistakes: the first catches a tag block whose \
-     * type was never added to the module's Tags string (which used to \
-     * compile fine and silently lose that type's ordering guarantees); \
+     * type was never added to the module's Tags string (which otherwise \
+     * compiles fine and silently loses that type's ordering guarantees); \
      * the second is the budget, restated here so it fires at the tag \
      * rather than only at the module. */ \
     static constexpr size_t _tag_bit_##Name = \
@@ -1327,9 +1309,9 @@ namespace ETCS
     /* Publishes the compile-time bit onto the TYPE itself (see \
      * WIRE_TYPE_IDENTITY). This is what lets a TagModifyEvent carry its \
      * own mask instead of the handling EventNode looking it up by string \
-     * -- which mattered for more than speed: LoaderStream's own copy of \
-     * that lookup consulted the LOADER's tag_bit_index, which no module \
-     * ever populates, so it returned an empty mask every time. */ \
+     * -- which matters for more than speed: a LoaderStream copy of that \
+     * lookup would consult the LOADER's tag_bit_index, which no module \
+     * ever populates, so it would return an empty mask every time. */ \
     static const bool _tag_mask_##Name##_registered = []() { \
         /* Name may be a contract typedef, so both statics below are the \
          * CONCRETE type's -- the point being contract VALUES (#Name and its \
@@ -1450,14 +1432,11 @@ namespace ETCS
  */
 #define ETCS_TAG_BLOCK_HYBRID(TagName, WorkActions, StreamActions) \
     ETCS_TAG_DECLARE(TagName) \
-    /* MAX_BOUNDARY_BUFFER_SIZE, not MAX_TAG_BUFFER_SIZE. This assert \
-     * measured a hybrid tag's action list against the 256-byte per-item \
-     * ceiling while _BASIC measured the identical thing against the \
-     * boundary-transport ceiling -- two different limits for one \
-     * quantity, and the stricter one was on the tag type that declares \
-     * MORE actions, not fewer. Both go through TagName##_List into the \
-     * same BBuffer, so the boundary size is the one that actually \
-     * governs. */ \
+    /* MAX_BOUNDARY_BUFFER_SIZE, not MAX_TAG_BUFFER_SIZE: the \
+     * boundary-transport ceiling _BASIC measures the identical thing \
+     * against, not the 256-byte per-item one. Both go through \
+     * TagName##_List into the same BBuffer, so the boundary size is the \
+     * one that actually governs. */ \
     static_assert(sizeof(#WorkActions #StreamActions) <= MAX_BOUNDARY_BUFFER_SIZE, "Module actions list too large!"); \
     \
     extern "C" ETCS_API ETCS::MakeFunc TagName##_Make() { return &_make_##TagName; } \

@@ -30,9 +30,9 @@ void* etcs_true_type(Entity* e);
 // pointers; only ::std::less over pointers is a guaranteed total order.)
 //
 // So the relation is read one level in, off the pointee, where a type CAN
-// declare it. A list whose pointee declares nothing keeps today's behaviour
-// exactly and instantiates none of the machinery below -- the ordered view,
-// its storage and its rebuild all live behind `if constexpr`.
+// declare it. A list whose pointee declares nothing instantiates none of
+// the machinery below -- the ordered view, its storage and its rebuild all
+// live behind `if constexpr`.
 namespace detail {
 template <typename P, typename = void>
 struct has_ordered_pointee : ::std::false_type {};
@@ -77,7 +77,7 @@ struct RIDListHandle {
     size_t (*count)   (void* self)             = nullptr;
     bool   (*contains)(void* self, RID r)      = nullptr;
     bool   (*remove)  (void* self, RID r)      = nullptr;
-    Entity* (*get)    (void* self, RID r)      = nullptr; // New entry
+    Entity* (*get)    (void* self, RID r)      = nullptr;
     void (*collect_rids)(void* self, ::std::vector<RID>& out) = nullptr;
     // Type-erased insert — for callers holding only a RIDListHandle, with
     // no T in scope. There are TWO of them because recovering the stored T
@@ -88,7 +88,7 @@ struct RIDListHandle {
     //                  most-derived type. Recovers it with getTrueType(),
     //                  the same route the work-func trampolines use.
     //   insert_iface — for an ONTOLOGY FAMILY aggregate, where T is a base
-    //                  subobject (Pixels_*, Surface_*). getTrueType() is
+    //                  subobject (Gate_*, Lifecycle_*). getTrueType() is
     //                  the WRONG pointer there; the caller passes the
     //                  interface pointer ETCS_MAKE_INSTANCE registered,
     //                  which already carries the base adjustment, and the
@@ -129,9 +129,9 @@ struct RIDListHandle {
     // function pointer through a valid-looking `self`. New slots go here, at
     // the end, after `self`.
     //
-    // collect_rids_ordered falls back to collect_rids' own arbitrary order
+    // collect_rids_ordered falls back to collect_rids' own RID order
     // for a list whose pointee declares no relation -- an unordered list
-    // asked for an order gets the honest answer (whatever order it has)
+    // asked for an order gets the honest answer (RID order)
     // rather than a failure, because "no defined order" is a legitimate
     // state for most lists here and not something a caller should special-case.
     void* self                                 = nullptr;
@@ -357,10 +357,10 @@ struct RIDList {
  * ordering question about a type it cannot name.
  *
  * That is a real gap this closes rather than a convenience. With only the
- * reference overload, an order search was reachable exclusively from code that
- * had the leaf type compiled in, which is the owning module and nothing else.
- * The relation is the type's, but the QUESTION is not, and there was no reason
- * the question should have been confined to it.
+ * reference overload, an order search is reachable exclusively from code that
+ * has the leaf type compiled in, which is the owning module and nothing else.
+ * The relation is the type's, but the QUESTION is not, and there is no reason
+ * the question should be confined to it.
  *
  * The exemplar is included in its own result: it stands where it stands.
  */

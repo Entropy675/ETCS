@@ -33,7 +33,7 @@
 # and the seam between them is one call each way: the camera names the scene by
 # RID, the compositor holds the camera as an ordinary 2D child, and the surface
 # is handed the compositor as the root to walk. Nothing anywhere says "this one
-# is the 3D one" -- ontology/Camera.h on why that is the whole point.
+# is the 3D one" -- ontology/View.h on why that is the whole point.
 #
 # THREAD LEDGER -- five, the same five render_script_streamed.etcs has, with
 # the input consumer doing more than logging:

@@ -5,9 +5,9 @@
 #include <atomic>
 
 // Signal flags. Atomic, not volatile: volatile gives no cross-thread
-// ordering at all, so the old form worked on x86 only by TSO accident (and
+// ordering at all, so volatile works on x86 only by TSO accident (and
 // by the optimizer choosing not to hoist ordinary loads across the volatile
-// read, which it was always free to do). Costs nothing on x86-64 -- acquire
+// read, which it is always free to do). Costs nothing on x86-64 -- acquire
 // and release both lower to plain mov -- and is required on aarch64. No
 // architecture conditional on purpose: the happens-before requirement is
 // identical everywhere, and an #ifdef would make causal exhaustion a
@@ -134,10 +134,10 @@ inline void WaitCrossing(uint32_t seen)
 }
 
 /*
- * A SIGNAL FLAG. The atomic it always was, plus one rule: a store that RAISES
- * (nonzero) is a crossing. Same size and layout as the bare atomic it
- * replaces, and the same load / store / = every raise and read site already
- * uses, so no call site changes -- including the handler's and the testers'.
+ * A SIGNAL FLAG. An atomic, plus one rule: a store that RAISES (nonzero) is a
+ * crossing. Same size and layout as the bare atomic it wraps, and the same
+ * load / store / = every raise and read site uses -- including the handler's
+ * and the testers'.
  *
  * A clear (store of 0) is not a crossing: nothing that was waiting for a
  * raise has anything new to see.
@@ -208,17 +208,17 @@ inline BOOL WINAPI global_console_handler(DWORD event)
 // All three dispositions use sigaction with SA_RESTART deliberately cleared.
 // SA_RESTART controls only whether a blocked syscall restarts after the
 // handler returns -- it does not affect whether the handler runs or the
-// flag is set. The previous form used ::std::signal (implicit SA_RESTART on
-// glibc) out of a mistaken concern: that an EINTR return would let the
+// flag is set. ::std::signal is not used (implicit SA_RESTART on glibc),
+// and there is no need for the restart: an EINTR return does not let the
 // outermost blocking call "consume" the interrupt before the owning scope
-// saw it. But the flag is already set by the handler; EINTR only controls
+// sees it. The flag is already set by the handler; EINTR only controls
 // when the thread wakes, not which scope handles it. With SA_RESTART, the
 // thread stays asleep and the flag goes unnoticed until the next voluntary
 // yield -- too late for prompt teardown. Without it, EINTR wakes the frame,
 // the flag walk finds the raised global flag, and the interrupt propagates
 // to the correct scope as designed.
 //
-// The non-TTY stdin case that originally motivated SA_RESTART -- read(2)
+// The non-TTY stdin case that would otherwise want SA_RESTART -- read(2)
 // returning -1/EINTR on SIGINT instead of delivering the typed line -- is
 // fixed by polling (lsh::get_char, modules/ShellProvider/Linux/LinuxTerminal.h)
 // and does not
@@ -256,11 +256,11 @@ namespace ETCS
 
 // One level of signal authority plus a link to its parent.
 //
-// Previously seven local flags AND seven flattened *_parent slots. A single
-// flat slot can only hold one ancestor, so setParent had to pick which --
-// it picked the topmost, discarding every intermediate level. Result: a
-// detached job's own flag was invisible to anything nested inside it, so
-// `signal <id> interrupt` reached exactly one hop.
+// A link, not flattened *_parent slots beside the local flags. A single
+// flat slot can only hold one ancestor, so setParent would have to pick
+// which, and picking the topmost discards every intermediate level: a
+// detached job's own flag would be invisible to anything nested inside it,
+// and `signal <id> interrupt` would reach exactly one hop.
 //
 // LIFETIME: a SignalContext must outlive anything naming it as parent.
 // Satisfied structurally at every tier, not by discipline:
@@ -276,8 +276,9 @@ namespace ETCS
 //           ScopeTag into a pool lambda that outlives the trampoline
 //           frame (Scope::registerContext, Bundles.h).
 //
-// ABI: sizeof changed, and this crosses the DSO boundary by value in
-// WorkFunc/StreamFunc. Rebuild every module; the manifest hash enforces it.
+// ABI: this crosses the DSO boundary by value in WorkFunc/StreamFunc, so a
+// change to sizeof means rebuilding every module; the manifest hash enforces
+// it.
 struct SignalContext
 {
     ETCS::Buffer tag    = "invalid_tag_signal_context";
@@ -301,28 +302,34 @@ struct SignalContext
     /*
  * IS THIS LEVEL THE OUTER EDGE OF A CLOSURE?
  *
- * raiseClosure means "end the closure this call belongs to", and until this
- * existed it could not: the walk ran to the end of the ACTIVE chain, every
- * chain in the system is pinned to RootSignalContext() by construction (four
- * setParent sites -- WIRE_CONTEXT, CmdDetach, module signals,
- * ThreadBase::Signals), and the root's interrupt IS g_sig_int. So the
- * outermost authority had exactly one reachable value and every closure raise
- * from anywhere was a process-wide SIGINT. Closing a window ended the runtime.
+ * raiseClosure means "end the closure this call belongs to", and without an
+ * outer edge it cannot: the walk runs to the end of the ACTIVE chain, every
+ * chain in the system is pinned to RootSignalContext() by construction
+ * (WIRE_CONTEXT, CmdDetach, module signals), and the root's interrupt IS
+ * g_sig_int. So the outermost authority has exactly one reachable value and
+ * every closure raise from anywhere is a process-wide SIGINT.
  *
  * A closure needs an OUTER EDGE to be a closure rather than the process, and
- * nothing named one. This is that name. Set by whatever is the local-to-global
- * boundary -- today ThreadBase::Signals(), because a Thread is a control
- * structure and a Shell is the entry point for lifetimes: everything a Shell
- * runs, and every job it detaches, belongs to its closure and stops at it.
+ * this is what names one. Set by whatever is the local-to-global
+ * boundary: the thing that runs a script and means to outlive it. Everything
+ * that script runs, and every job it detaches, belongs to the closure and
+ * stops at it.
+ *
+ * WHOEVER SETS IT OWES THE LIFETIME. A detached member parents its chain to
+ * this context's ADDRESS (DetachedRegistry::create) and may run on after the
+ * script that detached it has returned. So a context marked closure_root, and
+ * the flags it names, live where they outlive every member: never on the
+ * stack of the call that runs the script, never in an entity's shell (which a
+ * reclaim zeroes and hands to the next entity of that type).
  *
  * READS ARE UNAFFECTED. walk() still crosses this level and keeps going, up
  * and provider both: a boundary bounds who a raise REACHES, never who hears
  * one. A process-wide terminate must still stop everything inside every
  * closure, which is exactly what shutdown_detached_executors depends on.
  *
- * Default false, so a context that says nothing behaves as it always did --
- * the raise runs to the root, which is still correct for anything genuinely
- * outside a closure.
+ * Default false, so a context that says nothing bounds nothing -- the raise
+ * runs to the root, which is correct for anything genuinely outside a
+ * closure.
  */
     bool closure_root = false;
 
@@ -332,8 +339,8 @@ struct SignalContext
     // ownership graph itself changes.
     //
     // Two edges rather than one because they answer different questions and
-    // a single slot can only hold one answer -- the same failure the flat
-    // *_parent slots had before `up` replaced them, one level up. "My caller
+    // a single slot can only hold one answer -- the same failure flat
+    // *_parent slots would have in place of `up`, one level up. "My caller
     // was interrupted" and "the entity hosting me is being torn down" are
     // both reasons to stop, and neither implies the other: a detached job's
     // caller may be long gone while its host entity is fine, and a host can
@@ -404,8 +411,8 @@ struct SignalContext
     // is far harder to notice than one that reaches none.
     //
     // The member pointer is a compile-time constant at every call site, so
-    // -O2 still inlines and tail-calls this exactly as the old per-getter
-    // form did.
+    // -O2 inlines and tail-calls this exactly as it would a hand-written
+    // per-getter traversal.
     //
     // Branching cost: both edges are followed, so a context with two
     // distinct chains visits both. Not a blowup in practice -- an Entity's
@@ -431,8 +438,7 @@ struct SignalContext
     bool isUser2()       const { return walk(&SignalContext::user2);     }
 
     // RAISING, as against reading -- and the two are deliberately NOT
-    // symmetric, because "stop" has two different scopes and only one of
-    // them was ever expressible.
+    // symmetric, because "stop" has two different scopes.
     //
     //   *ctx.interrupt = 1   ends THIS CALL. Local authority belongs to the
     //                        one in-flight work function: registerContext
@@ -470,19 +476,18 @@ struct SignalContext
     // does not modify any SignalContext -- the flags live outside, which is
     // also why a const chain can still be signalled at all.
     /*
- * OUTERMOST WITHIN THIS CLOSURE. The walk still keeps the LAST authority it
+ * OUTERMOST WITHIN THIS CLOSURE. The walk keeps the LAST authority it
  * saw rather than the first -- nearest is the call's own scope again, the
- * thing this verb exists not to be -- but it now stops at a closure_root
+ * thing this verb exists not to be -- but it stops at a closure_root
  * instead of running to the process root.
  *
- * The boundary level is INCLUDED before stopping: a Shell holds real
- * interrupt authority (ThreadBase::ensureFlag) and is the right place for a
- * closure to end, so its flag is the answer, not the last one below it.
+ * The boundary level is INCLUDED before stopping: it holds real interrupt
+ * authority and is the right place for a closure to end, so its flag is the
+ * answer, not the last one below it.
  *
- * A chain with no boundary anywhere behaves exactly as before and ends at
- * g_sig_int -- which is correct for a raise that genuinely is outside every
- * closure, and is what a bare `etcs script.etcs` with no Shell in the chain
- * still gets.
+ * A chain with no boundary anywhere ends at g_sig_int -- which is correct
+ * for a raise that genuinely is outside every closure, and is what a bare
+ * `etcs script.etcs` with no boundary in the chain gets.
  */
     bool raiseClosure(SignalFlag* const SignalContext::* flag) const
     {
@@ -501,9 +506,9 @@ struct SignalContext
  * The closure this context belongs to, or null if it is not inside one.
  *
  * What anything wanting to JOIN a closure parents to, rather than reaching
- * for RootSignalContext() and landing outside every boundary -- which is what
- * CmdDetach did, and why a detached job was structurally not part of the
- * Shell that started it even once boundaries existed.
+ * for RootSignalContext() and landing outside every boundary -- a detached
+ * job parented there is structurally not part of the closure that started
+ * it.
  */
     const SignalContext* closureRoot() const
     {
@@ -516,9 +521,8 @@ struct SignalContext
     bool raiseClosureTerminate() const { return raiseClosure(&SignalContext::terminate); }
 
     // Diagnostic: "why did this interrupt not reach here" without a debugger.
-    // Longest path to a root along EITHER edge. Was unambiguous with one
-    // edge; now it answers "how far can a signal have to travel to reach
-    // me", which is the question this was ever actually asked for.
+    // Longest path to a root along EITHER edge, which answers "how far can a
+    // signal have to travel to reach me".
     // providerDepth() separately reports the passive chain alone, since
     // "which entity generation am I" is a genuinely different diagnostic
     // than "how deep is the call stack".

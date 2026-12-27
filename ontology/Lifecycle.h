@@ -11,10 +11,10 @@
 // THE PROBLEM IS NOT DELETION, IT IS THAT THERE ARE TWO WAYS TO DIE. A script
 // says X.Delete(); or the closure that made X ends and the arena reclaims it
 // (MemoryArena::destroyChildEntitiesFirst). Both are legitimate, either can
-// happen first, and until now only the first one ran any of the type's own
-// letting-go. So a surface reclaimed by a closure kept a compose root bound, an
-// input consumer kept a reference to an entity that no longer existed, and a
-// frame edge kept walking a tree being torn down underneath it. None of those
+// happen first, and the type's own letting-go has to run on both. Without a
+// slot for it, a surface reclaimed by a closure keeps a compose root bound, an
+// input consumer keeps a reference to an entity that no longer exists, and a
+// frame edge keeps walking a tree being torn down underneath it. None of those
 // are bugs in the types; they are the absence of a slot.
 //
 // SO THE SLOT IS THE FAMILY, and its whole content is: a call that happens
@@ -66,8 +66,7 @@
 // one place in a lineage may own a type's release, which is the same thing as
 // saying a thing dies once.
 //
-// WHAT WAS DELETABLE. A separate family once held Delete alone, kept apart on
-// the grounds that the two are different questions:
+// DELETE AND RELEASE ARE TWO QUESTIONS, and both live here:
 //
 //   Delete()   a REQUEST, from outside: destroy this entity. Optional --
 //              plenty of things cannot be deleted on demand -- and it may
@@ -76,20 +75,19 @@
 //              let go of what you hold. Guaranteed, not refusable, and it
 //              runs whether or not anyone asked.
 //
-// They are different questions about ONE skin's last stage, the same request /
-// destination pair Halt and Stop are on a thread's skin -- and those were never
-// two families. So both live here. A type that can be deleted on demand writes
-// DeleteConcrete; one that cannot writes nothing and Delete refuses before
-// anything is released. Delete runs Release on its way to the destroy, the
-// arena runs Release regardless, and whichever arrives first does the work;
-// the second finds it already done and returns false. That is the "double call
-// protection" the whole design turns on, and it lives in the base rather than
-// in each leaf -- a rule every implementor has to remember is a rule that will
-// be forgotten.
+// They are different questions about ONE skin's last stage, a request and its
+// destination, so one family holds both. A type that can be deleted on demand
+// writes DeleteConcrete; one that cannot writes nothing and Delete refuses
+// before anything is released. Delete runs Release on its way to the destroy,
+// the arena runs Release regardless, and whichever arrives first does the
+// work; the second finds it already done and returns false. That is the
+// "double call protection" the whole design turns on, and it lives in the base
+// rather than in each leaf -- a rule every implementor has to remember is a
+// rule that will be forgotten.
 //
-// THE SKIN'S STAGES, in order, each one way: open -> halted (asked to stop) ->
-// stopped (the body left) -> released (holds let go) -> deleted (the body
-// gone). A released body's skin is closed to every crossing (CausalBase).
+// THE SKIN'S STAGES, in order, each one way: open -> released (holds let go)
+// -> deleted (the body gone). A released body's skin is closed to every
+// crossing (CausalBase).
 
 // ETCS::IWireLifecycle FIRST and NON-VIRTUAL, which is load-bearing rather
 // than stylistic: MemoryArena reinterprets the interface pointer this family

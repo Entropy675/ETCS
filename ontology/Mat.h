@@ -35,10 +35,10 @@
 // the shared dimension is the signature whatever stands in the cells. The
 // product only ever does two things -- multiply a pair, accumulate along the
 // shared dimension -- so those are the element's SEMIRING (a policy, below),
-// and the float semiring (*, +) is the default: every Mat<R, C> that existed
-// before this parameter is still exactly what it was, bit for bit.
+// and the float semiring (*, +) is the default: a Mat<R, C> that names no
+// element is the float matrix, bit for bit.
 //
-// The data channel is the case that needed it. x typed input rows, c wide
+// The data channel is the case that needs it. x typed input rows, c wide
 // (Mat<x, c, Buffer>), times a mapping whose m columns are work functions
 // (Mat<c, m, WorkFn>), is the x-by-m grid of invocations: multiply is APPLY
 // (a row's columns bound to a function's typed arguments), accumulate is

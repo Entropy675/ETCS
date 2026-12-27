@@ -18,34 +18,25 @@
 // Wherever your use of it is.
 
 // standard ontology supertype bases:
-// Lifecycle holds both ends of a body's death: Delete, a request from outside
-// (what the Deletable family once held alone), and Release, the notification
-// from the runtime that runs exactly once whichever way the entity dies. See
-// ontology/Lifecycle.h.
+// Lifecycle holds both ends of a body's death: Delete, a request from outside,
+// and Release, the notification from the runtime that runs exactly once
+// whichever way the entity dies. See ontology/Lifecycle.h.
 #include "ontology/LifecycleBase.h"
-// Threaded claims IWireThread, the wire core/InterfaceWire.h declared and left
-// unclaimed. Beside Lifecycle because they are used together: retiring an
-// entity asks its bodies to stop before it tells the type to let go.
-#include "ontology/ThreadedBase.h"
-// Observable is the general observer/dirty structure. See ontology/Observable.h.
+// Observable is the one-bit relation: an edge between an observer and what it
+// observes, and whether what crossed it last has expired. It refines Relational
+// and View refines it. See ontology/Observable.h.
 #include "ontology/ObservableBase.h"
-// Thread refines Threaded: an entity that IS a control thread, owning signal
-// authority and a closure, rather than one that merely has a body to stop.
-#include "ontology/ThreadBase.h"
 #include "ontology/EphemeralBase.h"
-#include "ontology/ParserBase.h"
 #include "ontology/WrapperBase.h"
-// Gate is the skin. It also holds what the Switchable family (Start/Stop/
-// IsStarted = Open/Close/IsOpen) and the Filter family (Accepts, the skin's
-// judgement of one crossing) once held apart. See ontology/Gate.h.
+// Gate is the skin: its standing state (Open/Close/IsOpen) and its judgement
+// of one crossing (Accepts). See ontology/Gate.h.
 #include "ontology/GateBase.h"
 
-// (The Database family is gone: a database is a type claiming Foreign and
-// Gate. See ontology/Foreign.h.)
 // A Device is a body with a skin other things' views can be projected through.
 #include "ontology/DeviceBase.h"
 
-// The causal lineage. Orderable and Causal are the two roots View refines;
+// The causal lineage. Observable, Orderable and Causal are the three roots
+// View refines (a view is a projection: View.h);
 // Drawable and Agent both refine View and are exclusive by the
 // final-overrider rule (an agent owns a Drawable body as a child, it is not
 // composed of one). Each header includes what it refines anyway, so this
@@ -56,13 +47,14 @@
 #include "ontology/DrawableBase.h"
 #include "ontology/AgentBase.h"
 
-// The replay side: the state a runtime replays its identity from. (What the
-// Record family held -- an append-only, chained line -- is a Causal frame now:
-// a witness's history of a body. See ontology/Causal.h.)
+// The replay side: the state a runtime replays its identity from. An
+// append-only, chained record is a Causal frame, a witness's history of a
+// body: see ontology/Causal.h.
 #include "ontology/EnvironmentalBase.h"
 
 // Edges: out of the runtime (Remote), material kept and wiped (Private), and
-// the relations between entities (Relational, Symmetric, Foreign).
+// the relations between entities (Relational, Symmetric, Foreign). Relational
+// is the root of three lines: Symmetric, Kinship, and Observable above.
 // Kinship: a relation across the runtime's edge, by degree of familiarity --
 // Remote (kin) and Foreign (a stranger). See ontology/Kinship.h.
 #include "ontology/KinshipBase.h"

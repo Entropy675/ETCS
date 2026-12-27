@@ -11,7 +11,7 @@
 // guard to weaken it, forget it, or reimplement it slightly differently. If the
 // protection were a rule each implementor followed, the first type written in a
 // hurry would be the one that runs its teardown twice -- and a double release
-// is exactly the failure this family was added to prevent, so leaving it to
+// is exactly the failure this family prevents, so leaving it to
 // discipline would be building the mechanism and then not using it.
 //
 // THE FLAG IS ATOMIC because the two entry points are genuinely concurrent. A
@@ -94,8 +94,6 @@ ETCS_SUPERTYPE_BASE(Lifecycle)
     void ReleaseConcrete() {}
 
     /*
-     * WHAT WAS DeletableBase::Delete, moved here unchanged but for the refusal.
-     *
      * A leaf that can be deleted on demand writes DeleteConcrete (the destroy
      * request). One that cannot writes nothing, and Delete refuses BEFORE the
      * latch or the release, so asking does not tear down a body that stays.
@@ -107,7 +105,7 @@ ETCS_SUPERTYPE_BASE(Lifecycle)
      * terminal. Only this direction works: Release calling Delete deadlocks
      * (see Release above).
      */
-    // Virtual so a leaf written against the old family (`override`) still fits.
+    // Virtual, so a leaf may write `override` on its own.
     virtual bool DeleteConcrete() { return false; }
     bool Delete() override final
     {

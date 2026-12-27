@@ -69,10 +69,8 @@ enum class WireScope : uint8_t
 // (ontology/Wrapper.h), called by MirrorBuffer on every framed payload and by
 // DynamicLoader when it resolves a chain.
 //
-// The original wire, and the one the pattern is named after: it was already
-// doing exactly this -- declared in core, inherited first by Wrapper_,
-// reinterpreted from the registered interface pointer -- before there was a
-// word for it.
+// The wire the pattern is named after: declared in core, inherited first by
+// Wrapper_, reinterpreted from the registered interface pointer.
 // ---------------------------------------------------------------------------
 struct IWireWrapper
 {
@@ -94,8 +92,8 @@ struct IWireWrapper
 // memory is reclaimed, on every path that reclaims it.
 //
 // WHY THE RUNTIME NEEDS THIS ONE. An entity can die two ways -- a script's
-// Delete, or the closure that made it ending -- and the second path had no way
-// to tell the type it was happening. The destructor is too late: by then the
+// Delete, or the closure that made it ending -- and the second path needs a way
+// to tell the type it is happening. The destructor is too late: by then the
 // object is coming apart and the graph around it may be gone, so the things a
 // release needs to do (unbind from something holding you, resolve a peer, stop
 // a stream) are exactly the things it can no longer do.
@@ -113,169 +111,27 @@ struct IWireLifecycle
 };
 
 // ---------------------------------------------------------------------------
-// IWireThread — the scheduler's slot. CLAIMED by the Threaded family
-// (ontology/Threaded.h), and called by the arena's reclaim funnel, which halts
-// an entity's bodies before it releases the state those bodies are using. The
-// gap it names stopped being an argument and became a measured crash; see the
-// family header for the reproduction that claimed it.
-//
-// THE PATTERN IT COMPLETES. Each wire pairs a core subsystem with the one
-// question it has to ask an entity that it has no other way to reach:
-//
-//     IWireWrapper    <-> MirrorBuffer   what do I do to this payload
-//     IWireLifecycle  <-> MemoryArena    you are about to stop existing
-//     IWireThread     <-> ThreadPool     what shape of work are you, and stop
-//
-// WHAT THE POOL ACTUALLY LACKS, which is the test of whether this is a real
-// slot or a pleasing symmetry:
-//
-//   IT CANNOT TELL A PASSING BODY FROM A HELD ONE. A work function that
-//   returns promptly and a stream producer that loops for a window's lifetime
-//   are scheduled identically, so two long-lived producers on a four-worker
-//   pool take half of it permanently and nothing anywhere says so.
-//
-//   IT CANNOT ASK A BODY TO STOP. Shutdown raises a signal and hopes: the
-//   closure drain waits a bounded five seconds, then joins; the pool sleeps a
-//   101ms "cushion" and then joins. Both are guesses standing in for a request
-//   that cannot be made. The self-join abort fixed in this same subsystem was
-//   the sharp end of exactly that -- a thread that could not be told to stop,
-//   being joined by itself.
-//
-// So the wire carries what shape of work this is, and a cooperative halt --
-// the request and its readback, the same request/readback pair IWireLifecycle
-// carries. Deliberately NOT a priority or an affinity: those are policy, and
-// policy belongs to whatever schedules, not to the thing being scheduled.
-//
-// The POOL-side call sites are still outstanding: the arena's reclaim funnel
-// halts a body before releasing what it uses, but ThreadPool itself does not
-// yet ask. Changing when every stream body in the system is told to stop
-// deserves its own pass.
+// A RUNNING BODY HAS NO WIRE. Asking it to stop, reading that back, and the
+// body saying it left are all in its scope (Bundles.h, ScopeTag): the scope's
+// flag is the request, the context the body is handed is what it polls, and
+// the scope unregistering is the body saying it left, which wakes whoever
+// waits (Entity::awaitScopesDrained). The arena's reclaim funnel asks through
+// the scope registry (etcs_retire_entity).
 // ---------------------------------------------------------------------------
-enum class WorkShape : uint8_t
-{
-    // Returns promptly; borrows a worker and gives it back. The pool can
-    // oversubscribe these freely.
-    Passing = 0,
-    // Loops for as long as the entity lives -- a stream producer, a frame
-    // clock, a poll loop. Occupies a worker rather than borrowing one, so a
-    // pool that schedules more of these than it has workers deadlocks with no
-    // error anywhere.
-    Held    = 1,
-};
-
-struct IWireThread
-{
-    virtual ~IWireThread() = default;
-
-    // What this entity's bodies do to a worker. Const and fixed: it is a
-    // classification, like WireScope, not something that varies per call.
-    virtual WorkShape Shape() const = 0;
-
-    // Cooperative stop. Returns whether the request was taken -- so a drain
-    // can report which bodies acknowledged and which it is about to wait on
-    // blindly, instead of treating both the same and calling it a timeout.
-    virtual bool Halt() = 0;
-
-    // The readback, and what a running body polls. On the wire rather than the
-    // family for the reason IWireLifecycle carries Released().
-    virtual bool Halted() const = 0;
-
-    /*
-     * THE BODY REPORTING THAT IT ACTUALLY LEFT, which is a different fact from
-     * having been asked to.
-     *
-     * Halt/Halted was carrying both and could only mean one: an entity asked to
-     * stop and an entity whose loop had already gone were the same answer, and
-     * the tag written for it said "halted" while recording a REQUEST. Halting
-     * is the transition, stopped is the destination.
-     *
-     * SAME SHAPE AS Delete/Release on IWireLifecycle -- Halt is a request from
-     * outside, Stop is a notification from the body, and only the body can make
-     * it because nothing else knows when a loop has ended. So Stop is called BY
-     * a body on its way out, never commanded at one.
-     *
-     * ON THE WIRE, beside the pair it completes. The drain is the caller that
-     * needs it: shutdown_detached_executors and etcs_retire_entity ask bodies
-     * to stop from the LOADER side, across the boundary, and "did it actually
-     * go" is the question they have to answer before reclaiming anything the
-     * body was touching. A readback whose only useful caller sits on the far
-     * side of the wire belongs on the wire, for the reason Halted() already
-     * gives one line up.
-     */
-    virtual bool Stop() = 0;
-    virtual bool Stopped() const = 0;
-
-    /*
-     * Start `script` as a child of this entity. Returns the child's RID, or 0
-     * if refused.
-     *
-     * ON THE WIRE BECAUSE CORE CANNOT DO IT. The dependency runs ontology ->
-     * core and never back, so CommandExecutor's detach can talk to a Thread but
-     * cannot allocate one -- and a detached script IS a Thread. This is the one
-     * capability core structurally lacks and must delegate, which is exactly
-     * what a wire is for.
-     *
-     * It does not contradict this wire's "two things and no more" boundary. That
-     * boundary was drawn against POLICY -- priority, affinity, who runs next --
-     * and this is not policy. It is "make another of you", answered by the only
-     * thing that knows how.
-     *
-     * A Threaded that is not a Thread returns 0, the way Resizable_::ResizeTo
-     * returns false: having a body to stop does not make you an actor, and
-     * refusing is the honest answer rather than an absent method. So a caller
-     * checks the return instead of first asking what kind of thing it holds.
-     */
-    virtual uint64_t Detach(const ETCS::Buffer& script) = 0;
-
-    /*
-     * This thread's own signal authority, or null if it has none.
-     *
-     * On the wire for the same reason Detach is: core has to reach it and
-     * cannot own it. CommandExecutor's detach has to parent a child job's
-     * signals somewhere, and under the entity model that somewhere is the child
-     * Thread itself -- but SignalContext is a core type held by an ontology
-     * family, so the pointer crosses out through here.
-     *
-     * BY VALUE, like every other SignalContext in the runtime -- WorkFunc and
-     * StreamFunc already take one that way across the DSO boundary. A copy also
-     * cannot dangle into an entity's shell after a reclaim, which a pointer
-     * could.
-     *
-     * A Threaded that is not a Thread returns a default-constructed context
-     * with no local authority, exactly as Detach returns 0: owning a body to
-     * stop does not make you an authority over signals.
-     */
-    virtual SignalContext Signals() = 0;
-
-    /*
-     * A signal crossing into this thread: "interrupt", "terminate" or "user1".
-     *
-     * The thread's environment -- the thread that detached it -- pays one
-     * unit of ordered energy for the crossing, the frame line names the
-     * signal, and only a landed crossing raises the flag. False when the name
-     * is not a signal, the skin is closed (halted or released), or the payer
-     * is gone or has nothing ordered left.
-     *
-     * ON THE WIRE because core sends it: a closure winding up tells its
-     * members to stop, and a member that is a Thread reads its own flags, not
-     * the registry's. A Threaded that is not a Thread returns false, as Detach
-     * returns 0.
-     */
-    virtual bool Raise(const ETCS::Buffer& signal) = 0;
-};
 
 // ---------------------------------------------------------------------------
 // IWireObservable — the observation slot. Fulfilled by the Observable
 // family (ontology/Observable.h).
 //
 // The general causal structure: something records the state of another and
-// wants to know when that changes. Nothing about pixels, cameras or hashes --
-// those are USERS of it. The merkle hash in particular is its own independently
-// updated structure that happens to fit this shape exactly; it observes and
-// marks through here rather than living on this surface.
+// wants to know when that changes. Nothing about what is looked at, how, or
+// what is made of it -- those are USERS of it. The hash in particular (the
+// family's getHash) is its own cache that happens to fit this shape exactly;
+// it observes and marks through here, on an edge of its own, rather than
+// living on this wire.
 //
 // Dirty is PER OBSERVER, which is the whole reason this is a wire and not a
-// bool. Two cameras viewing one scene each need telling once; a single
+// bool. Two observers of one thing each need telling once; a single
 // read-and-clear flag lets whichever looks first consume the other's
 // invalidation.
 // ---------------------------------------------------------------------------
@@ -313,13 +169,12 @@ struct IWireObservable
      * The observer whose RID equals it is skipped: you never need telling about
      * a change you made yourself.
      *
-     * That one bit of identity is what the bare flag could not express, and its
-     * absence was a lost update rather than an inefficiency. A node that writes
-     * its own cache marks itself along with everyone else, so it had to clear
-     * its own bit afterwards -- and that clear could not tell its own mark from
-     * one a concurrent writer had left during the write, so it swallowed it.
-     * Demonstrated in the ontology tester. Skipping at the source removes the
-     * clear, and with it the race.
+     * That one bit of identity is what a bare flag cannot express, and its
+     * absence is a lost update rather than an inefficiency. A node that writes
+     * its own cache marks itself along with everyone else, so it would have to
+     * clear its own bit afterwards -- and that clear cannot tell its own mark
+     * from one a concurrent writer left during the write, so it swallows it.
+     * Skipping at the source removes the clear, and with it the race.
      */
     virtual void MarkObserved(uint64_t origin_rid) = 0;
 

@@ -45,8 +45,8 @@ spawn WindowProvider::Window main
 main.Create(800, 600, 'ETCS RenderProvider')
 
 # Child, not a root spawn: the parent link IS the binding between a surface
-# and the window it draws into. Surface.Create walks getParent() for both
-# the Window and the Resizable interface pointers.
+# and the window it draws into. Surface.Create reads its parent as a View
+# (the size is the lens) and asks it for its native handle by verb.
 main.spawn(RenderProvider::Surface view)
 view.Create(@gpu, modules/RenderProvider/shaders/)
 

@@ -5,7 +5,7 @@
 
 #include <atomic>
 
-// The stand-in, held once for every degree (moved here from ForeignBase).
+// The stand-in, held once for every degree.
 ETCS_SUPERTYPE_BASE(Kinship), public RelationalBase<Derived>
 {
     ETCS_MAKE_INSTANCE(Kinship)

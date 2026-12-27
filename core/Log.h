@@ -11,25 +11,24 @@
 /*
  * WHERE A LINE GOES IS A RUNTIME PROPERTY, not a compile-time one.
  *
- * ETCS_LOG_TO_FILE decided it at build time, which is the wrong axis: the same
- * binary wants the terminal while you are reading it and the file while you
- * are using the shell, and those alternate minute to minute. It now sets only
- * the DEFAULT.
+ * A build-time switch is the wrong axis: the same binary wants the terminal
+ * while you are reading it and the file while you are using the shell, and
+ * those alternate minute to minute. ETCS_LOG_TO_FILE sets only the DEFAULT.
  *
- * ONE FLAG PER BINARY, and now BY DESIGN rather than by construction. This
+ * ONE FLAG PER BINARY, and BY DESIGN rather than by construction. This
  * header is compiled into the loader and into every module, and each of them
  * having its own copy is the whole grain the feature runs on -- getModuleLog()
  * already writes to logs/<ModuleName>.log, so where a module's lines go is a
  * module's own property, separately settable from the loader's.
  *
- * It used to rest on -fvisibility=hidden being passed, which is a BUILD FLAG
+ * It does not rest on -fvisibility=hidden being passed, which is a BUILD FLAG
  * and therefore not part of this header's meaning: an inline variable has vague
  * linkage, so with default visibility the dynamic linker is entitled to collapse
  * every DSO's copy onto whichever it resolves first, and one `log file` would
- * silently move every module's lines at once again. ETCS_PER_BINARY below says
+ * silently move every module's lines at once. ETCS_PER_BINARY below says
  * it in the declaration instead, where it cannot be dropped by a build line.
  *
- * NOT `static`, which was the other way to spell it and is a DIFFERENT grain:
+ * NOT `static`, which is the other way to spell it and is a DIFFERENT grain:
  * internal linkage gives one copy per TRANSLATION UNIT, so a loader or module
  * that ever grows a second .cc including this header would carry two flags and
  * the shell would set one of them. Hidden visibility is per-binary exactly,
@@ -154,25 +153,19 @@ namespace ETCS {
 // NO trailing semicolon on ETCS_LOG_1 or ETCS_LOG below. With one, an
 // invocation expands to `do{...}while(0);;` -- the extra empty statement ends
 // the enclosing `if` body, so a following `else` has nothing to attach to and
-// the build fails. That is why call sites had to brace every ETCS_LOG used as
-// a branch body; with the semicolons gone, they don't.
+// the build fails. Without one, a call site can use ETCS_LOG unbraced as a
+// branch body.
 
 // ---------------------------------------------------------------------------
 // ONE LINE IS ONE INSERTION, which is why the message is built in a local
 // stream before anything is emitted.
 //
-// It used to be inserted piecewise -- prefix, then module path, then type,
-// then the caller's `msg` (itself usually several more `<<`), then the
-// newline. Every one of those is a separate call into a shared streambuf, and
-// threads interleave BETWEEN them, so two threads logging at once produced
-// lines spliced through each other:
-//
-//   [/path/ETCS[/path/ETCS/bin/WindowProvider.so::ConsumeEvents] MOTION: ...
-//
-// which reads as corrupted data and is nothing of the kind -- the data was
-// fine and the transcript of it was not. That distinction matters more than
-// the tidiness: a log that can garble itself cannot be used to diagnose
-// anything else, so every bug looked at through it inherits this one.
+// Inserted piecewise -- prefix, then module path, then type, then the
+// caller's `msg` (itself usually several more `<<`), then the newline --
+// every piece is a separate call into a shared streambuf, and threads
+// interleave BETWEEN them, so two threads logging at once splice their
+// lines through each other. A log that can garble itself cannot be used to
+// diagnose anything else.
 //
 // Building the line first collapses it to a SINGLE insertion of a single
 // string. That is not a lock and does not pretend to be one; it makes the
@@ -206,7 +199,7 @@ namespace ETCS {
 // write() against an O_APPEND descriptor, which the kernel does not split.
 // The cost is a syscall per line, paid on a path that was already doing file
 // I/O, to buy a transcript that can be trusted.
-// One branch now, on a relaxed atomic load. A thread-local sink still wins
+// One branch, on a relaxed atomic load. A thread-local sink still wins
 // over both -- it is a capture, and a capture that silently went to a file
 // would not be one.
 #define ETCS_LOG_2(type, msg) \

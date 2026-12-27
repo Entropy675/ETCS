@@ -219,8 +219,11 @@ struct TestEventStream
     // ── CRTP contract ──────────────────────────────────────────────────────────
     //
     // mask_for runs on the raw event BEFORE on_event, and its answer decides
-    // whether on_event may run at all. Hiding EventStream's own all() default,
-    // which is what an un-overriding stream inherits.
+    // whether on_event may run at all. Hiding EventStream's own default, which
+    // asks the event's target and is what an un-overriding stream inherits:
+    // that one is driven by test_eventstream_default_mask, below. This one
+    // reads a mask written onto the test event, to probe the buffer with any
+    // mask at all.
     ETCS::TagMask mask_for(TestState&, const TestInEvent& evt)
     {
         if (evt.tag_bit < 0 && evt.closure == 0) return ETCS::TagMask{};
@@ -772,6 +775,177 @@ static void test_eventstream_pair_mask_symmetry()
               << "  both bodies, so both touch both closures. The bursts below drive\n"
               << "  each direction anyway -- if the numbers ever diverge, something\n"
               << "  other than the mask has become directional." << RESET << "\n";
+}
+
+// ── the default mask: asked of the event's target ─────────────────────────────
+//
+// EVERYTHING ABOVE DRIVES TestEventStream, WHOSE mask_for READS A MASK WRITTEN
+// ONTO THE TEST EVENT. That is the right probe of the buffer and of admission,
+// and it is not what any stream in the tree does: a provider's stream declares
+// no mask_for, so what it hands the buffer is EventStream's own default. This
+// section drives that default through the real ordering loop, on entities of
+// real types, and nothing in it writes a mask. A type's bit is given the way
+// its module's ETCS_TAG_DECLARE would give it; a reference between two types
+// is recorded by the two calls addTagTrampoline makes.
+struct DefBoard    : virtual public ETCS::Entity { WIRE_TYPE_IDENTITY(DefBoard); };
+struct DefLobby    : virtual public ETCS::Entity { WIRE_TYPE_IDENTITY(DefLobby); };
+struct DefClock    : virtual public ETCS::Entity { WIRE_TYPE_IDENTITY(DefClock); };
+// No tag block, so no bit: the type the ordering has never heard of.
+struct DefStranger : virtual public ETCS::Entity { WIRE_TYPE_IDENTITY(DefStranger); };
+
+// The whole of what a provider's event says about ordering: which entity it
+// lands on. Same shape as ChessInEvent's and ForumInEvent's `target`.
+struct TargetEvent
+{
+    ETCS::Entity* target = nullptr;
+    TestEventKind kind   = TestEventKind::Inline;
+    int           data   = 0;
+};
+static_assert(sizeof(TargetEvent) <= MAX_LMAX_BUFFER_SIZE,
+              "TargetEvent must fit one LBuffer slot");
+
+// A stream with no mask_for of its own, as every provider's is.
+template <typename Self>
+struct DefaultMaskStream : ETCS::EventStream<Self, TestState, TargetEvent>
+{
+    std::vector<uint64_t>           emitted_buf_ = std::vector<uint64_t>(64);
+    size_t                          emit_idx_    = 0;      // ordering-thread-private
+    alignas(64) std::atomic<size_t> emit_count_{0};
+    std::atomic<size_t>             events_ingested{0};    // admissions, as above
+
+    ETCS::DispatchResult on_event(TestState&, const TargetEvent& evt, uint64_t)
+    {
+        events_ingested.fetch_add(1, std::memory_order_release);
+        return ETCS::DispatchResult{ evt.kind == TestEventKind::Async
+                                         ? ETCS::DispatchKind::Async
+                                         : ETCS::DispatchKind::Inline, nullptr };
+    }
+    void on_completion(TestState&, ETCS::WorkResult*, uint64_t) {}
+    void on_emit(TestState&, ETCS::GapSlot& slot)
+    {
+        if (emit_idx_ < emitted_buf_.size()) emitted_buf_[emit_idx_++] = slot.sequence;
+        emit_count_.fetch_add(1, std::memory_order_release);
+    }
+    // EventStream's own mask_for, which is protected: the mask the ordering
+    // loop is about to hand the buffer for this event, read without running it.
+    ETCS::TagMask handed_to_buffer(const TargetEvent& evt)
+    {
+        TestState st;
+        return this->mask_for(st, evt);
+    }
+    // How many arrivals the buffer refused to start: the stream's own count,
+    // an integer and not a timing (see blocked_admissions_ in EventStream.h).
+    uint64_t refused() const
+    {
+        return this->blocked_admissions_.load(std::memory_order_relaxed);
+    }
+    size_t wait_for_ingest(size_t n, int timeout_ms)
+    {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        int retry = 0;
+        while (events_ingested.load(std::memory_order_acquire) < n &&
+               std::chrono::steady_clock::now() < deadline)
+            ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+        return events_ingested.load(std::memory_order_acquire);
+    }
+    size_t wait_for_emits(size_t n, int timeout_ms)
+    {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        int retry = 0;
+        while (emit_count_.load(std::memory_order_acquire) < n &&
+               std::chrono::steady_clock::now() < deadline)
+            ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+        return emit_count_.load(std::memory_order_acquire);
+    }
+};
+// Says which entity an event lands on. That one line is all a stream adds.
+struct TargetStream : DefaultMaskStream<TargetStream>
+{
+    ETCS::Entity* target_of(const TargetEvent& evt) { return evt.target; }
+};
+// Says nothing, as ChessStream and ForumStream do today.
+struct SilentStream : DefaultMaskStream<SilentStream> {};
+
+struct BesideResult
+{
+    bool     beside    = false;   // the second ran while the first was still live
+    bool     committed = false;   // and both committed once the first finished
+    uint64_t refused   = 0;       // arrivals the buffer would not start
+    // The wait above is a timing and the count is not, so a verdict needs both
+    // to agree: ran beside and nothing refused, or waited and one refused.
+    bool ran_beside() const { return  beside && committed && refused == 0; }
+    bool waited()     const { return !beside && committed && refused == 1; }
+};
+// One live Async event on `first`, then an Inline one on `second`. The second's
+// handler running before the first completes is the whole question.
+template <typename Stream>
+static BesideResult second_beside_first(ETCS::MemoryArena& arena,
+                                        ETCS::Entity* first, ETCS::Entity* second)
+{
+    Stream stream;
+    WIRE_CONTEXT();
+    stream.start(arena, 1);
+    stream.enqueue(TargetEvent{first,  TestEventKind::Async,  0});
+    stream.enqueue(TargetEvent{second, TestEventKind::Inline, 1});
+    BesideResult out;
+    out.beside = stream.wait_for_ingest(2, 300) == 2;
+    TestWorkResult res;
+    res.origin_seq = 0;
+    stream.post_completion(&res);
+    out.committed = stream.wait_for_emits(2, 2000) == 2 &&
+                    stream.events_ingested.load() == 2;
+    stream.stop();
+    out.refused = stream.refused();
+    return out;
+}
+
+static void test_eventstream_default_mask(ETCS::MemoryArena& arena)
+{
+    section("EventStream: The Default Mask (asked of the event's target)");
+
+    DefBoard::TAG_MASK = ETCS::TagMask::bit(1);
+    DefLobby::TAG_MASK = ETCS::TagMask::bit(2);
+    DefClock::TAG_MASK = ETCS::TagMask::bit(200);   // second word
+    DefBoard*    board_a  = arena.allocate<DefBoard>();
+    DefBoard*    board_b  = arena.allocate<DefBoard>();
+    DefLobby*    lobby    = arena.allocate<DefLobby>();
+    DefClock*    clock    = arena.allocate<DefClock>();
+    DefStranger* stranger = arena.allocate<DefStranger>();
+    // The lobby takes a typed reference to a board.
+    lobby->noteAcquires(DefBoard::TAG_MASK);
+    board_a->noteAcquires(lobby->myTagMask());
+
+    // What the default hands the buffer, read off the stream itself.
+    {
+        TargetStream stream;
+        TEST("the default is exactly the target's own mask",
+             masks_equal(stream.handed_to_buffer(TargetEvent{board_a}),
+                         ETCS::etcs_target_mask(*board_a)));
+        TEST("which is the type's bit and the bit of what it holds a reference to",
+             masks_equal(stream.handed_to_buffer(TargetEvent{board_a}),
+                         DefBoard::TAG_MASK | DefLobby::TAG_MASK));
+        TEST("an event that lands on no entity gets all()",
+             masks_equal(stream.handed_to_buffer(TargetEvent{nullptr}), ETCS::TagMask::all()));
+        TEST("a target with no contract identity gets all()",
+             masks_equal(stream.handed_to_buffer(TargetEvent{stranger}), ETCS::TagMask::all()));
+        SilentStream silent;
+        TEST("a stream that names no target gets all(), as before",
+             masks_equal(silent.handed_to_buffer(TargetEvent{board_a}), ETCS::TagMask::all()));
+    }
+
+    // And what the ordering loop does with it.
+    BesideResult r = second_beside_first<TargetStream>(arena, board_a, board_b);
+    TEST("two entities of one type serialize", r.waited());
+    r = second_beside_first<TargetStream>(arena, board_a, clock);
+    TEST("a type the board never reached runs beside it", r.ran_beside());
+    r = second_beside_first<TargetStream>(arena, board_a, lobby);
+    TEST("a type holding a reference to the board waits on it", r.waited());
+    r = second_beside_first<TargetStream>(arena, clock, stranger);
+    TEST("a type with no contract identity waits on everything", r.waited());
+    r = second_beside_first<TargetStream>(arena, stranger, clock);
+    TEST("and everything waits on it", r.waited());
+    r = second_beside_first<SilentStream>(arena, board_a, clock);
+    TEST("on a stream that names no target, unrelated types still serialize", r.waited());
 }
 
 // ── capability edges: the masks the tree actually produces ────────────────────
@@ -1745,6 +1919,8 @@ int main()
     // Last, because it dlopens every built module to ask for its tag list and
     // there is no reason to carry those mappings through the primitive tests.
     test_eventstream_pair_mask_symmetry();
+    // The mask every provider stream really hands the buffer: the default.
+    test_eventstream_default_mask(arena);
     test_eventstream_capability_edges(arena);
     std::cout << "\n────────────────────────────────────\n";
     std::cout << "passed: " << s_passed << "\n";

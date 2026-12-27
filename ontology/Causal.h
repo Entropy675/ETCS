@@ -34,7 +34,7 @@
  * before anything leaves.
  *
  * THE ARROW IS AT THE GATE. Rows alone move both ways (Impulse). Passing a
- * gate is what makes history: the tick, the frame lines, the witness. A
+ * gate is what makes history: the tick, the frames, the witness. A
  * Private thing is a gate that stays closed, with Reveal its one opening.
  *
  * Nothing crosses between entities that are not adjacent: Cross refuses it.
@@ -43,28 +43,35 @@
  * contact hands over, what a field does: that is physics, and physics is a
  * provider's. The family is the accounting every physics answers to -- the
  * crossing lands exactly, the emitter's clock ticks for it, and both sides and
- * their environment keep a record of it.
+ * their environment keep an account of it.
  *
- * THE RECORD OF CROSSINGS: a FRAME per peer and a WITNESS per pair. Each
- * crossing appends one line to the emitter's frame of the receiver, the
- * receiver's frame of the emitter, and, when both share an environment, that
- * environment's witness of the pair. Each is append only, a head per key, read
- * from a sequence, never shortened. A frame is a projection; the witness is
- * what the environment saw. They may
+ * THE ACCOUNTS OF CROSSINGS: a FRAME per peer and a WITNESS per pair. Each
+ * crossing adds to the emitter's frame of the receiver, the receiver's frame
+ * of the emitter, and, when both share an environment, that environment's
+ * witness of the pair. An account is a HEAD, how many crossings, and a CHAIN
+ * over their lines in order, and it only grows. A frame is a projection; the
+ * witness is what the environment saw. They may
  * differ, and the difference is a question. Nothing crosses from an entity to
  * itself, so a Causal thing has no frame of itself; the one that does is an
  * Agent (ontology/Agent.h).
  *
- * WHAT WAS RECORD. A separate family once held Append / Head / Line: "what
- * happened, in the order it happened, as one authority decided it", numbered
- * lines chained by hash, where "two copies that report the same head hold the
- * same history". That is a frame. An observer is anything where a state
- * changes and persists, so a record is a witness, and a witness's history of
- * a body is its frame of that body: each line one observation (a crossing
- * into the witness -- the pull), in the order it landed, the witness's skin
- * deciding the order as the one authority did. Head is FrameHead plus
- * FrameChain; Line is FrameLine; Append is a crossing. Nothing is kept twice:
- * the text of a line is in the frame of the crossing that carried it.
+ * THE LINE IS NOT KEPT. It passes the skins, which judge it, and the chains,
+ * which fold it, and this family does nothing else with it: a run's lines are
+ * what its start script says again when it is replayed
+ * (ontology/Environmental.h). Two accounts with the same head and chain hold
+ * the same history, and that is what a replay is checked by.
+ *
+ * THE ENVIRONMENT IS AN EDGE, NOT A SURROUNDING: the boundary of a type's
+ * surface, the edge of the causal structure that type can read. What matters
+ * causally is what an environment witnessed. What a body does that crosses no
+ * witnessed edge is outside the account.
+ *
+ * A RECORD IS A FRAME. An observer is anything where a state changes and
+ * persists, so a record is a witness, and a witness's history of a body is
+ * its frame of that body: each line one observation (a crossing into the
+ * witness -- the pull), in the order it landed, the witness's skin deciding
+ * the order. A record's head is FrameHead plus FrameChain, and appending to
+ * it is a crossing.
  *
  * TIME IS THE COUNT OF CROSSINGS. CausalTicks is how many crossings this
  * entity has emitted, and nothing else.
@@ -91,8 +98,8 @@ public:
     // THE CROSSING. This entity's rows give up `heat` joules of heat and
     // `ordered` joules of motion (each capped at what the rows hold: the rows
     // make the crossing, so it cannot carry more than left), `to` absorbs
-    // exactly what left, this clock ticks once, and `line` is appended to both
-    // frames and to the shared environment's witness. False when `to` is not
+    // exactly what left, this clock ticks once, and `line` is folded into both
+    // frames and the shared environment's witness. False when `to` is not
     // adjacent, when a gate between them is closed, or when nothing left. An empty line records the crossing with
     // no words.
     virtual bool Cross(Causal_* to, Fixed heat, Fixed ordered, const ETCS::Buffer& line) = 0;
@@ -101,7 +108,7 @@ public:
     virtual uint64_t CausalTicks() const = 0;
 
     // This body's VALUES as one number: its rows, its clock and the digest of
-    // its records. Its own and nothing else.
+    // its accounts. Its own and nothing else.
     //
     // VALUES, NOT STATE, the split the tag-types already make: which bodies
     // exist, under whom, of what type with which tags is the STATE surface,
@@ -121,19 +128,19 @@ public:
     // Gate on every skin between them)?
     virtual bool AdjacentTo(Causal_* other) = 0;
 
-    // ── the records ─────────────────────────────────────────────────────
-    // Frame of `peer` (one's own RID: one's notes): how many lines, and line
-    // `seq` (0-based). False past the head.
+    // ── the accounts ────────────────────────────────────────────────────
+    // Frame of `peer` (one's own RID: one's notes): how many lines have
+    // passed into it.
     virtual uint64_t FrameHead(uint64_t peer) = 0;
-    virtual bool     FrameLine(uint64_t peer, uint64_t seq, ETCS::Buffer& out) = 0;
     // The chain over every line of the frame of `peer`, in order: two copies
     // with the same FrameHead and FrameChain hold the same history; a copy that
-    // does not has missed or invented a line, and rebuilds from the frame
-    // rather than arguing with it. Zero for an empty frame.
+    // does not has missed or invented a line, and is rebuilt by replay rather
+    // than argued with. Zero for an empty frame.
     virtual uint64_t FrameChain(uint64_t peer) = 0;
-    // As an environment: the witness of members a and b.
+    // As an environment: the witness of members a and b, the same two numbers,
+    // whichever way the pair is asked.
     virtual uint64_t WitnessHead(uint64_t a, uint64_t b) = 0;
-    virtual bool     WitnessLine(uint64_t a, uint64_t b, uint64_t seq, ETCS::Buffer& out) = 0;
+    virtual uint64_t WitnessChain(uint64_t a, uint64_t b) = 0;
 
     // ── the protocol (see above) ────────────────────────────────────────
     virtual ::std::recursive_mutex& TreeMutex() = 0;

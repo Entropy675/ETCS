@@ -2,12 +2,14 @@
 #define BASE_RELATIONAL_H__
 #include "Relational.h"
 
-// LandsOn is the family's, final: every space-separated tag in Targets() must
-// be on the target (Entity::hasTag routes flags and type tags itself). A leaf
-// that could answer it differently would make Targets a description rather
-// than the constraint. Apply is written out, not left to the dispatch macro,
-// so the landing check is the family's: ApplyConcrete never sees a target the
-// relation doesn't land on.
+// LandsOn is the family's: every space-separated tag in Targets() must be on
+// the target (Entity::hasTag routes flags and type tags itself). A leaf that
+// answered it differently would make Targets a description rather than the
+// constraint. It is not final, for one reader: a family that refines this one
+// may land by something that is not a tag-set and says so in its own base,
+// finally (Observable lands by edge, ObservableBase.h). Apply is written out,
+// not left to the dispatch macro, so the landing check is the family's:
+// ApplyConcrete never sees a target the relation doesn't land on.
 ETCS_SUPERTYPE_BASE(Relational)
 {
     ETCS_MAKE_INSTANCE(Relational)
@@ -20,7 +22,7 @@ ETCS_SUPERTYPE_BASE(Relational)
         return static_cast<Derived*>(this)->ApplyConcrete(target, ctx);
     }
 
-    bool LandsOn(const ETCS::Entity& target) const override final
+    bool LandsOn(const ETCS::Entity& target) const override
     {
         const ETCS::Buffer tags = static_cast<const Derived*>(this)->TargetsConcrete();
         size_t at = 0;

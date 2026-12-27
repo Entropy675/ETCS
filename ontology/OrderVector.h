@@ -75,11 +75,11 @@
 // set that reaches that far -- one type, and a leaf is the case where the
 // radius is zero (Reduce over one member returns it unchanged).
 //
-// ROW 3 IS THE SPINOR, and it fills its four slots now. Axis-angle was the
-// reading; a unit quaternion is the representation, because composing two
-// rotations is then a handful of multiplies with no trigonometry in it, and
-// "turn from where you are" is one multiplication with no gimbal and no
-// degenerate case. The angle is still asked for as an axis and an angle
+// ROW 3 IS THE SPINOR, and it fills its four slots. A unit quaternion is the
+// representation, because composing two rotations is then a handful of
+// multiplies with no trigonometry in it, and "turn from where you are" is one
+// multiplication with no gimbal and no degenerate case. The angle is asked
+// for as an axis and an angle
 // (Orient, RotateBy) -- sin and cos of the half angle are computed ONCE at
 // that boundary by Fixed's own series -- and the identity is (0,0,0,1) with
 // no sentinel. Angular RATE -- the share of E that is rotational -- is still
