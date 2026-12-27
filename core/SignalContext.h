@@ -59,21 +59,19 @@ using CrossingWord = ::std::atomic<uint32_t>;
 static_assert(CrossingWord::is_always_lock_free,
               "the crossing word is bumped from a signal handler");
 
-inline CrossingWord*& CrossingWordSlot()
+// The word in use: this image's own until the loader hands over its word.
+// Atomic, and pointing somewhere from the start: a module's watchdog reads it
+// while AdoptCrossingWord moves it, and must never write it back.
+inline ::std::atomic<CrossingWord*>& CrossingWordSlot()
 {
-    static CrossingWord* slot = nullptr;
+    static CrossingWord own{0};
+    static ::std::atomic<CrossingWord*> slot{&own};
     return slot;
 }
 
 inline CrossingWord& Crossings()
 {
-    CrossingWord*& slot = CrossingWordSlot();
-    if (!slot)
-    {
-        static CrossingWord instance{0};
-        slot = &instance;
-    }
-    return *slot;
+    return *CrossingWordSlot().load(::std::memory_order_acquire);
 }
 
 // Wake every waiter. Async-signal-safe on Linux (one syscall); Windows calls
@@ -104,8 +102,7 @@ inline void Cross()
 // wake the old word, so the waiter returns and its caller re-reads Crossings().
 inline void AdoptCrossingWord(CrossingWord* loader_word)
 {
-    CrossingWord& old = Crossings();
-    CrossingWordSlot() = loader_word;
+    CrossingWord& old = *CrossingWordSlot().exchange(loader_word, ::std::memory_order_acq_rel);
     if (&old != loader_word)
     {
         old.fetch_add(1, ::std::memory_order_release);
@@ -116,9 +113,8 @@ inline void AdoptCrossingWord(CrossingWord* loader_word)
 // Block until the word differs from `seen`. No timeout: returns only when it
 // moved (or spuriously, which the caller's re-read covers). Never call from a
 // signal handler.
-inline void WaitCrossing(uint32_t seen)
+inline void WaitWord(CrossingWord& w, uint32_t seen)
 {
-    CrossingWord& w = Crossings();
     while (w.load(::std::memory_order_acquire) == seen)
     {
 #if defined(__EMSCRIPTEN__)
@@ -128,19 +124,27 @@ inline void WaitCrossing(uint32_t seen)
 #elif defined(_WIN32)
         WaitOnAddress(&w, &seen, sizeof seen, INFINITE);
 #else
-#error "WaitCrossing: no address wait on this platform"
+#error "WaitWord: no address wait on this platform"
 #endif
     }
 }
+inline void WaitCrossing(uint32_t seen) { WaitWord(Crossings(), seen); }
 
 /*
- * A SIGNAL FLAG. An atomic, plus one rule: a store that RAISES (nonzero) is a
- * crossing. Same size and layout as the bare atomic it wraps, and the same
- * load / store / = every raise and read site uses -- including the handler's
- * and the testers'.
+ * A SIGNAL FLAG. An atomic, plus two rules: a store that RAISES (nonzero) is a
+ * crossing, and it adds one instead of setting a value. So the flag is up when
+ * it is not zero, and what it holds is how often it was raised: that is what
+ * the watchdog measures a body by (SignalContext::told). Same size and layout
+ * as the bare atomic it wraps, and the same load / store / = every raise and
+ * read site uses -- including the handler's and the testers'.
+ *
+ * ONE STOP IS ONE RAISE. Whoever asks for a stop raises: a signal from outside,
+ * a kill, a Delete. Whoever passes one on calls tell(), which puts the flag up
+ * if it is down and otherwise does nothing: a closure winding up its members,
+ * the exit, a retire after its Delete.
  *
  * A clear (store of 0) is not a crossing: nothing that was waiting for a
- * raise has anything new to see.
+ * raise has anything new to see. The count starts over with it.
  *
  * Lock-free atomics are permitted in signal handlers ([support.signal]);
  * the static_asserts make that precondition checked rather than assumed.
@@ -159,8 +163,15 @@ struct SignalFlag
 
     void store(sig_atomic_t x, ::std::memory_order o = ::std::memory_order_seq_cst) noexcept
     {
-        v.store(x, o);
-        if (x != 0) Cross();
+        if (x == 0) { v.store(0, o); return; }
+        v.fetch_add(1, o);
+        Cross();
+    }
+
+    void tell() noexcept
+    {
+        sig_atomic_t down = 0;
+        if (v.compare_exchange_strong(down, 1, ::std::memory_order_release, ::std::memory_order_relaxed)) Cross();
     }
 
     sig_atomic_t operator=(sig_atomic_t x) noexcept { store(x); return x; }
@@ -185,6 +196,11 @@ extern "C" inline void global_signal_handler(int sig)
         case SIGTERM: g_sig_term.store(1, ::std::memory_order_release); break;
 #ifndef _WIN32
         case SIGUSR1: g_sig_usr1.store(1, ::std::memory_order_release); break;
+        // The terminal is gone, which ends what a SIGTERM ends: every body
+        // looks for terminate and none for a hangup of its own. A closing
+        // console does the same on Windows. Told and not raised, because one
+        // closing terminal can send several, and the stop is one.
+        case SIGHUP:  g_sig_term.tell(); break;
 #endif
     }
 }
@@ -205,7 +221,7 @@ inline BOOL WINAPI global_console_handler(DWORD event)
 // Loader scope ONLY, once, in _core_init. Modules get authority via
 // AdoptRootSignalContext instead -- see below.
 //
-// All three dispositions use sigaction with SA_RESTART deliberately cleared.
+// Every disposition uses sigaction with SA_RESTART deliberately cleared.
 // SA_RESTART controls only whether a blocked syscall restarts after the
 // handler returns -- it does not affect whether the handler runs or the
 // flag is set. ::std::signal is not used (implicit SA_RESTART on glibc),
@@ -247,6 +263,10 @@ inline BOOL WINAPI global_console_handler(DWORD event)
         sigaction(SIGINT,  &sa, nullptr);                       \
         sigaction(SIGTERM, &sa, nullptr);                       \
         sigaction(SIGUSR1, &sa, nullptr);                       \
+        /* Ignored already (nohup): it stays up when the terminal goes. */ \
+        struct sigaction hup {};                                \
+        sigaction(SIGHUP, nullptr, &hup);                       \
+        if (hup.sa_handler != SIG_IGN) sigaction(SIGHUP, &sa, nullptr); \
     } while (0)
 #endif
 
@@ -265,20 +285,47 @@ namespace ETCS
 // LIFETIME: a SignalContext must outlive anything naming it as parent.
 // Satisfied structurally at every tier, not by discipline:
 //   root    function-local static, outlives everything.
-//   run     stack, but CmdRun blocks on run_script -- the frame cannot
-//           return while the child runs. That IS the guarantee.
+//   run     a ScopeRecord, as for a scope below: what the script made may
+//           outlive the `run`, a server for one, and it carries a copy of
+//           this context (RunSignalScope, CommandExecutor.h).
 //   detach  no such guarantee, so never parents to a stack scope.
 //           DetachedExecutor is heap-owned until join_all, so
 //           detach->detach is fine; detach from a run scope roots at
 //           global instead (CmdDetach, CommandExecutor.h).
-//   scope   Scope::Entry owns a SNAPSHOT of the caller's context and
+//   scope   a ScopeRecord owns a SNAPSHOT of the caller's context and
 //           parents to that -- DEFINE_STREAM_FUNC_PRODUCE moves its
 //           ScopeTag into a pool lambda that outlives the trampoline
-//           frame (Scope::registerContext, Bundles.h).
+//           frame (Scope::registerContext, Bundles.h). The record stays
+//           while any context made from it does (ScopeHold).
 //
 // ABI: this crosses the DSO boundary by value in WorkFunc/StreamFunc, so a
 // change to sizeof means rebuilding every module; the manifest hash enforces
 // it.
+struct ScopeRecord;
+
+/*
+ * A HOLD ON ONE OPEN CALL'S RECORD: its flags, and the context it was called
+ * with. The call's own context points at both, and it is copied by value into
+ * whatever the call starts, so it can outlast the call: the body that closes a
+ * scope is still a task of the pool until it returns, and the watchdog reads its
+ * flag until then. The last hold to go frees the record.
+ *
+ * Counted by hand rather than with a shared_ptr: that one calls back into the
+ * image that made it, and a context can outlast the module it came from.
+ */
+struct ScopeHold
+{
+    ScopeRecord* of = nullptr;
+
+    ScopeHold() = default;
+    explicit ScopeHold(ScopeRecord* r);
+    ScopeHold(const ScopeHold& o) : ScopeHold(o.of) {}
+    ScopeHold(ScopeHold&& o) noexcept : of(o.of) { o.of = nullptr; }
+    ScopeHold& operator=(ScopeHold o) noexcept { ScopeRecord* t = of; of = o.of; o.of = t; return *this; }
+    ~ScopeHold();
+    ScopeRecord* operator->() const { return of; }
+};
+
 struct SignalContext
 {
     ETCS::Buffer tag    = "invalid_tag_signal_context";
@@ -357,6 +404,10 @@ struct SignalContext
     // repoint its children's providers first.
     const SignalContext* provider = nullptr;
 
+    // The call this is the context of, kept as long as this is (ScopeHold).
+    // Null for a context that is no call's.
+    ScopeHold scope{};
+
     // Self-check only. Re-registering under an occupied key is the one way
     // a caller plausibly hands this its own address, and a self-link makes
     // every getter recurse forever. Longer cycles need two deliberate
@@ -432,6 +483,26 @@ struct SignalContext
     bool isInterrupted() const { return walk(&SignalContext::interrupt); }
     bool isTerminated()  const { return walk(&SignalContext::terminate); }
     bool isHungup()      const { return walk(&SignalContext::hangup);    }
+    /*
+ * HOW OFTEN THIS CALL HAS BEEN TOLD TO STOP. Nothing in the runtime moves it but
+ * a raise on its own chain.
+ *
+ * The one flag on the chain that was raised most often, not all of them added
+ * up: a single stop comes down the chain as several flags (Ctrl-C is the root's
+ * interrupt, then the exit's terminate; a Delete raises the calls on a server
+ * and on what it owns), and that is one stop.
+ */
+    uint32_t told() const
+    {
+        uint32_t most = 0;
+        const auto look = [&most](uint32_t n) { if (n > most) most = n; };
+        if (interrupt) look(static_cast<uint32_t>(interrupt->load(::std::memory_order_acquire)));
+        if (terminate) look(static_cast<uint32_t>(terminate->load(::std::memory_order_acquire)));
+        if (up)        look(up->told());
+        if (provider)  look(provider->told());
+        return most;
+    }
+
     bool isPaused()      const { return walk(&SignalContext::pause);     }
     bool isResumed()     const { return walk(&SignalContext::resume);    }
     bool isUser1()       const { return walk(&SignalContext::user1);     }
@@ -498,7 +569,7 @@ struct SignalContext
             if (c->closure_root) break;
         }
         if (!outermost) return false;
-        outermost->store(1, ::std::memory_order_release);
+        outermost->tell();
         return true;
     }
 
@@ -535,6 +606,26 @@ struct SignalContext
 
     int providerDepth() const { return 1 + (provider ? provider->providerDepth() : 0); }
 };
+
+// One open call: a stream body (Scope::registerContext, Bundles.h) or a `run`
+// (RunSignalScope, CommandExecutor.h).
+struct ScopeRecord
+{
+    ::std::atomic<uint32_t> holds{0};
+    SignalFlag    flag{0};
+    SignalFlag    terminate{0};  // these two are a run's
+    SignalFlag    user1{0};
+    SignalContext called_with;   // a copy: the caller's frame may return first
+};
+
+inline ScopeHold::ScopeHold(ScopeRecord* r) : of(r)
+{
+    if (of) of->holds.fetch_add(1, ::std::memory_order_relaxed);
+}
+inline ScopeHold::~ScopeHold()
+{
+    if (of && of->holds.fetch_sub(1, ::std::memory_order_acq_rel) == 1) delete of;
+}
 
 // Indirection cell for "the one true root". Null means RootSignalContext()
 // lazily allocates a local static -- correct in the LOADER binary.

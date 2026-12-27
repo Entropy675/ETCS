@@ -13,7 +13,8 @@
 #include <thread>
 #include <mutex>
 #include <chrono>
-// No shared_mutex - all state mutation serialized by LoaderStream consumer.
+// All state mutation is serialized by the LoaderStream consumer. A lookup from any
+// other thread takes turns with it (EventNode::mirror_turn).
 #include "../core_defs.h"
 #include "EventNode.h"
 #include "SignalContext.h"
@@ -268,6 +269,9 @@ struct PendingUnloadRegistry
  * means exactly "nobody is left to join this".
  */
     void join_all() { drain(true); }
+    // The same join with the barrier left open: every recheck already started
+    // has finished, and later ones are still accepted.
+    void settle() { drain(false); }
     /*
  * Belt and braces. With spawn()'s guard nothing can be added after
  * join_all(), so this is empty in every ordering the guard covers -- it
@@ -658,8 +662,8 @@ void ETCS::Module::unmapLibrary(ETCS::EventNode* node)
  *    global_signal_handler's store and paired with SignalContext::raised's
  *    acquire.
  */
-    interrupt.store(1, ::std::memory_order_release);
-    terminate.store(1, ::std::memory_order_release);
+    interrupt.tell();
+    terminate.tell();
 
     /*
  * 2. Drop the loader-mirror rows THIS module published.
@@ -763,9 +767,8 @@ ETCS::Module::~Module()
 void ETCS::MirrorBuffer::buildWrapManifest(ETCS::Entity* owner)
 {
     wrap_manifest_len_ = 0;
-    if (!owner) return;
     ::std::vector<::std::pair<ETCS::Buffer, RID>> children;
-    owner->getTypedChildren(children);
+    if (owner) owner->getTypedChildren(children);
     for (auto& [tag, rid] : children)
     {
         if (wrap_manifest_len_ >= MAX_WRAP_STAGES) break;
@@ -780,24 +783,18 @@ void ETCS::MirrorBuffer::buildWrapManifest(ETCS::Entity* owner)
         ++wrap_manifest_len_;
     }
     /*
- * LMAX-strategy responsibility, additionally: allocate the scratch
- * pool exactly once here. Every LMAX pair needs it, wrapped or not: the
- * ring carries a pointer into it, never into the writer's own Buffer. See
- * wrap_scratch_pool_'s own comment (MirrorBuffer.h) for why sizing
- * it to lmax_page_->slot_count_ specifically is what makes slot
- * reuse safe with no separate synchronization.
+ * An LMAX pair's frames, wrapped or not: the ring carries a pointer into
+ * them, never into the writer's own Buffer. After the walk, because the walk
+ * decides the frame: full MBuffers only when a stage is there to grow a
+ * payload. Fixed for the pair's life.
  */
     if (active_ == ActiveStrategy::LMAX)
     {
         assert(lmax_page_ &&
             "buildWrapManifest: LMAX strategy with no ring allocated yet -- "
             "makePair should have set lmax_page_ before this call.");
-        long long count = lmax_page_->slot_count_;
-        void* mem = owner->getArena().allocateRaw(
-            static_cast<long long>(sizeof(MBuffer)) * count, alignof(MBuffer));
-        wrap_scratch_pool_ = static_cast<MBuffer*>(mem);
-        for (long long i = 0; i < count; ++i)
-            new (&wrap_scratch_pool_[i]) MBuffer();
+        wrap_scratch_pool_ = wideFrames() ? lmax_page_->makeFrames<MBuffer>()
+                                          : lmax_page_->makeFrames<Buffer>();
     }
 }
 /*
@@ -815,20 +812,15 @@ void ETCS::MirrorBuffer::resolveWrapChain(ETCS::Entity* handler)
     if (is_producer_)
     {
         /*
- * Wrap side: handler is already known, in-process -- re-walk its
- * OWN typed children directly, exactly like buildWrapManifest
- * just did on the ORIGINAL producer object makePair touched
- * (this is a freshly-reconstructed object from unpack(), a
- * different instance entirely). Deterministic given the same
- * handler + the same active_, so this reproduces
- * buildWrapManifest's own filtered result exactly -- the
- * deserialized wrap_manifest_ is read here purely for wire
- * uniformity (both sides always carry it), not actually
- * consulted for resolution on this side.
+ * Wrap side: the handler's own typed children, walked as buildWrapManifest
+ * walked them for the call, on this unpacked copy. What they are must be what
+ * the manifest says: the ring's frames were sized by it and the reader unwraps
+ * by it. A stage that came or went in between would send what the reader cannot
+ * take apart, so the stream is refused before a frame leaves.
  */
-        if (!handler) return;
+        ::std::string carries, set_up_for;
         ::std::vector<::std::pair<ETCS::Buffer, RID>> children;
-        handler->getTypedChildren(children);
+        if (handler) handler->getTypedChildren(children);
         for (auto& [tag, rid] : children)
         {
             if (wrap_chain_len_ >= MAX_WRAP_STAGES) break;
@@ -839,6 +831,17 @@ void ETCS::MirrorBuffer::resolveWrapChain(ETCS::Entity* handler)
             IWireWrapper* w = static_cast<IWireWrapper*>(raw);
             if (!scopeApplies(w->Scope(), currentScopeBit())) continue;
             wrap_chain_[wrap_chain_len_++] = w;
+            carries += " " + child->getSourceModule().toString() + ":" + child->getSourceTag().toString();
+        }
+        for (size_t i = 0; i < wrap_manifest_len_; ++i)
+            set_up_for += " " + wrap_manifest_[i].module.toString() + ":" + wrap_manifest_[i].tag.toString();
+        if (carries != set_up_for)
+        {
+            ETCS_LOG("MirrorBuffer", "stream refused: its producer carries"
+                     << (carries.empty() ? " no wrapper" : carries) << ", and it was set up for"
+                     << (set_up_for.empty() ? " none" : set_up_for) << ".");
+            wrap_chain_len_ = 0;
+            unwrap_failed_  = true;
         }
         return;
     }
@@ -1226,6 +1229,7 @@ inline bool etcs_type_published(const ETCS::Buffer& key)
     if (!owner) return false;
     const ETCS::Buffer bare = ETCS::etcs_bare_family_key(key);
     if (owner->ridMap.find(bare) != owner->ridMap.end()) return true;
+    const ETCS::FoundList turn(owner);
     auto m = owner->ridMirror.find(bare);
     return m != owner->ridMirror.end() && !m->second.empty();
 }
@@ -1338,8 +1342,8 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
  * EVERY EVENT THE LOADER ORDERS IS A CROSSING. This is the one ordering
  * thread every loader-worthy event reaches (a module's own ordering thread
  * only forwards those here), so counting here counts each exactly once, in
- * the one order the runtime has. The watchdog measures a body that ignores
- * its signal by these, not by a clock (ThreadPool.h).
+ * the one order the runtime has. Whoever sleeps on the crossing word wakes
+ * and looks again (SignalContext.h).
  */
     ETCS::Cross();
     /*
@@ -1384,7 +1388,7 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
             }
             /*
  * nullptr is the in-progress sentinel in the calling convention,
- * so use UINTPTR_MAX to signal failure through the spin loop.
+ * so use UINTPTR_MAX to signal failure through the wait.
  */
             sendAckIfNeeded(evt);
             /*
@@ -1466,7 +1470,7 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
  *
  * Nothing here stores a completion flag: on_emit does
  * once the slot may commit, and the event stays alive until then
- * -- a caller cannot pop its frame while spinning on a flag
+ * -- a caller cannot pop its frame while waiting on a flag
  * nobody has set.
  */
             // Re-resolved by RID: an entity retired while this sat in the ring is refused.
@@ -1543,7 +1547,7 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
  * codebase (TagModifyEvent, ChangeModuleEvent, etc.)
  * already relies on.
  */
-                    ::std::atomic<bool> done{false};
+                    Answer<bool> done{false};
                     DLInEvent recheck_evt{};
                     recheck_evt.kind                   = DLInEvent::Kind::RequestUnload;
                     recheck_evt.request_unload_target  = target;
@@ -1560,7 +1564,7 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
                     #if defined(__EMSCRIPTEN__)
     etcs_emscripten_spin([&]{ return done.load(::std::memory_order_acquire); });
 #else
-    while (!done.load(::std::memory_order_acquire)) ETCS_CPU_RELAX();
+    done.await();
 #endif
                 });
                 if (!recheck_started)
@@ -1849,6 +1853,7 @@ bool ETCS::EventNode::LoaderStream::attachModule(
             }
             registerTypeOwnership(module_name, global_mod);
  
+            global_mod->attached_at      = ++attached;
             module_registry[module_name] = global_mod;
             ETCS_LOG("DynamicLoader", "Module '" << module_name
                      << "' bootstrapped (global, permanent instance).");
@@ -2357,8 +2362,7 @@ bool ETCS::EventNode::LoaderStream::destroyImpl(const ::std::string& conjugate_k
 {
     // RID-aware: a family name has one list PER PROVIDER, and the RID is what
     // says which. Asking by name alone could only answer for one of them.
-    ETCS::RIDListHandle* handle =
-        ETCS::etcs_ridmap_row(owner, ETCS::Buffer(conjugate_key.c_str()), rid);
+    ETCS::FoundList handle = ETCS::etcs_ridmap_row(owner, ETCS::Buffer(conjugate_key.c_str()), rid);
     if (!handle)
     {
         ETCS_LOG("DynamicLoader", "destroyImpl: RID " << rid
@@ -2366,7 +2370,9 @@ bool ETCS::EventNode::LoaderStream::destroyImpl(const ::std::string& conjugate_k
         return false;
     }
  
+    // Unheld, because only this thread frees it. The turn ends before the wait.
     ETCS::Entity* target = handle->invoke_get(rid);
+    handle.release();
 
     /*
  * THE GATE CLOSES BEFORE THE LISTS DO, and that order is the whole of it.
@@ -2919,7 +2925,7 @@ bool ETCS::drainEntityScopes(ETCS::Entity* target, const char* who)
                         "cannot drain without deadlocking.");
         return true;
     }
-    target->interruptAllScopes();
+    target->closeForDelete();
     // Woken by the last ~ScopeTag. No deadline: a scope that ignores its own
     // SignalContext is the watchdog's to see, and causal exhaustion's to fail.
     target->awaitScopesDrained();
@@ -2977,7 +2983,7 @@ inline ETCS::Entity* ETCS::LoadEvent::operator()()
         return e != nullptr;
     });
 #else
-    while (!(e = result.load(::std::memory_order_acquire))) ETCS_CPU_RELAX();
+    e = result.await();
 #endif
     return e == reinterpret_cast<ETCS::Entity*>(UINTPTR_MAX) ? nullptr : e;
 }
@@ -3004,7 +3010,7 @@ inline bool ETCS::ResolveEvent::operator()()
         return r >= 0;
     });
 #else
-    while ((r = ok.load(::std::memory_order_acquire)) < 0) ETCS_CPU_RELAX();
+    r = ok.await();
 #endif
     return r != 0;
 }
@@ -3037,7 +3043,7 @@ inline bool ETCS::DestroyEvent::operator()()
         return r >= 0;
     });
 #else
-    while ((r = result.load(::std::memory_order_acquire)) < 0) ETCS_CPU_RELAX();
+    r = result.await();
 #endif
     return r != 0;
 }
@@ -3072,13 +3078,13 @@ inline ETCS::RID ETCS::AddTagEvent::operator()()
 #if defined(__EMSCRIPTEN__)
     etcs_emscripten_spin([&]{ return ready.load(::std::memory_order_acquire); });
 #else
-    while (!ready.load(::std::memory_order_acquire)) ETCS_CPU_RELAX();
+    ready.await();
 #endif
     return result.load(::std::memory_order_relaxed);
 }
  
 /*
- * EntityUnloadEvent - blocking, same spin pattern as AddTagEvent. Fired
+ * EntityUnloadEvent - blocking, same wait as AddTagEvent. Fired
  * unconditionally from removeTag's own entity-relation deletion
  * (tagModifyImpl, Entity.h) -- its only caller:
  * ~Entity() triggers nothing itself (see entityUnloadImpl's
@@ -3134,7 +3140,7 @@ inline void ETCS::EntityUnloadEvent::operator()()
 #if defined(__EMSCRIPTEN__)
     etcs_emscripten_spin([&]{ return done.load(::std::memory_order_acquire); });
 #else
-    while (!done.load(::std::memory_order_acquire)) ETCS_CPU_RELAX();
+    done.await();
 #endif
 }
  
@@ -3159,7 +3165,7 @@ inline bool ETCS::etcs_web_root_attach_module(ETCS::Root& root, const ::std::str
 
  
 /*
- * ChangeModuleEvent::operator()() - blocking, same spin pattern as every
+ * ChangeModuleEvent::operator()() - blocking, same wait as every
  * other event here. reply_to wiring mirrors EntityUnloadEvent's own
  * (module-side callers ack back onto their own stream) since a Root can
  * be constructed inside a module's own compiled work function just as
@@ -3183,12 +3189,12 @@ inline void ETCS::ChangeModuleEvent::operator()()
 #if defined(__EMSCRIPTEN__)
     etcs_emscripten_spin([&]{ return done.load(::std::memory_order_acquire); });
 #else
-    while (!done.load(::std::memory_order_acquire)) ETCS_CPU_RELAX();
+    done.await();
 #endif
 }
  
 /*
- * TagModifyEvent - blocking, same spin pattern as every other event here.
+ * TagModifyEvent - blocking, same wait as every other event here.
  * Fired from Entity::addTag(Buffer flag)/removeTag(Buffer tag). Ordered
  * LOCALLY (see ModuleProxy::on_event's fork) - never crosses to the
  * loader itself, regardless of which scope fires it.
@@ -3236,13 +3242,13 @@ inline bool ETCS::TagModifyEvent::operator()()
     etcs_emscripten_spin(ETCS::EventNode::getInstance(),
                          [&]{ return done.load(::std::memory_order_acquire); });
 #else
-    while (!done.load(::std::memory_order_acquire)) ETCS_CPU_RELAX();
+    done.await();
 #endif
     return changed.load(::std::memory_order_acquire);
 }
  
 /*
- * PairMaskEvent - blocking, same spin pattern as everything here. Straight onto
+ * PairMaskEvent - blocking, same wait as everything here. Straight onto
  * getLoader().stream for the same reason the five memory-altering kinds go
  * direct (EntityUnloadEvent).
  *
@@ -3272,7 +3278,7 @@ inline void ETCS::PairMaskEvent::operator()()
 #if defined(__EMSCRIPTEN__)
     etcs_emscripten_spin([&]{ return done.load(::std::memory_order_acquire); });
 #else
-    while (!done.load(::std::memory_order_acquire)) ETCS_CPU_RELAX();
+    done.await();
 #endif
 }
  
@@ -3303,7 +3309,7 @@ inline ETCS::Entity* ETCS::CreateEvent::operator()()
         return e != nullptr;
     });
 #else
-    while (!(e = result.load(::std::memory_order_acquire))) ETCS_CPU_RELAX();
+    e = result.await();
 #endif
     return e == reinterpret_cast<ETCS::Entity*>(UINTPTR_MAX) ? nullptr : e;
 }

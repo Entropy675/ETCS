@@ -1484,22 +1484,20 @@ public:
         return true;
     }
     
-    // The MemoryArena counterpart to reclaimEntity. Same unlink-destruct-
-    // recycle sequence, with sizeof/alignof known statically here rather than
-    // passed in -- there is only one type this can ever be.
+    // The counterpart to reclaimEntity for what is no Entity: unlink, destruct,
+    // and give both the bytes and the record's back. The caller knows the size.
     //
     // Deliberately NOT folded into evokeDestructor(void*): that overload is
     // also used for Module, whose bytes have a different owner, and for
-    // targets whose size the caller may not know. This is the one case where
-    // the type is fixed and the owning arena is the one being called on.
-    bool reclaimArena(MemoryArena* target)
+    // targets whose size the caller may not know.
+    bool reclaimArena(MemoryArena* target) { return reclaimObject(target, sizeof(MemoryArena), alignof(MemoryArena)); }
+    bool reclaimObject(void* target, size_t size, size_t alignment)
     {
-        DestructorRecord* rec = unlinkRecord(static_cast<void*>(target));
+        DestructorRecord* rec = unlinkRecord(target);
         if (!rec) return false;
         void* raw = rec->ptr;
         runRecordDtor(rec);
-        releaseToFreeList(raw, static_cast<long long>(sizeof(MemoryArena)),
-                                static_cast<long long>(alignof(MemoryArena)));
+        releaseToFreeList(raw, static_cast<long long>(size), static_cast<long long>(alignment));
         releaseToFreeList(rec,
             static_cast<long long>(sizeof(DestructorRecord)),
             static_cast<long long>(alignof(DestructorRecord)));

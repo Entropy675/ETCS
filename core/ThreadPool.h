@@ -28,6 +28,8 @@
 
 #if defined(ETCS_IO_URING)
 #include <liburing.h>
+#include <poll.h>
+#include <cerrno>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
@@ -47,6 +49,21 @@
 #include <windows.h>
 #elif defined(__EMSCRIPTEN__)
 #include <unistd.h>
+#endif
+
+#if defined(__GLIBCXX__) && defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+#include <cxxabi.h>
+#include <pthread.h>
+#define ETCS_THREAD_CANCEL 1
+/*
+ * Written above a catch (...) that a pool body can be inside of. The watchdog
+ * ends a body with pthread_cancel, which unwinds the thread as an exception
+ * that has to reach the thread's end: one that is caught and kept aborts the
+ * process.
+ */
+#define ETCS_PASS_CANCEL catch (const ::abi::__forced_unwind&) { throw; }
+#else
+#define ETCS_PASS_CANCEL
 #endif
 
 #include "Buffer.h"
@@ -70,7 +87,50 @@ enum class IOOp : uint8_t
     Send,
     Timeout,
     Close,
-    Cancel      // cancel all pending ops on a given fd via io_uring_prep_cancel_fd
+    Cancel,     // cancel all pending ops on a given fd via io_uring_prep_cancel_fd
+    Poll        // until the fd is ready for `events`; the result is its revents
+};
+
+/*
+ * WHAT A THREAD SLEEPS ON UNTIL ITS OWN OP ENDS (ThreadPool::wait_fd). The
+ * completion loop writes the result here itself, so a body that sleeps on a
+ * worker needs no other worker to wake it. The store is the last touch: the
+ * sleeper may be gone with this right after it.
+ *
+ * A word of its own, and not the crossing word: an op that ends is news to one
+ * thread. The op points at this until it ends, so whoever holds one stays until
+ * then.
+ */
+struct IOWait
+{
+    CrossingWord ended{0};
+    int          result = 0;
+
+    void end(int r)
+    {
+        result = r;
+        ended.store(1, ::std::memory_order_release);
+        WakeCrossings(ended);
+    }
+    int sleep()
+    {
+        WaitWord(ended, 0);
+        return result;
+    }
+};
+
+// Nothing unwinds the thread while one of these stands: a cancel waits for it.
+struct CancelHeld
+{
+#if defined(__linux__) && !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
+    int was = 0;
+    CancelHeld()  { pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &was); }
+    ~CancelHeld() { pthread_setcancelstate(was, nullptr); }
+#else
+    CancelHeld() = default;
+#endif
+    CancelHeld(const CancelHeld&)            = delete;
+    CancelHeld& operator=(const CancelHeld&) = delete;
 };
 
 struct IOCompletion
@@ -99,8 +159,14 @@ struct IOSubmission
     ::std::function<void(IOCompletion)> callback;
 
     uint64_t    timeout_ns = 0;
+    short       events     = 0;         // Poll: what to wait for,
+    IOWait*     wait       = nullptr;   // and who sleeps on it
 #if defined(ETCS_IO_URING)
     __kernel_timespec ts = {};
+    // Where it stands among the ops the kernel has (ThreadPool::parked_).
+    IOSubmission* parked_prev = nullptr;
+    IOSubmission* parked_next = nullptr;
+    bool          told        = false;   // its cancel is on the way
 #endif
 };
 
@@ -150,8 +216,7 @@ private:
     struct TaskMetadata
     {
         ETCS::SignalContext ctx;
-        uint32_t signal_seen_at = 0;        // crossings() when the signal was first seen
-        uint32_t dump_at = 0;               // crossings() when the dump was requested
+        uint32_t told_before = 0;           // ctx.told() when it started
         bool is_terminating = false;
         bool dump_requested = false;
         bool cancel_requested = false;
@@ -160,35 +225,25 @@ private:
 #else
         ::std::thread::native_handle_type native_handle;
 #endif
+        void start_measuring(uint32_t told)
+        { told_before = told; is_terminating = dump_requested = false; }
     };
 
     /*
- * THE WATCHDOG COUNTS CROSSINGS. A crossing is one bump of the crossing word
- * (SignalContext.h): any raise anywhere, or any event the loader's ordering
- * thread handles. A signalled task is measured by how many crossings the rest
- * of the runtime has made since the one that first saw its signal -- causal
- * progress it has fallen behind, never a clock. The watchdog sleeps on the
- * word with no timeout and wakes only because it moved.
+ * THE WATCHDOG COUNTS HOW OFTEN A BODY WAS TOLD TO STOP, on its own context's
+ * chain and since it started (SignalContext::told). The first stop asks, the
+ * second prints where it was called from, the third cancels it. What the
+ * watchdog sees when it looks adds nothing, and neither does what the rest of
+ * the runtime does meanwhile, so a body that is closing has the time it takes,
+ * however busy the others are. Never a clock: the watchdog sleeps on the
+ * crossing word with no timeout and wakes only because it moved, and every raise
+ * moves it.
  *
- * Counted by difference of the word, not by watchdog wakes: several bumps
- * can land before the watchdog runs, and how many it sees per wake depends
- * on scheduling. The difference does not.
- *
- * The watchdog's own raises (the User1 dump request) bump the word too; they
- * are subtracted (own_raises_), so a dump never counts toward its own cancel.
- *
- * A body ignoring its signal while nothing else moves is not failed until the
- * next crossing. A second Ctrl-C is always one.
+ * A body that ignores its signal is not failed until it is asked again. A
+ * Delete that waits for it waits until then.
  */
-    static constexpr uint32_t DUMP_AFTER_CROSSINGS   = 4;
-    static constexpr uint32_t CANCEL_AFTER_CROSSINGS = 5;
-
-    uint32_t own_raises_ = 0;   // watchdog thread only
-
-    uint32_t crossings() const
-    {
-        return ETCS::Crossings().load(::std::memory_order_acquire) - own_raises_;
-    }
+    static constexpr uint32_t DUMP_AT_STOPS   = 2;
+    static constexpr uint32_t CANCEL_AT_STOPS = 3;
 
     void watchdog_loop()
     {
@@ -199,76 +254,174 @@ private:
             seen = ETCS::Crossings().load(::std::memory_order_acquire);
             if (watchdog_stop_) break;
 
-            ::std::unique_lock<::std::mutex> lock(active_tasks_mutex_);
-            const uint32_t now = crossings();
+            cancel_signalled_io();
+            ring_signalled_waits();
 
-            for (auto it = active_tasks_.begin(); it != active_tasks_.end(); )
+            ::std::lock_guard<::std::mutex> lock(active_tasks_mutex_);
+            for (auto& [thread, meta] : active_tasks_)
             {
-                TaskMetadata& meta = it->second;
-                bool signal_active = meta.ctx.isInterrupted() || meta.ctx.isTerminated();
-
-                if (!signal_active) { ++it; continue; }
+                const uint32_t told = meta.ctx.told();
+                // A flag above it was taken down: it is measured from here.
+                if (told < meta.told_before) meta.start_measuring(told);
+                const uint32_t stops = told - meta.told_before;
+                if (!stops) continue;
 
                 if (!meta.is_terminating)
                 {
                     ETCS_LOG("ThreadPool:WATCHDOG", "Active signal detected for: " << meta.ctx.tag);
                     meta.is_terminating = true;
-                    meta.signal_seen_at = now;
-                    ++it;
-                    continue;
                 }
 
-                const uint32_t crossed = now - meta.signal_seen_at;
-
-                /*
- * Thresholds, not a window. Several crossings can land between two passes,
- * so `crossed` can jump from below DUMP to past CANCEL in one step; a
- * [DUMP, CANCEL) window would then skip the dump and cancel a body that was
- * never asked for its state. The dump comes first whenever it is reached,
- * and the cancel waits for at least one crossing AFTER it.
- */
-                if (crossed >= DUMP_AFTER_CROSSINGS && meta.ctx.user1 && !meta.dump_requested)
+                // The count alone decides, so what it does doesn't hang on how
+                // many stops land between two passes: at three, one that has
+                // not been asked for its state is asked, and cancelled.
+                if (stops >= DUMP_AT_STOPS && !meta.dump_requested)
                 {
-                    ++own_raises_;   // before the store: this raise is not a crossing for anyone here
-                    meta.ctx.user1->store(1, ::std::memory_order_release);
                     meta.dump_requested = true;
-                    meta.dump_at = now;
-                    ETCS_LOG("ThreadPool:WATCHDOG", "Task '" << meta.ctx.tag << "' is hanging. Requested state dump (User1).");
-                    ++it;
-                    continue;
+                    if (meta.ctx.user1) meta.ctx.user1->store(1, ::std::memory_order_release);   // for a body that can say more
+                    const ::std::string unnamed = ETCS::SignalContext{}.tag.toString();
+                    ::std::string       calls   = meta.ctx.tag.toString();
+                    for (const ETCS::SignalContext* c = meta.ctx.up; c; c = c->up)
+                        if (const ::std::string by = c->tag.toString(); by != unnamed) calls += " < " + by;
+                    ETCS_LOG("ThreadPool:WATCHDOG", "Task '" << meta.ctx.tag << "' was told to stop twice and still runs, on thread "
+                              << thread << ". Called from: " << calls << ". Requested its state (User1).");
                 }
 
-                const bool past_dump = meta.dump_requested
-                    ? (now - meta.dump_at) >= (CANCEL_AFTER_CROSSINGS - DUMP_AFTER_CROSSINGS)
-                    : crossed >= CANCEL_AFTER_CROSSINGS;   // no User1 to ask: straight to the cancel threshold
-
-                if (past_dump && !meta.cancel_requested)
+                if (stops < CANCEL_AT_STOPS || meta.cancel_requested) continue;
                 {
-                    {
-                        ::std::lock_guard<::std::mutex> err_lock(error_mutex_);
-                        last_error_tag = meta.ctx.tag.toString();
-                        has_error = true;
-                    }
-
-                    ETCS_LOG("ThreadPool:WATCHDOG", "CRITICAL: Task '" << meta.ctx.tag
-                              << "' ignored signals for " << crossed << " crossings. Parent: " << meta.ctx.parent
-                              << ". Requesting cancellation of thread " << it->first << " (one-shot).");
-    #if defined(__linux__) && !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
-                    pthread_cancel(meta.native_handle);   // bionic has no pthread_cancel
-    #elif defined(_WIN32)
-                    TerminateThread(meta.native_handle, 0);
-    #endif
-                    meta.cancel_requested = true;
+                    ::std::lock_guard<::std::mutex> err_lock(error_mutex_);
+                    last_error_tag = meta.ctx.tag.toString();
+                    has_error = true;
                 }
 
-                ++it;
+                ETCS_LOG("ThreadPool:WATCHDOG", "CRITICAL: Task '" << meta.ctx.tag
+                          << "' was told to stop " << stops << " times. Parent: " << meta.ctx.parent
+                          << ". Requesting cancellation of thread " << thread << " (one-shot).");
+    #if defined(__linux__) && !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
+                pthread_cancel(meta.native_handle);   // bionic has no pthread_cancel
+    #elif defined(_WIN32)
+                TerminateThread(meta.native_handle, 0);
+    #endif
+                meta.cancel_requested = true;
             }
         }
+    }
+
+    /*
+ * A PARKED OP HEARS ITS SIGNAL HERE. A body that runs can look at its context;
+ * an accept or a recv waiting in the kernel cannot, and nothing would complete
+ * it but the peer. So a raise ends it: the watchdog, which wakes on every
+ * crossing, cancels each op whose context is raised. It completes with
+ * -ECANCELED, and its callback runs, sees the signal and closes what it holds,
+ * as a body does.
+ *
+ * THAT CALLBACK IS NOT MEASURED (watched_as), nor is one whose op finished
+ * just after the raise. It starts with the signal already up, so it is no body
+ * ignoring one.
+ *
+ * NO OP SLIPS BETWEEN. submit() puts an op where this looks and then reads its
+ * context, both under submit_mutex_. An op that is in before the look is found
+ * by it; one that comes after finds the flag already up, and submit() ends it.
+ */
+    static bool signalled(const IOSubmission& s)
+    {
+        if (s.op == IOOp::Close || s.op == IOOp::Cancel) return false;   // these wait for nobody
+        return raised(s.ctx);
+    }
+    static bool raised(const ETCS::SignalContext& ctx) { return ctx.isInterrupted() || ctx.isTerminated(); }
+
+    /*
+ * A THREAD ASLEEP ON A RING'S WORD HEARS ITS SIGNAL HERE TOO (wait_word). What
+ * wakes it otherwise is the ring's other side, so there is no op to cancel: a
+ * raise moves the word. It stands beside the parked ops, under the same lock and
+ * by the same rule, so none slips between.
+ */
+    struct WordWait
+    {
+        CrossingWord&              word;
+        const ETCS::SignalContext& ctx;
+        WordWait*                  prev = nullptr;
+        WordWait*                  next = nullptr;
+    };
+    WordWait* word_waits_ = nullptr;   // guarded by submit_mutex_
+
+    void ring_signalled_waits()
+    {
+        ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+        for (WordWait* w = word_waits_; w; w = w->next)
+            if (raised(w->ctx))
+            {
+                w->word.fetch_add(1, ::std::memory_order_release);
+                WakeCrossings(w->word);
+            }
+    }
+
+    // The context an op's callback is watched under.
+    static ETCS::SignalContext watched_as(const IOSubmission& s)
+    {
+        return signalled(s) ? ETCS::SignalContext{} : s.ctx;
     }
 
 #if defined(ETCS_IO_URING)
     static constexpr unsigned RING_ENTRIES = 256;
     struct io_uring ring_;
+
+    IOSubmission* parked_ = nullptr;   // every op the kernel has; guarded by submit_mutex_
+
+    void park(IOSubmission* s)         // caller holds submit_mutex_
+    {
+        s->parked_next = parked_;
+        if (parked_) parked_->parked_prev = s;
+        parked_ = s;
+    }
+
+    void unpark(IOSubmission* s)       // caller holds submit_mutex_
+    {
+        if (s->parked_prev)         s->parked_prev->parked_next = s->parked_next;
+        else if (parked_ == s)      parked_ = s->parked_next;
+        if (s->parked_next)         s->parked_next->parked_prev = s->parked_prev;
+    }
+
+    // Queued, not submitted. One that has completed meanwhile is not found by
+    // the cancel, and its own completion stands. False: the ring has no room.
+    bool cancel_op(IOSubmission* s)    // caller holds submit_mutex_
+    {
+        struct io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
+        if (!sqe) { io_uring_submit(&ring_); sqe = io_uring_get_sqe(&ring_); }
+        if (!sqe) return false;
+        io_uring_prep_cancel(sqe, s, 0);
+        io_uring_sqe_set_data(sqe, nullptr);   // its own completion says nothing
+        s->told = true;
+        return true;
+    }
+
+    void cancel_signalled_io()
+    {
+        ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+        bool any = false;
+        for (IOSubmission* s = parked_; s; s = s->parked_next)
+            if (!s->told && signalled(*s)) { if (!cancel_op(s)) break; any = true; }
+        if (any) io_uring_submit(&ring_);
+    }
+
+    // The ring is gone, and with it what would end these. A body that is still
+    // asleep looks for itself from here on (wait_fd).
+    void end_waits()                   // caller holds submit_mutex_
+    {
+        for (IOSubmission* s = parked_; s; )
+        {
+            IOSubmission* const next = s->parked_next;
+            if (s->op == IOOp::Poll)
+            {
+                IOWait* const wait = s->wait;
+                unpark(s);
+                sub_pool_.release(s);
+                wait->end(-ECANCELED);
+            }
+            s = next;
+        }
+        parked_ = nullptr;             // nor can a raise tell the ring anything
+    }
 
     // Shutdown's wake: one NOP with no submission attached. The loop sees its
     // completion, finds no IOSubmission, and re-reads io_stop_.
@@ -313,7 +466,20 @@ private:
             if (sub->op == IOOp::Cancel)
             {
                 ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+                unpark(sub);
                 sub_pool_.release(sub);
+                continue;
+            }
+
+            if (sub->op == IOOp::Poll)
+            {
+                IOWait* const wait = sub->wait;
+                {
+                    ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+                    unpark(sub);
+                    sub_pool_.release(sub);
+                }
+                wait->end(result);
                 continue;
             }
 
@@ -326,9 +492,10 @@ private:
 
             auto cb  = sub->callback;
             int  pri = sub->priority;
-            auto ctx = sub->ctx;
+            auto ctx = watched_as(*sub);
             {
                 ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+                unpark(sub);
                 sub_pool_.release(sub);
             }
 
@@ -367,6 +534,14 @@ private:
             case IOOp::Accept: r = ::accept(s->fd, nullptr, nullptr); break;
             case IOOp::Recv:   r = ::recv(s->fd, s->buffer, s->buffer_len, MSG_DONTWAIT); break;
             case IOOp::Send:   r = ::send(s->fd, s->buffer, s->buffer_len, MSG_DONTWAIT | MSG_NOSIGNAL); break;
+            case IOOp::Poll:
+            {
+                pollfd p{ s->fd, s->events, 0 };
+                r = ::poll(&p, 1, 0);
+                if (r == 0) return -EAGAIN;
+                if (r > 0)  r = p.revents;
+                break;
+            }
             default: return -EINVAL;
         }
         return r < 0 ? -errno : static_cast<int>(r);
@@ -374,8 +549,15 @@ private:
 
     void complete(IOSubmission* sub, int result)   // called WITHOUT submit_mutex_ held
     {
+        if (sub->op == IOOp::Poll)
+        {
+            IOWait* const wait = sub->wait;
+            { ::std::lock_guard<::std::mutex> lock(submit_mutex_); sub_pool_.release(sub); }
+            wait->end(result);
+            return;
+        }
         IOCompletion completion { sub->op, sub->fd, result, sub->buffer, sub->buffer_len, sub->ctx, sub->callback };
-        auto cb = sub->callback; int pri = sub->priority; auto ctx = sub->ctx;
+        auto cb = sub->callback; int pri = sub->priority; auto ctx = watched_as(*sub);
         { ::std::lock_guard<::std::mutex> lock(submit_mutex_); sub_pool_.release(sub); }
         if (!cb) return;
         try { enqueue(pri, ctx, [cb, completion]() mutable { cb(completion); }); }
@@ -407,7 +589,8 @@ private:
                     }
                     else
                     {
-                        fds.push_back({ s->fd, static_cast<short>(s->op == IOOp::Send ? POLLOUT : POLLIN), 0 });
+                        fds.push_back({ s->fd, static_cast<short>(s->op == IOOp::Poll ? s->events
+                                                                : s->op == IOOp::Send ? POLLOUT : POLLIN), 0 });
                         watched.push_back(s);
                     }
                     ++it;
@@ -432,16 +615,44 @@ private:
                 const int r = run_op(s);
                 if (r == -EAGAIN || r == -EWOULDBLOCK)
                 {
+                    // not really ready: keep waiting, unless told to stop while it was out of the list
                     ::std::lock_guard<::std::mutex> lock(submit_mutex_);
-                    pending_.push_back(s);                         // not really ready: keep waiting
-                    continue;
+                    if (!signalled(*s)) { pending_.push_back(s); continue; }
                 }
-                complete(s, r);
+                complete(s, r == -EAGAIN || r == -EWOULDBLOCK ? -ECANCELED : r);
             }
         }
     }
 
+    // The loop has ended, and with it what would end these. A body that is still
+    // asleep looks for itself from here on (wait_fd).
+    void end_waits()                   // caller holds submit_mutex_
+    {
+        for (auto it = pending_.begin(); it != pending_.end(); )
+        {
+            IOSubmission* const s = *it;
+            if (s->op != IOOp::Poll) { ++it; continue; }
+            IOWait* const wait = s->wait;
+            it = pending_.erase(it);
+            sub_pool_.release(s);
+            wait->end(-ECANCELED);
+        }
+    }
+
     void wake_io() { if (wake_fd_ >= 0) { uint64_t one = 1; (void)!::write(wake_fd_, &one, sizeof one); } }
+
+    void cancel_signalled_io()
+    {
+        ::std::vector<IOSubmission*> gone;
+        {
+            ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+            for (auto it = pending_.begin(); it != pending_.end(); )
+                if (signalled(**it)) { gone.push_back(*it); it = pending_.erase(it); }
+                else ++it;
+        }
+        for (IOSubmission* s : gone) complete(s, -ECANCELED);
+        if (!gone.empty()) wake_io();
+    }
 
 #elif defined(_WIN32)
     HANDLE iocp_        = INVALID_HANDLE_VALUE;
@@ -490,6 +701,8 @@ private:
     }
     // Shutdown's wake: an empty completion packet, no OVERLAPPED attached.
     void wake_io() { if (iocp_ != INVALID_HANDLE_VALUE) PostQueuedCompletionStatus(iocp_, 0, 0, nullptr); }
+    void cancel_signalled_io() {}   // accept has no backend here, so no server parks an op
+    void end_waits() {}
 #elif defined(__EMSCRIPTEN__)
     // No kernel async IO (io_uring / IOCP). The completion thread parks until
     // shutdown so the start/stop lifecycle still works; submit() refuses.
@@ -501,6 +714,8 @@ private:
         io_park_cv_.wait(lock, [this] { return io_stop_.load(); });
     }
     void wake_io() { ::std::lock_guard<::std::mutex> lock(io_park_mu_); io_park_cv_.notify_all(); }
+    void cancel_signalled_io() {}   // nothing is ever submitted
+    void end_waits() {}
 #endif
 
     struct Task
@@ -535,6 +750,7 @@ private:
     ::std::atomic<bool> stop_;
     ::std::atomic<bool> watchdog_stop_;
     ::std::atomic<bool> io_stop_;
+    ::std::atomic<bool> io_missing_{false};   // its thread could not be made
     ::std::atomic<bool> io_cleaned_up_{false};
 
     ::std::unordered_map<::std::thread::id, TaskMetadata> active_tasks_;
@@ -553,6 +769,10 @@ private:
     // say so.
     [[maybe_unused]] IOSubmissionPool sub_pool_;
 
+    // Whether an op that a thread sleeps on would be ended. The caller holds
+    // submit_mutex_, as the drain does when it ends the last ones.
+    [[maybe_unused]] bool waits_end() const { return !io_stop_ && !io_missing_; }
+
     void cleanup_io()
     {
         bool expected = false;
@@ -569,6 +789,88 @@ private:
             iocp_ = INVALID_HANDLE_VALUE;
         }
 #endif
+    }
+
+    // The task this worker ran is over: the watchdog looks at it no more.
+    void forget_task()
+    {
+        ::std::lock_guard<::std::mutex> lock(active_tasks_mutex_);
+#ifdef _WIN32
+        auto done = active_tasks_.find(::std::this_thread::get_id());
+        if (done != active_tasks_.end() && done->second.native_handle)
+            CloseHandle(done->second.native_handle);
+#endif
+        active_tasks_.erase(::std::this_thread::get_id());
+    }
+
+    // One more worker, unless the pool is stopping: the drain joins what is in
+    // workers_ after it has set stop_ under this lock. The thread that ended
+    // stays in there until then.
+    void replace_worker()
+    {
+        ::std::lock_guard<::std::mutex> lock(queue_mutex_);
+        if (stop_) return;
+        try { workers_.emplace_back(&ThreadPool::work, this); }
+        catch (const ::std::exception& e)
+        { ETCS_LOG("ThreadPool", "no worker in place of the cancelled one: " << e.what()); }
+    }
+
+    void work()
+    {
+        while (true)
+        {
+            Task task;
+            {
+                ::std::unique_lock<::std::mutex> lock(queue_mutex_);
+                condition_.wait(lock, [this] { return stop_ || !task_queue_.empty(); });
+                if (stop_ && task_queue_.empty()) return;
+                task = ::std::move(task_queue_.top());
+                task_queue_.pop();
+            }
+
+            {
+                ::std::lock_guard<::std::mutex> lock(active_tasks_mutex_);
+                TaskMetadata meta;
+                meta.ctx                = task.ctx;
+                meta.told_before        = task.ctx.told();
+#ifdef _WIN32
+                // GetCurrentThread() is a pseudo-handle: used by the
+                // watchdog it would name the watchdog.
+                DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                                &meta.native_handle, THREAD_TERMINATE, FALSE, 0);
+#else
+                meta.native_handle = pthread_self();
+#endif
+                active_tasks_[::std::this_thread::get_id()] = ::std::move(meta);
+            }
+            
+#ifdef ETCS_THREAD_CANCEL
+            try
+            {
+#endif
+                try { task.func(); }
+                catch (const ::std::exception& e)
+                {
+                    ETCS_LOG("ThreadPool", "Worker caught exception in '"
+                             << task.ctx.tag << "': " << e.what());
+                }
+                ETCS_PASS_CANCEL
+                catch (...) {}
+
+                forget_task();
+#ifdef ETCS_THREAD_CANCEL
+                ::pthread_testcancel();   // one sent as the body ended lands here, not in the next body
+            }
+            catch (const ::abi::__forced_unwind&)
+            {
+                // The watchdog cancelled it. This thread ends here, and
+                // another takes its place, so the pool keeps its size.
+                forget_task();
+                replace_worker();
+                throw;
+            }
+#endif
+        }
     }
 
 public:
@@ -652,53 +954,7 @@ public:
  */
             try
             {
-            workers_.emplace_back([this]()
-            {
-                while (true)
-                {
-                    Task task;
-                    {
-                        ::std::unique_lock<::std::mutex> lock(queue_mutex_);
-                        condition_.wait(lock, [this] { return stop_ || !task_queue_.empty(); });
-                        if (stop_ && task_queue_.empty()) return;
-                        task = ::std::move(task_queue_.top());
-                        task_queue_.pop();
-                    }
-
-                    {
-                        ::std::lock_guard<::std::mutex> lock(active_tasks_mutex_);
-                        TaskMetadata meta;
-                        meta.ctx                = task.ctx;
-#ifdef _WIN32
-                        // GetCurrentThread() is a pseudo-handle: used by the
-                        // watchdog it would name the watchdog.
-                        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
-                                        &meta.native_handle, THREAD_TERMINATE, FALSE, 0);
-#else
-                        meta.native_handle = pthread_self();
-#endif
-                        active_tasks_[::std::this_thread::get_id()] = ::std::move(meta);
-                    }
-                    
-                    try { task.func(); }
-                    catch (const ::std::exception& e)
-                    {
-                        ETCS_LOG("ThreadPool", "Worker caught exception in '"
-                                 << task.ctx.tag << "': " << e.what());
-                    }
-                    catch (...) {}
-
-                    {
-                        ::std::lock_guard<::std::mutex> lock(active_tasks_mutex_);
-#ifdef _WIN32
-                        auto done = active_tasks_.find(::std::this_thread::get_id());
-                        if (done != active_tasks_.end() && done->second.native_handle)
-                            CloseHandle(done->second.native_handle);
-#endif
-                        active_tasks_.erase(::std::this_thread::get_id());
-                    }
-                }
-            });
+            workers_.emplace_back(&ThreadPool::work, this);
             }
             catch (const ::std::exception& e)
             {
@@ -720,7 +976,8 @@ public:
                    << " -- a task that wedges will not be noticed."); }
         try { io_thread_ = ::std::thread(&ThreadPool::io_completion_loop, this); }
         catch (const ::std::exception& e)
-        { ETCS_LOG("ThreadPool", "no io completion thread: " << e.what()
+        { io_missing_ = true;
+          ETCS_LOG("ThreadPool", "no io completion thread: " << e.what()
                    << " -- queued io will be submitted and never reaped."); }
         s_alive.store(true, ::std::memory_order_release);
     }
@@ -763,6 +1020,7 @@ public:
     {
 #if defined(ETCS_IO_URING)
         ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+        if (sub.op == IOOp::Poll && !waits_end()) return false;
 
         IOSubmission* heap_sub = sub_pool_.acquire();
         *heap_sub = ::std::move(sub);
@@ -814,15 +1072,28 @@ public:
                 // threads parked on cqes that are never coming.
                 io_uring_prep_cancel_fd(sqe, heap_sub->fd, IORING_ASYNC_CANCEL_ALL);
                 break;
+
+            case IOOp::Poll:
+                io_uring_prep_poll_add(sqe, heap_sub->fd, static_cast<unsigned short>(heap_sub->events));
+                break;
         }
 
         io_uring_sqe_set_data(sqe, heap_sub);
+        park(heap_sub);
+        // Submitted under a raised signal: what can finish at once still does,
+        // and what would wait is ended.
+        if (signalled(*heap_sub))
+        {
+            io_uring_submit(&ring_);
+            cancel_op(heap_sub);
+        }
         io_uring_submit(&ring_);
 
 #elif defined(ETCS_IO_POLL)
         IOSubmission* heap_sub = nullptr;
         {
             ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+            if (sub.op == IOOp::Poll && !waits_end()) return false;
             heap_sub = sub_pool_.acquire();
             *heap_sub = ::std::move(sub);
         }
@@ -859,9 +1130,19 @@ public:
             }
             default: break;
         }
+        bool ended = false;
         {
             ::std::lock_guard<::std::mutex> lock(submit_mutex_);
-            pending_.push_back(heap_sub);
+            ended = signalled(*heap_sub);
+            if (!ended) pending_.push_back(heap_sub);
+        }
+        if (ended)
+        {
+            // Submitted under a raised signal: what can finish at once still
+            // does, and what would wait is ended.
+            const int r = heap_sub->op == IOOp::Timeout ? -ECANCELED : run_op(heap_sub);
+            complete(heap_sub, r == -EAGAIN || r == -EWOULDBLOCK ? -ECANCELED : r);
+            return true;
         }
         wake_io();
 
@@ -895,6 +1176,7 @@ public:
             case IOOp::Close:
             case IOOp::Timeout:
             case IOOp::Cancel:
+            case IOOp::Poll:
                 break;
         }
 #else
@@ -904,6 +1186,72 @@ public:
         return false;
 #endif
         return true;
+    }
+
+#if defined(ETCS_IO_URING) || defined(ETCS_IO_POLL)
+    /*
+ * ASLEEP UNTIL `fd` IS READY: its revents. 0 once ctx is raised, -1 on an error
+ * (errno).
+ *
+ * AN OP LIKE ANY OTHER, so a raise ends it where it ends an accept or a read
+ * (cancel_signalled_io), and none slips between for the same reason.
+ *
+ * One look first: a descriptor that is ready costs no trip through the loop. And
+ * with no loop to end the wait, before it is up or once it has stopped, the
+ * thread waits by itself, as long as the descriptor takes.
+ */
+    int wait_fd(int fd, short events, const ETCS::SignalContext& ctx)
+    {
+        pollfd p{ fd, events, 0 };
+        int r = ::poll(&p, 1, 0);
+        if (r != 0) return r < 0 ? -1 : p.revents;
+
+        bool ends = false;
+        {
+            const CancelHeld held;   // `wait` is on this stack, and a raise ends the op
+            IOWait wait;
+            IOSubmission sub{};
+            sub.op       = IOOp::Poll;
+            sub.fd       = fd;
+            sub.priority = 0;
+            sub.events   = events;
+            sub.ctx      = ctx;
+            sub.wait     = &wait;
+            ends = submit(::std::move(sub));
+            if (ends) r = wait.sleep();
+        }
+        if (!ends)
+        {
+            r = ::poll(&p, 1, -1);
+            return r < 0 ? -1 : p.revents;
+        }
+        if (r >= 0)          return r;
+        if (r == -ECANCELED) return 0;
+        if (r == -EBADF)     return POLLNVAL;   // closed: what poll() would say of it
+        errno = -r;
+        return -1;
+    }
+#endif
+
+    /*
+ * ASLEEP UNTIL `word` IS NOT `seen` ANY MORE, or ctx is raised. May return
+ * early: the caller looks again. Nothing in it unwinds, so the entry on this
+ * stack is off the list before the frame goes.
+ */
+    void wait_word(CrossingWord& word, uint32_t seen, const ETCS::SignalContext& ctx)
+    {
+        WordWait me{ word, ctx };
+        {
+            ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+            if (raised(ctx)) return;
+            me.next = word_waits_;
+            if (word_waits_) word_waits_->prev = &me;
+            word_waits_ = &me;
+        }
+        WaitWord(word, seen);
+        ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+        if (me.prev) me.prev->next = me.next; else word_waits_ = me.next;
+        if (me.next) me.next->prev = me.prev;
     }
 
 #ifdef _WIN32
@@ -961,7 +1309,11 @@ public:
         io_stop_ = true;
         wake_io();   // every backend's completion loop waits with no timeout
         if (io_thread_.joinable()) io_thread_.join();
-        cleanup_io();
+        {
+            ::std::lock_guard<::std::mutex> lock(submit_mutex_);
+            cleanup_io();
+            end_waits();
+        }
 
         watchdog_stop_ = true;
         ETCS::Cross();   // a bump, not a bare wake: a wake that lands between the
@@ -1031,6 +1383,21 @@ public:
         return true;
     }
 };
+
+inline int etcs_wait_fd(int fd, short events, const SignalContext& ctx)
+{
+#if defined(ETCS_IO_URING) || defined(ETCS_IO_POLL)
+    return ThreadPool::getInstance().wait_fd(fd, events, ctx);
+#else
+    (void)ctx;
+    return fdio::wait(fd, events, -1);
+#endif
+}
+
+inline void etcs_wait_word(CrossingWord& w, uint32_t seen, const SignalContext& ctx)
+{
+    ThreadPool::getInstance().wait_word(w, seen, ctx);
+}
 
 } // namespace ETCS
 

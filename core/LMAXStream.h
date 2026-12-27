@@ -107,8 +107,8 @@ struct LMAXStream
         return count;
     }
 
-    // Spin until exactly `target` frames have been consumed in total
-    // since construction (or last reset). Uses progressive yield internally.
+    // Wait until exactly `target` frames have been consumed in total
+    // since construction (or last reset). Sleeps on the ring's bell in between.
     // Returns when total consumed reaches target or tombstone is observed.
     void consumeBlocking(uint64_t target, Callback&& cb)
     {
@@ -120,7 +120,8 @@ struct LMAXStream
                 retry = 0;
                 continue;
             }
-            LMAXSequentialSharedPage::progressiveYield(retry);
+            if (!LookAgain(retry))
+                page_->frame_bell->sleep([this] { return page_->acquireRead(expected_seq_) != nullptr; });
         }
     }
 
@@ -140,7 +141,7 @@ struct LMAXStream
                 retry = 0;
                 continue;
             }
-            LMAXSequentialSharedPage::progressiveYield(retry);
+            LMAXSequentialSharedPage::relax(retry);
         }
     }
 

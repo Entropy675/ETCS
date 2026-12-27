@@ -27,9 +27,11 @@
 
 #include "../ETCS.h"
 
+#include <atomic>
 #include <cstdio>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int g_fail = 0;
@@ -155,6 +157,56 @@ int main(int, char**)
               "a mirrored name still refuses a module that never published it");
 
         ldr->ridMap.erase(probe_name);
+    }
+
+    // -- 5d. A LOOKUP AND AN UNLOAD TAKE TURNS --------------------------------
+    //
+    // Three threads look names up while this one publishes and drops a
+    // module's rows, as a load and an unload do. After a drop nobody is in its
+    // list or can get to it, which is what lets the unload unmap it.
+    if (ldr)
+    {
+        static std::atomic<bool> mapped{false};
+        static std::atomic<int>  inside{0}, answered{0}, late{0};
+        ETCS::RIDListHandle row;
+        row.count = [](void*) -> size_t
+        {
+            ++inside;
+            for (int i = 0; i < 50; ++i) if (!mapped.load()) { ++late; break; }
+            --inside;
+            ++answered;
+            return 0;
+        };
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> lookers;
+        for (int t = 0; t < 3; ++t) lookers.emplace_back([&]
+        {
+            while (!stop.load())
+            {
+                if (const auto l = ETCS::etcs_ridmap_named(ldr, ETCS::Buffer("ZZModule:ZZRow")))
+                    l->invoke_count();
+                (void)ETCS::etcs_type_published(ETCS::Buffer("ImageSurface"));
+            }
+        });
+        int still = 0;
+        for (int i = 0; i < 300 || !answered.load(); ++i)
+        {
+            mapped.store(true);
+            ldr->RegisterMirror(ETCS::Buffer("ZZRow"), ETCS::Buffer("ZZModule"), row);
+            // More names, so the table is rebuilt under the lookups too.
+            for (int n = 0; n < 8; ++n)
+                ldr->RegisterMirror(ETCS::Buffer(("ZZRow" + std::to_string(i % 40) + "_" + std::to_string(n)).c_str()),
+                                    ETCS::Buffer("ZZModule"), row);
+            std::this_thread::yield();
+            ldr->DropMirror(ETCS::Buffer("ZZModule"));
+            still += inside.load();
+            mapped.store(false);
+        }
+        stop.store(true);
+        for (auto& t : lookers) t.join();
+        check(answered.load() > 0, "lookups are answered while a module's rows come and go");
+        check(still == 0 && late.load() == 0, "...and none is in a list once its module's rows are dropped");
+        check(ETCS::etcs_resolve_rid_anywhere(ldr, a->getRID()) == a, "...and the other modules' rows are as they were");
     }
 
     // -- 6. a bare FAMILY name with no RID has no single answer ---------------

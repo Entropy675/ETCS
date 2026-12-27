@@ -58,10 +58,14 @@ static int get_core_count()
 static void pin_thread(int core_id)
 {
     if (core_id < 0) return;
+#ifdef _WIN32
+    if (core_id < 64) SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(1) << core_id);
+#else
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(core_id, &cpuset);
     pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+#endif
 }
 
 std::string formatDuration(double nanoseconds)
@@ -226,7 +230,7 @@ static void execute_mixed_traffic_test(
         while (test_running.load(std::memory_order_acquire))
         {
             const ETCS::LBuffer* r = ring->acquireRead(expected);
-            if (!r) { ETCS::LMAXSequentialSharedPage::progressiveYield(retry); continue; }
+            if (!r) { ETCS::LMAXSequentialSharedPage::relax(retry); continue; }
             retry = 0;
             ring->markConsumed(expected);
             ++expected;
@@ -239,7 +243,7 @@ static void execute_mixed_traffic_test(
         while (total_consumed.load(std::memory_order_relaxed) < grand_total_expected.load(std::memory_order_relaxed))
         {
             const ETCS::LBuffer* r = ring->acquireRead(expected);
-            if (!r) { ETCS::LMAXSequentialSharedPage::progressiveYield(retry); continue; }
+            if (!r) { ETCS::LMAXSequentialSharedPage::relax(retry); continue; }
             retry = 0;
             ring->markConsumed(expected);
             ++expected;
@@ -277,7 +281,7 @@ static void execute_mixed_traffic_test(
                 ETCS::LBuffer b; b << i << e;
                 int retry = 0;
                 while (ring->write(static_cast<uint64_t>(i + 1), b) == UINT64_MAX)
-                    ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+                    ETCS::LMAXSequentialSharedPage::relax(retry);
                 auto t1 = std::chrono::high_resolution_clock::now();
 
                 burst_win_writes[i].fetch_add(1, std::memory_order_relaxed);
@@ -301,7 +305,7 @@ static void execute_mixed_traffic_test(
                 ETCS::LBuffer b; b << (burst_count + i) << e;
                 int retry = 0;
                 while (ring->write(static_cast<uint64_t>(burst_count + i + 1), b) == UINT64_MAX)
-                    ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+                    ETCS::LMAXSequentialSharedPage::relax(retry);
                 auto t1 = std::chrono::high_resolution_clock::now();
 
                 cont_win_writes[i].fetch_add(1, std::memory_order_relaxed);
@@ -416,7 +420,7 @@ static void execute_burst_aware_scaling_test(ETCS::MemoryArena& arena, long long
         {
             const ETCS::LBuffer* r = ring->acquireRead(expected);
             if (!r) {
-                ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+                ETCS::LMAXSequentialSharedPage::relax(retry);
                 continue;
             }
 
@@ -483,7 +487,7 @@ static void execute_burst_aware_scaling_test(ETCS::MemoryArena& arena, long long
                     // 3. Optimized Producer Backoff
                     // Progressive yield reduces CAS contention during high-burst wakeup
                     while (ring->write(static_cast<uint64_t>(i + 1), b) == UINT64_MAX) {
-                        ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+                        ETCS::LMAXSequentialSharedPage::relax(retry);
                     }
                 }
                 
@@ -498,7 +502,7 @@ static void execute_burst_aware_scaling_test(ETCS::MemoryArena& arena, long long
         // Ensure consumer has drained the current phase batch before moving to the next
         int drain_retry = 0;
         while(total_consumed.load(std::memory_order_relaxed) < target_consume) {
-            ETCS::LMAXSequentialSharedPage::progressiveYield(drain_retry);
+            ETCS::LMAXSequentialSharedPage::relax(drain_retry);
         }
 
         // --- Metrics Calculation ---

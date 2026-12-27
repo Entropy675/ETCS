@@ -2,6 +2,7 @@
 #define LMAXSEQUENTIALSHAREDPAGE_H__
 
 #include "MemoryArena.h"
+#include "SignalContext.h"
 #include "SharedPage.h"
 #include "Buffer.h"
 
@@ -65,11 +66,117 @@
     #define ETCS_SPIN_YIELD_LIMIT  100
   #endif
 #endif
-
-#define ETCS_SPIN_SLEEP_MAX_SHIFT 10   // 1024us ceiling
+// Looks before the caller of an event sleeps on its answer. More than a ring's
+// reader takes: the event is on its way, so this covers the time that the thread
+// which orders it needs to wake.
+#ifndef ETCS_ANSWER_LOOKS
+#define ETCS_ANSWER_LOOKS 600
+#endif
 
 namespace ETCS
 {
+/*
+ * A FEW LOOKS BEFORE A SLEEP. True while the caller should look again at once:
+ * the other side is usually mid-write, and a sleep costs more than the wait.
+ * False once it has looked `limit` times, and from then on: sleep until the
+ * other side wakes it. It counts looks and reads no clock, and all but the first
+ * few give the processor up.
+ *
+ * On aarch64 the real idiom for the first stage is WFE after an LDXR on the
+ * watched address -- the core sleeps until the exclusive monitor is cleared,
+ * rather than spinning on a NOP.
+ */
+inline bool LookAgain(int& counter, int limit = ETCS_SPIN_YIELD_LIMIT) noexcept
+{
+    if (counter >= limit) return false;
+    if (counter < ETCS_SPIN_HINT_LIMIT / 4) ETCS_CPU_RELAX();
+    else                                    ::std::this_thread::yield();
+    ++counter;
+    return true;
+}
+
+/*
+ * AN EVENT'S ANSWER, and what its caller sleeps on until the commit stores it. It
+ * loads and stores as the atomic it holds, and takes one store. The caller looks
+ * a few times, says that it sleeps, and sleeps; the store wakes it only if it
+ * said so, so an event that is answered at once costs no system call.
+ *
+ * It stands on the caller's stack. The exchange is the last touch: the wake
+ * after it only names the address.
+ */
+template<typename T>
+struct Answer
+{
+    static constexpr uint32_t PENDING = 0, ASLEEP = 1, GIVEN = 2;
+    ::std::atomic<T> value;
+    CrossingWord     state{PENDING};
+
+    constexpr Answer(T pending = T{}) : value(pending) {}
+    Answer(const Answer&)            = delete;
+    Answer& operator=(const Answer&) = delete;
+
+    void store(T v, ::std::memory_order = ::std::memory_order_release)
+    {
+        value.store(v, ::std::memory_order_release);
+        if (state.exchange(GIVEN, ::std::memory_order_acq_rel) == ASLEEP) WakeCrossings(state);
+    }
+    T load(::std::memory_order o = ::std::memory_order_acquire) const { return value.load(o); }
+    T await()
+    {
+        int looks = 0;
+        while (state.load(::std::memory_order_acquire) != GIVEN)
+        {
+            if (LookAgain(looks, ETCS_ANSWER_LOOKS)) continue;
+            uint32_t s = PENDING;
+            if (state.compare_exchange_strong(s, ASLEEP, ::std::memory_order_acq_rel) || s == ASLEEP)
+                WaitWord(state, ASLEEP);
+        }
+        return value.load(::std::memory_order_relaxed);
+    }
+};
+
+/*
+ * WHAT ONE SIDE OF A RING SLEEPS ON until the other side has moved. The side
+ * that moves stores what it did and then rings; ring() is one load while nobody
+ * is asleep.
+ *
+ * NO WAKE IS LOST. A sleeper counts itself in and then looks; a ringer stores and
+ * then reads the count, with a full fence between the two on both sides. So
+ * either the look finds what was stored, or the ringer finds the sleeper. The
+ * word is read ahead of the look, so a ring that comes before the sleep ends it.
+ *
+ * A WORD BESIDE THE POSITIONS, and not a position itself. What ends a wait is a
+ * position that moved, but also a close, a stop and a raise, and those move
+ * none. A wake with nothing changed would be lost on a side that is about to
+ * sleep. Nor is it the crossing word: a frame is news to one ring.
+ */
+struct RingBell
+{
+    CrossingWord             word{0};
+    ::std::atomic<uint32_t>  asleep{0};
+
+    void ring()              // after the store, and after a seq_cst fence
+    {
+        if (asleep.load(::std::memory_order_relaxed) == 0) return;
+        word.fetch_add(1, ::std::memory_order_release);
+        WakeCrossings(word);
+    }
+
+    // `wait(word, seen)` blocks until the word is not `seen` any more. It may
+    // return early: the caller looks again.
+    template<typename Ready, typename Wait>
+    void sleep(Ready&& ready, Wait&& wait)
+    {
+        asleep.fetch_add(1, ::std::memory_order_relaxed);
+        ::std::atomic_thread_fence(::std::memory_order_seq_cst);
+        const uint32_t seen = word.load(::std::memory_order_acquire);
+        if (!ready()) wait(word, seen);
+        asleep.fetch_sub(1, ::std::memory_order_relaxed);
+    }
+    template<typename Ready>
+    void sleep(Ready&& ready) { sleep(::std::forward<Ready>(ready), WaitWord); }
+};
+
 struct LMAXSequentialSharedPage : ProducerLiveness
 {
     // -----------------------------------------------------------------------
@@ -111,7 +218,23 @@ struct LMAXSequentialSharedPage : ProducerLiveness
 
     ::std::atomic<bool>      tombstoned;
     uint64_t               reader_rid;
-    
+    // Writers that have been handed the ring and not closed (openWriter).
+    ::std::atomic<int>       writers_open{0};
+    // Where the ring and its writers' frames stand, and go back to (release).
+    MemoryArena*           arena_       = nullptr;
+    long long              bytes_       = 0;
+    void*                  frames_      = nullptr;
+    long long              frame_bytes_ = 0;
+
+    // THE BACK PRESSURE. An empty ring's reader sleeps on frame_bell until the
+    // published position moves, a full ring's writers on room_bell until the
+    // reader's does. The close rings both, and so does a raise for whoever's
+    // context it is (ThreadPool::wait_word). One reader of two rings sleeps on one
+    // bell (EventStream::start).
+    alignas(64) RingBell     frame_bell_own;
+    RingBell*                frame_bell = &frame_bell_own;
+    alignas(64) RingBell     room_bell;
+
     static constexpr long long headerSize()
     {
         // Rounded to SLOT_ALIGN so that (mem + header_size) is slot-aligned.
@@ -121,6 +244,13 @@ struct LMAXSequentialSharedPage : ProducerLiveness
                 + SLOT_ALIGN - 1) & ~(SLOT_ALIGN - 1);
     }
 
+private:
+    static void* take(MemoryArena& arena, long long bytes, long long align)
+    {
+        void* mem = arena.tryAcquireFromFreeList(bytes, align);
+        return mem ? mem : arena.allocateRaw(bytes, align);
+    }
+public:
     static LMAXSequentialSharedPage* allocate(
         MemoryArena& arena,
         uint64_t     reader_rid,
@@ -132,8 +262,10 @@ struct LMAXSequentialSharedPage : ProducerLiveness
         const long long buffer_bytes = SLOT_SIZE * slot_count;
         const long long total        = header_size + buffer_bytes;
 
-        void* mem = arena.allocateRaw(total, static_cast<size_t>(PAGE_ALIGN));
+        void* mem = take(arena, total, PAGE_ALIGN);
         LMAXSequentialSharedPage* page = new (mem) LMAXSequentialSharedPage{};
+        page->arena_              = &arena;
+        page->bytes_              = total;
 
         page->buffer              = static_cast<char*>(mem) + header_size;
         page->slot_count_         = slot_count;
@@ -182,7 +314,59 @@ struct LMAXSequentialSharedPage : ProducerLiveness
         return page;
     }
 
+    /*
+     * One frame of the writers' own for each slot, from the arena the ring came
+     * from. The reader copies a frame out of it after its writer has gone, so it
+     * stands where the ring stands and not on the writer's entity.
+     */
+    template<typename Frame>
+    void* makeFrames()
+    {
+        frame_bytes_ = static_cast<long long>(sizeof(Frame)) * slot_count_;
+        frames_      = take(*arena_, frame_bytes_, PAGE_ALIGN);
+        Frame* pool  = static_cast<Frame*>(frames_);
+        for (long long i = 0; i < slot_count_; ++i) new (&pool[i]) Frame();
+        return pool;
+    }
+
+    /*
+     * GIVES THE RING AND ITS FRAMES BACK to their arena, for the next one of the
+     * same size. For whoever opened it, once the reader has returned and the last
+     * produce body has left: nothing may touch the page after.
+     */
+    static void release(LMAXSequentialSharedPage* page)
+    {
+        MemoryArena&    arena = *page->arena_;
+        const long long bytes = page->bytes_;
+        arena.releaseToFreeList(page->frames_, page->frame_bytes_, PAGE_ALIGN);
+        page->~LMAXSequentialSharedPage();
+        arena.releaseToFreeList(page, bytes, PAGE_ALIGN);
+    }
+
+    /*
+     * A WRITE IS TWO STEPS, and a writer may take them apart.
+     *
+     * claim() gives this writer the next sequence, and with it everything
+     * indexed by that sequence: the ring's slot, and slot (seq & index_mask_)
+     * of any array of slot_count_ entries the writers keep beside the ring.
+     * It succeeds only once the consumer is done with that slot's last use
+     * (markConsumed), so what is there may be overwritten without a lock.
+     * publish() hands the sequence to the consumer.
+     *
+     * EVERY CLAIM IS PUBLISHED. The consumer reads in order, so a sequence
+     * claimed and then dropped stops the ring for every writer after it.
+     * Whatever can refuse a write is asked before the claim, and nothing
+     * between the two waits or fails.
+     */
     uint64_t write(uint64_t writer_rid, const LBuffer& payload)
+    {
+        const uint64_t seq = claim();
+        if (seq != UINT64_MAX) publish(seq, writer_rid, payload);
+        return seq;
+    }
+
+    // The next sequence, or UINT64_MAX when the ring is full or closed.
+    uint64_t claim()
     {
         // Refused, not asserted: a reader can close (tombstone) between a
         // writer's own check and this call. UINT64_MAX is what the writer's
@@ -206,10 +390,14 @@ struct LMAXSequentialSharedPage : ProducerLiveness
                     ::std::memory_order_acq_rel,
                     ::std::memory_order_relaxed))
             {
-                break;
+                return seq;
             }
         }
+    }
 
+    // `seq` is one this writer claimed and has not published.
+    void publish(uint64_t seq, uint64_t writer_rid, const LBuffer& payload)
+    {
         long long slot_index = static_cast<long long>(seq & index_mask_);
         char* slot = buffer + slot_index * SLOT_SIZE;
 
@@ -247,7 +435,19 @@ struct LMAXSequentialSharedPage : ProducerLiveness
         ::std::atomic_thread_fence(::std::memory_order_seq_cst);
 
         tryAdvancePublisher(seq);
-        return seq;
+        ::std::atomic_thread_fence(::std::memory_order_seq_cst);   // RingBell
+        frame_bell->ring();
+    }
+
+    // The ring closes behind its LAST writer. Each writer is opened before
+    // any of them starts, so one that finishes early cannot be the last. A
+    // writer nobody opened closes the ring at once.
+    void openWriter() { writers_open.fetch_add(1, ::std::memory_order_relaxed); }
+    void closeWriter()
+    {
+        // acq_rel: whoever closes the ring has every other writer's frames
+        // behind it, so a consumer that sees the tombstone sees them too.
+        if (writers_open.fetch_sub(1, ::std::memory_order_acq_rel) <= 1) tombstone();
     }
 
     const LBuffer* acquireRead(uint64_t expected_seq) const
@@ -286,6 +486,8 @@ struct LMAXSequentialSharedPage : ProducerLiveness
         frame->ready.store(false, ::std::memory_order_relaxed);
 
         consumer_cursor_.store(seq + 1, ::std::memory_order_release);
+        ::std::atomic_thread_fence(::std::memory_order_seq_cst);   // RingBell
+        room_bell.ring();
     }
 
     bool isFull() const
@@ -309,6 +511,9 @@ struct LMAXSequentialSharedPage : ProducerLiveness
     void tombstone()
     {
         tombstoned.store(true, ::std::memory_order_release);
+        ::std::atomic_thread_fence(::std::memory_order_seq_cst);   // RingBell
+        frame_bell->ring();
+        room_bell.ring();
     }
 
     // shutdown() and tombstone() are causally identical operations, so this
@@ -348,28 +553,12 @@ struct LMAXSequentialSharedPage : ProducerLiveness
         counter++;
     }
 
-    // For systems where power savings or core sharing matters.
-    //
-    // On aarch64 the real idiom for this stage is WFE after an LDXR on the
-    // watched address — the core actually sleeps until the exclusive monitor
-    // is cleared, rather than spinning on a NOP. Worth doing if the Pi is ever
-    // a deployment target rather than a test target.
-    static inline void progressiveYield(int& counter) noexcept
+    // A writer whose claim was refused: asleep until a frame was read or the ring
+    // closed. `retry` starts at 0 and is the caller's for the one wait.
+    void awaitRoom(int& retry)
     {
-        if (counter < ETCS_SPIN_HINT_LIMIT / 4)
-            ETCS_CPU_RELAX();
-        else if (counter < ETCS_SPIN_YIELD_LIMIT)
-            ::std::this_thread::yield();
-        else
-        {
-            // Doubles every 64 sleeps, capped. Below the ~50us default timer
-            // slack the requested duration is fiction anyway.
-            const int over  = counter - ETCS_SPIN_YIELD_LIMIT;
-            int       shift = 0;
-            for (int n = over >> 6; n > 0 && shift < ETCS_SPIN_SLEEP_MAX_SHIFT; n >>= 1) ++shift;
-            ::std::this_thread::sleep_for(::std::chrono::microseconds(1 << shift));
-        }
-        if (counter < (1 << 30)) ++counter;   // saturate; ++ past INT_MAX is UB
+        if (!LookAgain(retry))
+            room_bell.sleep([this] { return !isFull() || tombstoned.load(::std::memory_order_acquire); });
     }
 
     // -----------------------------------------------------------------------

@@ -306,7 +306,7 @@ void etcs_web_shell_write(const char* text)
 } // extern "C"
 #endif
 
-int main(int argc, char* argv[])
+static int run(int argc, char* argv[])
 {
 #if defined(__EMSCRIPTEN__)
     /*
@@ -391,9 +391,9 @@ int main(int argc, char* argv[])
     // etcs --listen <socket> [script.etcs] [name=RID ...]
     //
     // Flag-first, matching -q's own convention above. With a socket the
-    // headless build accepts control sessions instead of draining, which is
-    // also what keeps a server process alive past the trace that started it
-    // (see run_control_listener, CommandExecutor.h).
+    // headless build accepts control sessions instead of draining, and stays
+    // up until a signal with or without anything running (see
+    // run_control_listener, CommandExecutor.h).
     std::string listen_path;
     if (argc >= 2 && std::string_view(argv[1]) == "--listen")
     {
@@ -547,9 +547,24 @@ int main(int argc, char* argv[])
 #else
     ETCS::run_script(file, filepath, script_ctx);
 #endif
-    // Clear the interrupt flag so the following loop doesn't instantly exit
+    // A prompt or a control socket goes on after a Ctrl+C that ended the
+    // script, so there the flag is cleared. With neither, that Ctrl+C was for
+    // the whole runtime, and whatever the script left running hears it too.
+#ifdef ETCS_REPL_SHELL
     g_sig_int = 0;
+#else
+    if (!listen_path.empty()) g_sig_int = 0;
+#endif
     // Drop into whichever top-level loop applies after script completion or
     // interruption.
     return drive_main_loop_then_exit(ctx, 0, listen_path);
+}
+
+int main(int argc, char* argv[])
+{
+    const int code = run(argc, argv);
+#if !defined(__EMSCRIPTEN__)
+    unload_modules();   // every Root is gone; the page's runtime outlives main
+#endif
+    return code;
 }

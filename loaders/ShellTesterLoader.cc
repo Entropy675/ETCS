@@ -258,14 +258,38 @@ int main()
               "a member's targeted stop does NOT climb back into its closure");
         ja->local_terminate.store(0);
 
-        // A detach issued from inside a `run`: the run's scope is a stack
-        // frame, so the member parents past it, to the closure.
+        // A detach issued from inside a `run`: the run ends with its script,
+        // so the member parents past it, to the closure. From a run inside a
+        // run as well, which has a copy of the outer one above it.
         {
             ETCS::RunSignalScope run_scope("st_4c_run.etcs", &a.sig);
+            ETCS::RunSignalScope inner("st_4c_inner.etcs", &run_scope.local_sig);
             ETCS::DetachedExecutor* jn = reg.create("nested.etcs", &run_scope.local_sig);
-            check(jn->local_sig.up == &a.sig,
+            ETCS::DetachedExecutor* ji = reg.create("nested.etcs", &inner.local_sig);
+            check(jn->local_sig.up == &a.sig && ji->local_sig.up == &a.sig,
                   "a member detached inside a run parents to the closure, not to the run's frame");
             reg.finish(jn);
+            reg.finish(ji);
+        }
+
+        // What a script started reads the run's flags after the run is over,
+        // through its own copy of the context: a server, whose accept goes on.
+        {
+            ETCS::SignalContext server;
+            ETCS::SignalFlag*   inner_flag = nullptr;
+            {
+                ETCS::RunSignalScope run_scope("st_4c_run.etcs", &a.sig);
+                ETCS::RunSignalScope inner("st_4c_inner.etcs", &run_scope.local_sig);
+                server     = inner.local_sig;
+                inner_flag = inner.local_sig.interrupt;
+            }
+            check(server.interrupt == inner_flag && server.scope->holds.load() == 1,
+                  "a run that is over leaves its flags to the one context that still points at them");
+            check(!server.isInterrupted() && !server.isTerminated(),
+                  "...which hears nothing while nobody asks it to stop");
+            a.terminate = 1;
+            check(server.isTerminated(), "...and hears its closure, through both runs");
+            a.terminate.store(0);
         }
 
         /*

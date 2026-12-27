@@ -81,6 +81,33 @@ struct SharedPage : ProducerLiveness
     ::std::atomic<bool>      tombstoned;
     uint64_t    reader_rid;
 
+    // The fds this pair still has open. Every copy of a half carries the same
+    // numbers: the frame's own, and the one its body unpacked. Whoever closes
+    // one takes it from here first, so it is closed once. A number closed twice
+    // may by then be someone else's file.
+    static constexpr int MAX_FDS = 4;
+    ::std::atomic<int> open_fds[MAX_FDS];
+
+    void opened(int fd)
+    {
+        for (auto& slot : open_fds)
+        {
+            int none = -1;
+            if (slot.compare_exchange_strong(none, fd, ::std::memory_order_acq_rel)) return;
+        }
+        assert(false && "SharedPage::opened: more fds than a pair has");
+    }
+    // True for the one caller that is to close it.
+    bool take(int fd)
+    {
+        for (auto& slot : open_fds)
+        {
+            int held = fd;
+            if (slot.compare_exchange_strong(held, -1, ::std::memory_order_acq_rel)) return true;
+        }
+        return false;
+    }
+
     static SharedPage* allocate(MemoryArena& arena, uint64_t reader_rid)
     {
         long long chunk_size  = arena.getChunkSize();
@@ -98,6 +125,7 @@ struct SharedPage : ProducerLiveness
         page->tombstoned.store(false, ::std::memory_order_relaxed);
         page->reader_rid      = reader_rid;
         page->producers_live.store(0, ::std::memory_order_relaxed);
+        for (auto& slot : page->open_fds) slot.store(-1, ::std::memory_order_relaxed);
         return page;
     }
 

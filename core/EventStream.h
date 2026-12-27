@@ -297,6 +297,13 @@ protected:
         }
         service();
     }
+    bool stopping() const { return stop_.load(::std::memory_order_acquire); }
+    void tell_stop()
+    {
+        stop_.store(true, ::std::memory_order_release);
+        ::std::atomic_thread_fence(::std::memory_order_seq_cst);   // RingBell
+        if (input_ring_) input_ring_->frame_bell->ring();
+    }
     void ordering_loop()
     {
         int retry = 0;
@@ -311,23 +318,22 @@ protected:
             if (in_seq_ - tail_seq_ >= GAP_DEPTH)
             {
                 // Backpressure at saturation is NORMAL -- the window is full
-                // because producers outrun one consumer. Only a stall that does
-                // not CLEAR is a fault: one report on the first stall, then only
-                // sustained spins, then silence. A condition keyed off
-                // (retry & 0xFFFF) == 0 alone fires on every episode, because
-                // retry is 0 on the first iteration of each.
-                constexpr int      SUSTAINED   = 1 << 14;
-                constexpr uint64_t MAX_REPORTS = 8;
-                const bool sustained = retry >= SUSTAINED && (retry & (SUSTAINED - 1)) == 0;
-                if (stall_reports_ < MAX_REPORTS && (stall_reports_ == 0 || sustained))
-                    reportReorderState("REORDER STALL");
-                LMAXSequentialSharedPage::progressiveYield(retry);
+                // because producers outrun one consumer, and it clears within a
+                // few looks. One that does not is reported as this goes to sleep
+                // on it, and only the first few times.
+                if (!LookAgain(retry))
+                {
+                    if (!stallReportsExhausted()) reportReorderState("REORDER STALL");
+                    input_ring_->frame_bell->sleep([this] { return completion_ring_->acquireRead(cmp_seq_) || stopping(); });
+                }
                 continue;
             }
             const LBuffer* buf = input_ring_->acquireRead(in_seq_);
             if (!buf)
             {
-                LMAXSequentialSharedPage::progressiveYield(retry);
+                if (!LookAgain(retry))
+                    input_ring_->frame_bell->sleep([this] { return input_ring_->acquireRead(in_seq_)
+                                                                || completion_ring_->acquireRead(cmp_seq_) || stopping(); });
                 continue;
             }
             retry = 0;
@@ -424,7 +430,7 @@ public:
         ETCS_LOG("EventStream", "dtor called, joining ordering thread...");
         if (ordering_thread_.joinable())
         {
-            stop_.store(true, ::std::memory_order_release);
+            tell_stop();
             ordering_thread_.join();
         }
         ETCS_LOG("EventStream", "dtor called, ordering thread joined.");
@@ -464,6 +470,8 @@ public:
         input_ring_      = allocateTunedRing(arena, 0, producer_count);
         completion_ring_ = allocateTunedRing(arena, 1, producer_count);
         output_ring_     = allocateTunedRing(arena, 2, 1);
+        // The ordering thread reads both, and sleeps once.
+        completion_ring_->frame_bell = input_ring_->frame_bell;
         stop_.store(false, ::std::memory_order_relaxed);
         is_cleaning_up_.store(false, ::std::memory_order_relaxed);
 #if defined(__EMSCRIPTEN__)
@@ -649,7 +657,7 @@ public:
     void stop()
     {
         is_cleaning_up_.store(true, ::std::memory_order_release);
-        stop_.store(true, ::std::memory_order_release);
+        tell_stop();
         if (ordering_thread_.joinable())
             ordering_thread_.join();
         ETCS_LOG("EventStream", "Ordering thread stopped.");
@@ -667,10 +675,7 @@ public:
         ::std::memcpy(payload.buf, &evt, sizeof(InEvent));
         payload.written = sizeof(InEvent);
         int retry = 0;
-        while (input_ring_->write(0, payload) == UINT64_MAX)
-        {
-            LMAXSequentialSharedPage::progressiveYield(retry);
-        }
+        while (input_ring_->write(0, payload) == UINT64_MAX) input_ring_->awaitRoom(retry);
         return true;
     }
     void post_completion(WorkResult* result)
@@ -679,8 +684,7 @@ public:
         ::std::memcpy(payload.buf, &result, sizeof(WorkResult*));
         payload.written = sizeof(WorkResult*);
         int retry = 0;
-        while (completion_ring_->write(0, payload) == UINT64_MAX)
-            LMAXSequentialSharedPage::progressiveYield(retry);
+        while (completion_ring_->write(0, payload) == UINT64_MAX) completion_ring_->awaitRoom(retry);
     }
     LMAXSequentialSharedPage* output_ring() const { return output_ring_; }
     State& state() { return state_; }

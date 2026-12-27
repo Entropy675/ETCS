@@ -24,7 +24,7 @@ class  Root;   // defined at the bottom of Entity.h, after this header --
 // Input event for LoaderStream and ModuleProxy. Carries kind, conjugate_key,
 // and result slot pointers from caller to the single-threaded consumer.
 // Caller owns the result atomics on the stack — safe because operator()
-// spins until the consumer writes them.
+// waits until the consumer writes them (Answer).
 struct DLInEvent
 {
     enum class Kind : uint8_t { Load, Resolve, Destroy, AddTag, EntityUnload, TagModify,
@@ -36,7 +36,7 @@ struct DLInEvent
                                                    // for `rid` below).
     ETCS::RID                   rid         = 0;       // Destroy only — instance to remove
     bool                        destroy_children = false; // Destroy only — see DestroyEvent's own comment
-    ::std::atomic<ETCS::Entity*>* entity_out  = nullptr; // Load
+    Answer<ETCS::Entity*>* entity_out  = nullptr; // Load
     // Load only — carries LoadEvent::prebuilt. When set, the handler calls
     // attachModule instead of resolving and calling Make(); conjugate_key
     // still carries "module:tag" and is parsed the same way.
@@ -69,7 +69,7 @@ struct DLInEvent
     // The answer rides home in release_value and is published by on_emit, the
     // same read-then-publish split AddTag uses for rid_out.
     bool              (*tagmodify_impl)(ETCS::Entity*, const ETCS::Buffer&, bool) = nullptr;
-    ::std::atomic<bool>* tagmodify_done = nullptr;
+    Answer<bool>* tagmodify_done = nullptr;
     ::std::atomic<bool>* tagmodify_changed = nullptr;
     // TagModify only — the emitting entity's own TYPE bit, stamped at the
     // call site from that type's static TAG_MASK (WIRE_TYPE_IDENTITY,
@@ -88,7 +88,7 @@ struct DLInEvent
     // here it needs no ack.
     ETCS::Buffer       pairmask_tag_b;
     ETCS::TagMask*     pairmask_out  = nullptr;
-    ::std::atomic<bool>* pairmask_done = nullptr;
+    Answer<bool>* pairmask_done = nullptr;
     // MODULE-SCOPE bits the ORIGIN wants added, on top of the origin module's
     // own bit. Today that is exactly one thing: the module pair of a stream
     // call whose body this event was fired from inside
@@ -115,8 +115,8 @@ struct DLInEvent
     // module-context resolution (a real Entity in the general case) both
     // route through the identical ResolveEvent/DLInEvent path.
     ETCS::LifetimeOwner         resolve_target;
-    ::std::atomic<int8_t>*        resolve_ok  = nullptr; // Resolve: -1 pending/0 fail/1 ok
-    ::std::atomic<int8_t>*        tri_out     = nullptr; // Destroy: -1 pending, 0 false, 1 true
+    Answer<int8_t>*        resolve_ok  = nullptr; // Resolve: -1 pending/0 fail/1 ok
+    Answer<int8_t>*        tri_out     = nullptr; // Destroy: -1 pending, 0 false, 1 true
     // AddTag only — see AddTagEvent below and Entity::addTag<T>() /
     // Entity::addTagTrampoline<T>() in Entity.h. `addtag_trampoline` is
     // captured at the addTag<T> call site, where T is still known, and
@@ -126,7 +126,7 @@ struct DLInEvent
     ETCS::Entity*     addtag_child       = nullptr;
     RID (*addtag_trampoline)(ETCS::Entity*, ETCS::Entity*, const ETCS::Buffer&) = nullptr;
     ::std::atomic<RID>*  rid_out           = nullptr; // AddTag result (the assigned RID)
-    ::std::atomic<bool>* ready_out         = nullptr; // AddTag completion flag — RID 0 isn't
+    Answer<bool>* ready_out         = nullptr; // AddTag completion flag — RID 0 isn't
                                                        // structurally impossible the way a
                                                        // null Entity* is, so unlike LoadEvent's
                                                        // sentinel trick this needs an explicit
@@ -144,7 +144,7 @@ struct DLInEvent
     // reaches this path at all (see EntityUnloadEvent's own comment).
     ETCS::Entity*      unload_target = nullptr;
     bool               unload_delete_children = false; // see EntityUnloadEvent's own comment
-    ::std::atomic<bool>* unload_done   = nullptr;
+    Answer<bool>* unload_done   = nullptr;
     // reply_to — set ONLY by a module-side caller's own operator()()
     // (LoadEvent/ResolveEvent/DestroyEvent/AddTagEvent/EntityUnloadEvent),
     // pointing at &EventNode::getInstance() as seen from THAT module's own
@@ -175,7 +175,7 @@ struct DLInEvent
     // fully finished (requestUnloadImpl returned, dlclose included), so it
     // can be joined. Null on the first fire: its only job is to spawn the
     // recheck, and nothing waits on that.
-    ::std::atomic<bool>* request_unload_done = nullptr;
+    Answer<bool>* request_unload_done = nullptr;
     // The Ack carries no result slot at all: nothing
     // waits on it. sendAckIfNeeded enqueues a heap-allocated Ack and returns
     // immediately, and ModuleProxy::on_event deletes it -- see sendAckIfNeeded's
@@ -198,7 +198,7 @@ struct DLInEvent
     // invariant), so there is no second kind this field ever needs to
     // represent.
     ETCS::Root*        changemodule_root = nullptr;
-    ::std::atomic<bool>* changemodule_done = nullptr;
+    Answer<bool>* changemodule_done = nullptr;
 };
 struct DLInEventPtr
 {
@@ -221,7 +221,7 @@ struct Event
 // operator() bodies defined in DynamicLoader.h after getLoader() is visible.
 struct LoadEvent : Event
 {
-    ::std::atomic<ETCS::Entity*> result{nullptr};
+    Answer<ETCS::Entity*> result{nullptr};
     // Non-null means "ALREADY constructed -- just attach a Module reference",
     // built on the calling thread before this event fired (spawn<T>,
     // spawn<T>(arena)). Same principle addTagTrampoline<T> uses: construct
@@ -250,7 +250,7 @@ struct LoadEvent : Event
 struct ResolveEvent : Event
 {
     ETCS::LifetimeOwner target;        // entity or Root whose OWN module_ slot gets populated
-    ::std::atomic<int8_t> ok{-1};        // -1 pending, 0 fail, 1 success
+    Answer<int8_t> ok{-1};        // -1 pending, 0 fail, 1 success
     ResolveEvent(const char* key, ETCS::LifetimeOwner out) : Event(key), target(out) {}
     ResolveEvent(const ETCS::Buffer& key, ETCS::LifetimeOwner out) : Event(key), target(out) {}
     bool operator()();
@@ -282,7 +282,7 @@ struct DestroyEvent : Event
 {
     ETCS::RID            rid;
     bool                 delete_children;
-    ::std::atomic<int8_t>  result{-1}; // -1 = pending, 0 = false, 1 = true
+    Answer<int8_t>  result{-1}; // -1 = pending, 0 = false, 1 = true
     // Optional. Non-null enables the caller-thread scope drain in
     // operator()(); null skips the drain. Every real
     // call site is a self-destroy that already holds the pointer -- but
@@ -290,6 +290,9 @@ struct DestroyEvent : Event
     // property, so the event cannot recover it on its own.
     ETCS::Entity* target = nullptr;
     DestroyEvent(const char* key, ETCS::Entity* t, bool children = true);
+    // From a thread that need not know whether it is still there: false when
+    // it is not. No caller-side drain, so for one with no body of its own.
+    DestroyEvent(const char* key, ETCS::RID rid, bool children = true);
     DestroyEvent(const ETCS::Buffer& key, ETCS::Entity* t, bool children = true);
     bool operator()();
 };
@@ -314,7 +317,7 @@ struct AddTagEvent : Event
     ETCS::Entity* child;
     Trampoline    trampoline;
     ::std::atomic<RID>  result{0};
-    ::std::atomic<bool> ready {false};
+    Answer<bool> ready {false};
     AddTagEvent(ETCS::Entity* p, ETCS::Entity* c, const ETCS::Buffer& tag_key, Trampoline tramp)
         : Event(tag_key), parent(p), child(c), trampoline(tramp) {}
     RID operator()();
@@ -355,7 +358,7 @@ struct TagModifyEvent : Event
     bool              is_remove;
     Impl              impl;
     ETCS::TagMask     extra_mask;
-    ::std::atomic<bool> done{false};
+    Answer<bool> done{false};
     ::std::atomic<bool> changed{false};
     // The fail-shut substitution an empty mask needs — a type with no tag
     // block, so nothing ever assigned its TAG_MASK — is made in operator()(),
@@ -397,7 +400,7 @@ struct PairMaskEvent : Event
 {
     ETCS::Buffer      tag_b;
     ETCS::TagMask     result{};
-    ::std::atomic<bool> done{false};
+    Answer<bool> done{false};
     PairMaskEvent(const ETCS::Buffer& tag_a, const ETCS::Buffer& b)
         : Event(tag_a), tag_b(b) {}
     void operator()();
@@ -431,7 +434,7 @@ struct EntityUnloadEvent : Event
 {
     ETCS::Entity*     target;
     bool              delete_children;
-    ::std::atomic<bool> done{false};
+    Answer<bool> done{false};
     explicit EntityUnloadEvent(ETCS::Entity* t, bool del_children = true)
         : Event(""), target(t), delete_children(del_children) {}
     void operator()();
@@ -451,7 +454,7 @@ struct EntityUnloadEvent : Event
 struct ChangeModuleEvent : Event
 {
     ETCS::Root*       root;
-    ::std::atomic<bool> done{false};
+    Answer<bool> done{false};
     ChangeModuleEvent(const ::std::string& target_module, ETCS::Root* r)
         : Event(target_module.c_str()), root(r) {}
     void operator()();
@@ -507,7 +510,7 @@ bool drainEntityScopes(ETCS::Entity* target, const char* who);
 // ModuleProxy into the loader's LoaderStream.
 struct CreateEvent : Event
 {
-    ::std::atomic<ETCS::Entity*> result{nullptr};
+    Answer<ETCS::Entity*> result{nullptr};
     using Event::Event;
     ETCS::Entity* operator()();
 };
@@ -650,6 +653,15 @@ public:
         RIDListHandle  handle;   // wraps a RIDList in THAT module's image
     };
     ::std::unordered_map<ETCS::Buffer, ::std::vector<MirrorRow>> ridMirror;
+    /*
+ * WHOSE TURN IT IS ON THE MIRROR. The ordering thread adds and drops rows while
+ * any thread looks one up, and a dropped row's list is unmapped next. So a
+ * lookup shares the turn until it is done with the list it found (FoundList,
+ * Entity.h), and a change takes the turn alone, for the rows and nothing else:
+ * once DropMirror returns, nobody is in a list of that module's or can get to
+ * one. Beside ridMirror because it is above the same fork.
+ */
+    mutable ::std::shared_mutex mirror_turn;
 
     // Publish one of `module`'s lists under `name`. Idempotent per (name,
     // module): a module that registers twice (a reload) replaces its own row
@@ -657,6 +669,7 @@ public:
     void RegisterMirror(const ETCS::Buffer& name, const ETCS::Buffer& module,
                         RIDListHandle handle)
     {
+        ::std::unique_lock<::std::shared_mutex> turn(mirror_turn);
         auto& rows = ridMirror[name];
         for (MirrorRow& r : rows)
             if (r.module == module) { r.handle = handle; return; }
@@ -669,6 +682,7 @@ public:
     // teardown log reports.
     size_t DropMirror(const ETCS::Buffer& module)
     {
+        ::std::unique_lock<::std::shared_mutex> turn(mirror_turn);
         size_t dropped = 0;
         for (auto it = ridMirror.begin(); it != ridMirror.end(); )
         {
@@ -803,6 +817,7 @@ public:
         // attachModule) publishes here on a vacant bootstrap exactly like
         // any other attachModule call does; there is no separate,
         // unpublished "browse" path.
+        uint64_t attached = 0;   // modules bootstrapped so far; numbers Module::attached_at
         ArenaMap<::std::string, Module*> module_registry{
             ArenaAllocator<::std::pair<const ::std::string, Module*>>(
                 &MemoryArena::getInstance())};
@@ -953,13 +968,13 @@ public:
         // every CRTP callback here: EventStream reaches it through
         // static_cast<Derived*>(this).
         ETCS::TagMask mask_for(DLState&, const DLInEventPtr& evt);
-        // THE commit. Every blocking caller spins on a flag in its own stack
+        // THE commit. Every blocking caller waits on a flag in its own stack
         // frame, so that flag's release-store is the moment the event is
         // observably finished -- not on_event returning. Doing it here rather
         // than in the handler is what puts the reorder buffer in charge of it.
         //
         // The usual stack-lifetime hazard inverts: the caller's frame is alive
-        // precisely BECAUSE it is still spinning on this flag, and this store
+        // precisely BECAUSE it is still waiting on this flag, and this store
         // is the last touch on that memory. Every other output (rid_out,
         // pairmask_out) was written by the handler and is published by this
         // release, ordered by the caller's own acquire-load.
@@ -985,7 +1000,7 @@ public:
                                           ::std::memory_order_release);
                     break;
                 case DLInEvent::Kind::AddTag:
-                    // ready_out, not rid_out: AddTagEvent spins on the flag,
+                    // ready_out, not rid_out: AddTagEvent waits on the flag,
                     // since RID 0 is not impossible the way a null Entity* is.
                     // rid_out was written relaxed by the handler and is
                     // published by this store.
@@ -996,7 +1011,7 @@ public:
                     if (e->unload_done)  e->unload_done->store(true, ::std::memory_order_release);
                     break;
                 case DLInEvent::Kind::TagModify:
-                    // Answer before flag: the caller spins on the flag, so the
+                    // Answer before flag: the caller waits on the flag, so the
                     // store that releases it must be the last touch here.
                     if (e->tagmodify_changed)
                         e->tagmodify_changed->store(e->release_value != 0,

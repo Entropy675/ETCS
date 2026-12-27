@@ -349,23 +349,18 @@ struct Scope
     // process-wide SIGINT.
     struct Entry
     {
-        SignalFlag flag{0};
-        // Owned snapshot of the caller's context, NOT a pointer to it:
-        // DEFINE_STREAM_FUNC_PRODUCE moves its ScopeTag into a pool lambda
-        // that runs after the trampoline frame has returned.
-        SignalContext parent_snapshot;
-        SignalContext ctx;   // ctx.up == &parent_snapshot
+        // The flag, and a snapshot of the caller's context, NOT a pointer to
+        // it: DEFINE_STREAM_FUNC_PRODUCE moves its ScopeTag into a pool lambda
+        // that runs after the trampoline frame has returned. In a record of
+        // their own because the body's context points at both and may outlast
+        // this entry, whose place in the vector moves as well.
+        ScopeHold     record;
         ::std::string label;   // bare, no prefix and no address -- "Listen"
-        uint64_t    id = 0;  // see the struct comment: identity, not position
+        uint64_t      id = 0;  // see the struct comment: identity, not position
+        void raise() const { record->flag.store(1, ::std::memory_order_release); }
     };
-    // unique_ptr elements, not Entry by value. Two independent requirements
-    // force it: ctx.interrupt points at &entry.flag and ctx.up at
-    // &entry.parent_snapshot, both handed to a body that may run for a
-    // server's lifetime, so vector growth must not move them; and SignalFlag
-    // (::std::atomic) is neither copyable nor movable, so a by-value vector
-    // could not reallocate at all. Indirection buys insertion order and O(1)
-    // indexed access that an unordered_map could not provide.
-    ::std::vector<::std::unique_ptr<Entry>> entries;
+    // In creation order, with O(1) indexed access.
+    ::std::vector<Entry> entries;
     uint64_t next_id_ = 1;
     struct Registration
     {
@@ -389,16 +384,17 @@ struct Scope
         Registration r;
         r.first_of_label = true;
         for (const auto& e : entries)
-            if (e->label == label) { r.first_of_label = false; break; }
-        auto entry = ::std::make_unique<Entry>();
-        entry->label           = label;
-        entry->id              = next_id_++;
-        entry->parent_snapshot = incoming;
-        entry->ctx             = incoming;
-        entry->ctx.setParent(&entry->parent_snapshot);
-        entry->ctx.interrupt   = &entry->flag;
-        r.ctx = entry->ctx;
-        r.id  = entry->id;
+            if (e.label == label) { r.first_of_label = false; break; }
+        Entry entry;
+        entry.record = ScopeHold(new ScopeRecord);
+        entry.label  = label;
+        entry.id     = next_id_++;
+        entry.record->called_with = incoming;
+        r.ctx           = incoming;
+        r.ctx.scope     = entry.record;
+        r.ctx.interrupt = &entry.record->flag;
+        r.ctx.setParent(&entry.record->called_with);
+        r.id = entry.id;
         entries.push_back(::std::move(entry));
         return r;
     }
@@ -410,9 +406,9 @@ struct Scope
         Removal r;
         for (auto it = entries.begin(); it != entries.end(); ++it)
         {
-            if ((*it)->id != id) continue;
+            if (it->id != id) continue;
             r.found = true;
-            r.label = (*it)->label;
+            r.label = it->label;
             entries.erase(it);   // shifts every later entry down by one --
                                  // the intended renumbering, see struct comment
             break;
@@ -420,8 +416,13 @@ struct Scope
         if (!r.found) return r;
         r.last_of_label = true;
         for (const auto& e : entries)
-            if (e->label == r.label) { r.last_of_label = false; break; }
+            if (e.label == r.label) { r.last_of_label = false; break; }
         return r;
+    }
+    bool live(const ::std::string& label) const
+    {
+        for (const auto& e : entries) if (e.label == label) return true;
+        return false;
     }
     // The COARSE verb -- every live call carrying this label. What removing
     // the shared "active_scope_<label>" flag means. Returns how many were
@@ -431,7 +432,7 @@ struct Scope
     {
         size_t n = 0;
         for (auto& e : entries)
-            if (e->label == label) { e->flag.store(1, ::std::memory_order_release); ++n; }
+            if (e.label == label) { e.raise(); ++n; }
         return n;
     }
     // The FINE verb -- one specific call, addressed by its position among the
@@ -443,20 +444,24 @@ struct Scope
         size_t seen = 0;
         for (auto& e : entries)
         {
-            if (e->label != label) continue;
+            if (e.label != label) continue;
             if (seen++ != index)   continue;
-            e->flag.store(1, ::std::memory_order_release);
+            e.raise();
             return true;
         }
         return false;
     }
-    // Signals every registered scope. Called from drainEntityScopes before
-    // destruction begins, and again from ~Entity() as a last resort where
-    // there is no longer anyone to wait.
+    // Signals every registered scope: a Delete, from drainEntityScopes before
+    // destruction begins.
     void interruptAll()
     {
-        for (auto& e : entries)
-            e->flag.store(1, ::std::memory_order_release);
+        for (auto& e : entries) e.raise();
+    }
+    // The same for those not told yet: who passes a stop on, rather than asking
+    // for one, adds nothing to the count of a call that has heard it.
+    void tellAll()
+    {
+        for (auto& e : entries) e.record->flag.tell();
     }
     // Read-only enumeration for the shell. index is computed here, on read,
     // exactly as interruptAt resolves it -- so what a user sees and what a
@@ -473,8 +478,8 @@ struct Scope
     {
         ::std::unordered_map<::std::string, size_t> counters;
         for (const auto& e : entries)
-            out.push_back(View{e->label, counters[e->label]++,
-                               e->flag.load(::std::memory_order_acquire) != 0});
+            out.push_back(View{e.label, counters[e.label]++,
+                               e.record->flag.load(::std::memory_order_acquire) != 0});
     }
     bool empty() const { return entries.empty(); }
 };
@@ -924,6 +929,9 @@ public:
     ::std::string      filename       = "";
     ::std::vector<ETCS::Buffer> tags;
     bool validBinary = false;
+    // Its place in the order modules were attached (LoaderStream::attached).
+    // unload_modules lets go of them last to first.
+    uint64_t attached_at = 0;
     // Every tag this module exports -> its fully-discovered ModuleBundle.
     //
     // A POINTER, allocated exactly once per module from module_arena and never
@@ -1051,10 +1059,8 @@ public:
     void cleanupModule()
     {
 #ifdef ETCS_LOADER
-        if (!library_handle || !validBinary) return;
-        ::std::string cleanupSymbol = name + "_Cleanup";
-        void* cleanupHandle = getTagFunction(cleanupSymbol);
-        reinterpret_cast<ThreadpoolCleanFunc>(cleanupHandle)();
+        if (void* cleanupHandle = getTagFunction(name + "_Cleanup"))
+            reinterpret_cast<ThreadpoolCleanFunc>(cleanupHandle)();
 #endif
     }
     // Lazily allocates type_catalog once from module_arena (which must already

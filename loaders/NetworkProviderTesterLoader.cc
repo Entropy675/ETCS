@@ -46,9 +46,11 @@
 //   (lldb) run 18080 16 200
 //   (lldb) bt all          # if it crashes
 
+#undef ETCS_REPL_SHELL   // it ends as a headless runtime does: no prompt
 #include "../ETCS.h"
 
 #include <atomic>
+#include <csignal>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -219,6 +221,36 @@ void run_load_generation(const StressConfig& cfg)
               << (cfg.num_threads * cfg.iterations_each) << " total connection attempts.\n";
 }
 
+// A client that has its page and stays: the connection is kept, and the server
+// has a read outstanding on it that nobody will answer. -1 if it got no page.
+int idle_client(int port)
+{
+    const int fd = connect_to_port(port);
+    if (fd < 0) return -1;
+    static const char req[] = "GET /static/index.html HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    char buf[4096];
+    if (::send(fd, req, sizeof req - 1, 0) > 0 && ::recv(fd, buf, sizeof buf, 0) > 0) return fd;
+    ::close(fd);
+    return -1;
+}
+
+// Whether the server's end of it is gone.
+bool dropped(int fd)
+{
+    char c;
+    return ::recv(fd, &c, 1, 0) <= 0;
+}
+
+ETCS::Entity* start_server(int port, ETCS::ExecutionContext& env, const ETCS::ExecSource& src, ETCS::SignalContext& ctx)
+{
+    ETCS::Entity* s = ETCS::spawn_entity("NetworkProvider", "HttpServer", env, src);
+    ETCS::Entity* pages = s ? ETCS::make_typed_child("NetworkProvider", "FileHtmlPage", s, src) : nullptr;
+    if (!pages) return nullptr;
+    pages->call("FileHtmlPage.LoadFromDisk", "./www", ctx);
+    s->call("HttpServer.SetPort", std::to_string(port).c_str(), ctx);
+    s->call("HttpServer.Start", "", ctx);
+    return s;
+}
 
 
 } // namespace
@@ -294,10 +326,25 @@ int main(int argc, char** argv)
 
     run_load_generation(cfg);
 
-    std::cout << "Stopping server...\n";
+    // A Delete does not wait for the clients to leave. One that did would hang
+    // here: these stay until the server drops them.
+    std::cout << "Stopping server with three clients still connected...\n";
+    int idle[3];
+    for (int& fd : idle) fd = idle_client(cfg.port);
     httpserver->call("HttpServer.Delete", "", ctx);
-    ETCS::PendingUnloadRegistry::getInstance().join_all();   // wait out the module's unload-recheck thread
+    int gone = 0;
+    for (int fd : idle) if (fd >= 0 && dropped(fd)) { ++gone; ::close(fd); }
+    std::cout << "Server stopped, " << gone << " of 3 clients dropped.\n";
 
-    std::cout << "Server stopped cleanly. Test complete.\n";
-    return 0;
+    // And a server nobody deletes, with a client that stays, as a script that
+    // ends with `web.Start()` leaves one. A kill is all it gets: the root's
+    // signal has to reach the accepts and the read that wait in the kernel, or
+    // this never gets from here to the end of the process.
+    ETCS::Entity* left = start_server(cfg.port, env, loader, ctx);
+    const int last = left ? idle_client(cfg.port) : -1;
+    const bool ok = gone == 3 && last >= 0;
+    std::cout << (ok ? "Test complete. " : "TEST FAILED. ")
+              << "Leaving with a server still started and a client on it.\n" << std::flush;
+    std::raise(SIGTERM);
+    return drive_main_loop_then_exit(ctx, ok ? 0 : 1);
 }

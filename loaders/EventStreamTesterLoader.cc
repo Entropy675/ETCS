@@ -21,7 +21,9 @@
 #include <unordered_map>
 #include <functional>
 #include <deque>
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 #include <fcntl.h>
 #include <unistd.h>
 #include <cstdio>
@@ -51,10 +53,14 @@ static int get_core_count()
 static void pin_thread(int core_id)
 {
     if (core_id < 0) return;
+#ifdef _WIN32
+    if (core_id < 64) SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(1) << core_id);
+#else
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(core_id, &cpuset);
     pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+#endif
 }
 std::string formatWithCommas(long long n)
 {
@@ -302,8 +308,10 @@ struct TestEventStream
             }
             else
             {
-                // spin → yield → 1µs sleep; workers park cheaply when idle
-                ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+                // Nobody rings for this stand-in's queue, so an idle worker naps:
+                // one that only yielded would take the ordering thread's turns.
+                if (ETCS::LookAgain(retry)) continue;
+                std::this_thread::sleep_for(std::chrono::microseconds(1));
             }
         }
     }
@@ -317,8 +325,8 @@ struct TestEventStream
     // ── wait for emits ─────────────────────────────────────────────────────────
     //
     // Spin on the atomic publication fence instead of sleeping on a condvar.
-    // progressiveYield keeps the CPU busy in the common case (events are fast)
-    // and backs off gracefully under timeout conditions.
+    // relax keeps the CPU busy in the common case (events are fast)
+    // and gives the core up between looks.
     std::vector<uint64_t> wait_for_emits(size_t count, int timeout_ms = 2000)
     {
         auto deadline = std::chrono::steady_clock::now() +
@@ -328,7 +336,7 @@ struct TestEventStream
         {
             if (std::chrono::steady_clock::now() >= deadline)
                 break;
-            ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+            ETCS::LMAXSequentialSharedPage::relax(retry);
         }
         size_t n = std::min(
             emit_count_.load(std::memory_order_acquire),
@@ -345,7 +353,7 @@ struct TestEventStream
         int retry = 0;
         while (events_ingested.load(std::memory_order_acquire) < n &&
                std::chrono::steady_clock::now() < deadline)
-            ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+            ETCS::LMAXSequentialSharedPage::relax(retry);
         return events_ingested.load(std::memory_order_acquire);
     }
 };
@@ -845,7 +853,7 @@ struct DefaultMaskStream : ETCS::EventStream<Self, TestState, TargetEvent>
         int retry = 0;
         while (events_ingested.load(std::memory_order_acquire) < n &&
                std::chrono::steady_clock::now() < deadline)
-            ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+            ETCS::LMAXSequentialSharedPage::relax(retry);
         return events_ingested.load(std::memory_order_acquire);
     }
     size_t wait_for_emits(size_t n, int timeout_ms)
@@ -854,7 +862,7 @@ struct DefaultMaskStream : ETCS::EventStream<Self, TestState, TargetEvent>
         int retry = 0;
         while (emit_count_.load(std::memory_order_acquire) < n &&
                std::chrono::steady_clock::now() < deadline)
-            ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+            ETCS::LMAXSequentialSharedPage::relax(retry);
         return emit_count_.load(std::memory_order_acquire);
     }
 };
@@ -1047,8 +1055,13 @@ static std::vector<ModuleShape> discover_module_shapes()
     for (const auto& so : sos)
     {
         const std::string name = so.stem().string();
+#ifdef _WIN32
+        HMODULE h = LoadLibraryA(so.string().c_str());
+        if (!h) { skipped.push_back(name + ": error " + std::to_string(GetLastError())); continue; }
+#else
         void* h = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!h) { skipped.push_back(name + ": " + dlerror()); continue; }
+#endif
         ETCS::Module mod(name);
         mod.adoptLibrary(h);
         try

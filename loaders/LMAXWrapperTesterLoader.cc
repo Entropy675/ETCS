@@ -47,10 +47,14 @@ static int get_core_count()
 static void pin_thread(int core_id)
 {
     if (core_id < 0) return;
+#ifdef _WIN32
+    if (core_id < 64) SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(1) << core_id);
+#else
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(core_id, &cpuset);
     pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+#endif
 }
 
 std::string formatWithCommas(long long n)
@@ -312,7 +316,7 @@ static void test_stream_multi_producer_stress(ETCS::MemoryArena& arena)
                 ETCS::LBuffer b; b << p << i;
                 int retry = 0;
                 while (!stream.write(static_cast<uint64_t>(p), b))
-                    ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+                    ETCS::LMAXSequentialSharedPage::relax(retry);
                 total_written.fetch_add(1, std::memory_order_relaxed);
             }
         });
@@ -362,7 +366,7 @@ static void test_stream_blast(ETCS::MemoryArena& arena, int TOTAL = 1000)
                 }))
             { retry = 0; continue; }
             if (std::chrono::steady_clock::now() > deadline) break;
-            ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+            ETCS::LMAXSequentialSharedPage::relax(retry);
         }
     });
 
@@ -377,7 +381,7 @@ static void test_stream_blast(ETCS::MemoryArena& arena, int TOTAL = 1000)
                 ETCS::LBuffer b; b << p << i;
                 int retry = 0;
                 while (!stream.write(static_cast<uint64_t>(p), b))
-                    ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+                    ETCS::LMAXSequentialSharedPage::relax(retry);
             }
         });
     }
@@ -428,7 +432,7 @@ static void execute_stream_dynamic_scaling(ETCS::MemoryArena& arena,
                     total_consumed_cnt.fetch_add(1, std::memory_order_relaxed);
                 }))
             { retry = 0; continue; }
-            ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+            ETCS::LMAXSequentialSharedPage::relax(retry);
         }
     });
 
@@ -461,7 +465,7 @@ static void execute_stream_dynamic_scaling(ETCS::MemoryArena& arena,
                     ETCS::LBuffer b; b << i << e;
                     int retry = 0;
                     while (!stream.write(static_cast<uint64_t>(i + 1), b))
-                        ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+                        ETCS::LMAXSequentialSharedPage::relax(retry);
                 }
             });
         }
@@ -470,7 +474,7 @@ static void execute_stream_dynamic_scaling(ETCS::MemoryArena& arena,
 
         int drain_retry = 0;
         while (total_consumed_cnt.load(std::memory_order_relaxed) < target)
-            ETCS::LMAXSequentialSharedPage::progressiveYield(drain_retry);
+            ETCS::LMAXSequentialSharedPage::relax(drain_retry);
 
         auto t1 = std::chrono::high_resolution_clock::now();
         auto ns_total = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
@@ -570,7 +574,7 @@ static void execute_stream_mixed_traffic(ETCS::MemoryArena& arena,
                     total_consumed_cnt.fetch_add(1, std::memory_order_relaxed);
                 }))
             { retry = 0; continue; }
-            ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+            ETCS::LMAXSequentialSharedPage::relax(retry);
         }
     });
 
@@ -595,7 +599,7 @@ static void execute_stream_mixed_traffic(ETCS::MemoryArena& arena,
                 ETCS::LBuffer b; b << i << e;
                 int retry = 0;
                 while (!stream.write(static_cast<uint64_t>(i + 1), b))
-                    ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+                    ETCS::LMAXSequentialSharedPage::relax(retry);
                 burst_win[i].fetch_add(1, std::memory_order_relaxed);
             }
         });
@@ -611,7 +615,7 @@ static void execute_stream_mixed_traffic(ETCS::MemoryArena& arena,
                 ETCS::LBuffer b; b << (burst_count + i) << e;
                 int retry = 0;
                 while (!stream.write(static_cast<uint64_t>(burst_count + i + 1), b))
-                    ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+                    ETCS::LMAXSequentialSharedPage::relax(retry);
                 cont_win[i].fetch_add(1, std::memory_order_relaxed);
                 grand_total_expected.fetch_add(1, std::memory_order_relaxed);
                 ++e;
@@ -701,7 +705,7 @@ static void test_stream_tuned_ring(ETCS::MemoryArena& arena, int PRODUCERS, int 
                 }))
             { retry = 0; continue; }
             if (std::chrono::steady_clock::now() > deadline) break;
-            ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+            ETCS::LMAXSequentialSharedPage::relax(retry);
         }
     });
 
@@ -717,7 +721,7 @@ static void test_stream_tuned_ring(ETCS::MemoryArena& arena, int PRODUCERS, int 
                 ETCS::LBuffer b; b << p << i;
                 int retry = 0;
                 while (!stream.write(static_cast<uint64_t>(p), b))
-                    ETCS::LMAXSequentialSharedPage::progressiveYield(retry);
+                    ETCS::LMAXSequentialSharedPage::relax(retry);
             }
         });
     }

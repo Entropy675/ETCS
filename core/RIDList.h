@@ -3,6 +3,8 @@
 #include <unordered_map>
 #include <vector>
 #include <algorithm>
+#include <mutex>
+#include <shared_mutex>
 #include <type_traits>
 #include <utility>
 #include "Buffer.h"
@@ -16,6 +18,8 @@ class Entity;
 // declared here and defined in Entity.h, where the class is complete --
 // same pointer getTrueType() returns, one indirection later.
 void* etcs_true_type(Entity* e);
+// Entity::tryHold, for the same reason: RIDList<T>::hold is defined here.
+bool etcs_try_hold(Entity* e);
 
 // ── ordering detection ────────────────────────────────────────────────────────
 //
@@ -156,10 +160,16 @@ struct RIDListHandle {
     // both sides, so a caller that cannot name the pointee can still ask.
     // See RIDList::search_ordered_by.
     void (*search_ordered_by)(void* self, RID exemplar, ::std::vector<RID>& out) = nullptr;
+    // get(), with a lifetime hold taken before the list can lose the entry
+    // (Entity::tryHold): the pointer and the interval it is good for are one
+    // answer. Null for one that is absent or already going. The caller owes
+    // the releaseHold; LifetimeHold::adopt is what pays it.
+    Entity* (*hold)(void* self, RID r) = nullptr;
     size_t  invoke_count()    const { return count(self);             }
     bool    invoke_contains(RID r) const { return contains(self, r);       }
     bool    invoke_remove(RID r)   const { return remove(self, r);         }
     Entity* invoke_get(RID r)      const { return get(self, r);            } 
+    Entity* invoke_hold(RID r)     const { return hold(self, r);           }
     void    invoke_collect_rids(::std::vector<RID>& out)  const { return collect_rids(self, out); }
     void    invoke_collect_rids_ordered(::std::vector<RID>& out) const { return collect_rids_ordered(self, out); }
     void    invoke_reorder() const { reorder(self); }
@@ -202,6 +212,9 @@ struct RIDList {
         ArenaAllocator<::std::pair<const RID, T>>
     >;
     MapType entities;
+    // The ordering thread writes `entities` while any thread reads it by RID.
+    // Held for one lookup or one copy of the keys, never across the relation.
+    mutable ::std::shared_mutex mu_;
 
     /*
  * THE ORDERED VIEW -- a cache, and everything about it follows from that.
@@ -246,12 +259,14 @@ struct RIDList {
         , ordered_(ArenaAllocator<RID>(&arena))
         , scratch_(ArenaAllocator<RID>(&arena)) {}
     void insert(RID rid, T entity) {
+        ::std::unique_lock<::std::shared_mutex> lock(mu_);
         entities[rid] = entity;
         ordered_stale_ = true;
     }
-    void remove(RID rid) {
-        entities.erase(rid);
+    bool remove(RID rid) {
+        ::std::unique_lock<::std::shared_mutex> lock(mu_);
         ordered_stale_ = true;
+        return entities.erase(rid) > 0;
     }
 
     // The explicit seam. Marks, never sorts -- a burst of reorders before
@@ -278,8 +293,11 @@ struct RIDList {
         if constexpr (detail::has_ordered_pointee_v<T>) {
             if (ordered_stale_) {
                 ordered_.clear();
-                ordered_.reserve(entities.size());
-                for (auto const& kv : entities) ordered_.push_back(kv.first);
+                {
+                    ::std::shared_lock<::std::shared_mutex> lock(mu_);
+                    ordered_.reserve(entities.size());
+                    for (auto const& kv : entities) ordered_.push_back(kv.first);
+                }
                 ::std::sort(ordered_.begin(), ordered_.end());
                 detail::guarded_stable_sort(ordered_, scratch_,
                     [this](RID a, RID b) {
@@ -299,7 +317,10 @@ struct RIDList {
     // relation, and every plain enumeration, reports.
     void collect_by_rid(::std::vector<RID>& out) const {
         const size_t from = out.size();
-        for (auto const& kv : entities) out.push_back(kv.first);
+        {
+            ::std::shared_lock<::std::shared_mutex> lock(mu_);
+            for (auto const& kv : entities) out.push_back(kv.first);
+        }
         ::std::sort(out.begin() + from, out.end());
     }
     /*
@@ -375,20 +396,32 @@ struct RIDList {
     }
 
     bool contains(RID rid) const {
+        ::std::shared_lock<::std::shared_mutex> lock(mu_);
         return entities.find(rid) != entities.end();
     }
     // Upcast on the way out -- see MapType's comment. Callers that know T
     // (i.e. anything inside the type's own module) use get_typed instead
     // and skip the adjustment entirely.
     Entity* get(RID rid) const {
+        ::std::shared_lock<::std::shared_mutex> lock(mu_);
         auto it = entities.find(rid);
         return (it != entities.end()) ? static_cast<Entity*>(it->second) : nullptr;
     }
+    // Listed means the memory is still an entity's, and its removal waits for
+    // this lock: tryHold is asked while its answer is about something.
+    Entity* hold(RID rid) const {
+        ::std::shared_lock<::std::shared_mutex> lock(mu_);
+        auto it = entities.find(rid);
+        if (it == entities.end()) return nullptr;
+        Entity* e = static_cast<Entity*>(it->second);
+        return etcs_try_hold(e) ? e : nullptr;
+    }
     T get_typed(RID rid) const {
+        ::std::shared_lock<::std::shared_mutex> lock(mu_);
         auto it = entities.find(rid);
         return (it != entities.end()) ? it->second : nullptr;
     }
-    size_t count() const { return entities.size(); }
+    size_t count() const { ::std::shared_lock<::std::shared_mutex> lock(mu_); return entities.size(); }
     RIDListHandle handle(const char* name) {
             RIDListHandle h;
             h.type_name.writeString(name);
@@ -399,15 +432,13 @@ struct RIDList {
                 return static_cast<RIDList<T>*>(self)->contains(r);
             };
             h.remove = [](void* self, RID r) -> bool {
-                auto* list = static_cast<RIDList<T>*>(self);
-                const bool erased = list->entities.erase(r) > 0;
-                // The erased path is a seam too -- destroyImpl pulls RIDs out
-                // through this slot, not through remove() above.
-                if (erased) list->reorder();
-                return erased;
+                return static_cast<RIDList<T>*>(self)->remove(r);
             };
             h.get = [](void* self, RID r) -> Entity* {
                 return static_cast<RIDList<T>*>(self)->get(r);
+            };
+            h.hold = [](void* self, RID r) -> Entity* {
+                return static_cast<RIDList<T>*>(self)->hold(r);
             };
             h.collect_rids = [](void* self, ::std::vector<RID>& out) {
                 static_cast<RIDList<T>*>(self)->collect_by_rid(out);

@@ -157,6 +157,7 @@ inline ETCS::TagMask resolvePairModuleMask(const ETCS::Buffer& tag_a,
 // name has to be visible where that template is defined, not merely where
 // it is instantiated.
 class Entity;
+class LifetimeHold;
 inline void etcs_supertype_fanout(Entity* e);
 
 class Entity
@@ -222,6 +223,10 @@ private:
     // hold released in a module would wake a gate the loader isn't on.
     ::std::mutex                          gate_mu_;
     ::std::condition_variable             gate_cv_;
+    int                                   edges_ = 0;   // stream calls on this entity (EdgeFrame)
+    // A Delete has been asked for (closeForDelete). Written under the gate and
+    // the tag mutex, so either is enough to read it.
+    bool                                  leaving_ = false;
     /*
  * ---------------------------------------------------------------------
  * owning_arena_ - the arena this entity's OWN outer object and its
@@ -519,7 +524,7 @@ private:
     /*
  * allocatePage - compile-time dispatched per Strategy.
  *
- * LMAX:        allocates a single-producer single-consumer ring.
+ * LMAX:        allocates a ring: one consumer, any number of producers.
  *              slot_count = 64 is a reasonable default for stream calls;
  *              adjust per call site if the stream depth is known.
  *
@@ -583,7 +588,7 @@ public:
         /*
  * Signal every currently-in-flight stream call's own
  * SignalContext FIRST, before anything else -- see Scope::
- * interruptAll's own comment (Bundles.h) for why .interrupt
+ * tellAll's own comment (Bundles.h) for why .interrupt
  * specifically, and why this needs m_tagMutex: registerScope/
  * unregisterScope (ScopeTag's own ctor/dtor, called from whatever
  * thread is actually running a given stream trampoline -- a pool
@@ -591,7 +596,7 @@ public:
  * a genuinely different thread than this destructor (which only
  * ever runs on the loader's own ordering thread, via
  * evokeDestructor/reclaimEntity), so without this lock,
- * interruptAll()'s own walk of scope_.contexts would race a
+ * tellAll()'s own walk of scope_.entries would race a
  * concurrent insert/erase into the SAME underlying unordered_map
  * -- undefined behavior, not merely a stale read.
  *
@@ -612,7 +617,7 @@ public:
  */
         {
             ::std::lock_guard<::std::mutex> lock(m_tagMutex);
-            scope_.interruptAll();
+            scope_.tellAll();
             /*
  * A CHILD THAT OUTLIVES ITS PARENT LETS GO OF IT HERE. A cascade has
  * already destroyed this entity's children, and a reparent has already
@@ -1009,15 +1014,37 @@ public:
     void removeTypedChild(RID rid)
     {
         ::std::lock_guard<::std::mutex> lock(m_tagMutex);
-        for (auto& [tag, handle] : typed_children_)
+        for (auto it = typed_children_.begin(); it != typed_children_.end(); ++it)
         {
-            if (handle.invoke_contains(rid))
+            if (it->second.invoke_contains(rid))
             {
-                handle.invoke_remove(rid);
+                it->second.invoke_remove(rid);
+                dropListIfEmpty(it);
                 return;
             }
         }
     }
+private:
+    /*
+ * A list of children is code of the children's module (RIDListHandle), and that
+ * module may unload once its last entity is gone. So the list goes with the
+ * last child in it, while the module is here. The type keeps its place in
+ * typed_child_order_: one that comes back stands where it stood. Under
+ * m_tagMutex.
+ */
+    void dropListIfEmpty(ArenaMap<ETCS::Buffer, RIDListHandle>::iterator it)
+    {
+        if (it->second.invoke_count() != 0) return;
+        void* list = it->second.self;
+        typed_children_.erase(it);
+        local_arena_->reclaimObject(list, sizeof(RIDList<Entity*>), alignof(RIDList<Entity*>));
+    }
+    void orderChildType(const ETCS::Buffer& tag)
+    {
+        if (::std::find(typed_child_order_.begin(), typed_child_order_.end(), tag) == typed_child_order_.end())
+            typed_child_order_.push_back(tag);
+    }
+public:
 
 
     /*
@@ -1138,6 +1165,10 @@ public:
         if (it == typed_children_.end()) return nullptr;
         return it->second.invoke_get(rid);
     }
+    // The same child, held: found and held under this list's lock, so there is
+    // no moment at which it is found and may already be gone. Falsy for one
+    // that is absent or going. LifetimeHold::get is the pointer.
+    LifetimeHold holdTypedChild(const ETCS::Buffer& tag, RID rid) const;
     /*
  * Takes the BARE label ("Listen"), not a prefixed key -- the shared
  * "active_scope_<label>" flag string is ScopeTag's own business, and
@@ -1147,11 +1178,11 @@ public:
     {
         ::std::lock_guard<::std::mutex> lock(m_tagMutex);
         Scope::Registration reg = scope_.registerContext(label, ctx);
-        // A body that starts on a retiring entity is born told to stop. The
-        // retire stores retiring_ and then interrupts under this same lock, so
-        // a registration lands before that interrupt and is reached by it, or
-        // after it and sees retiring_ here: no body runs untold.
-        if (retiring_.load(::std::memory_order_seq_cst)) scope_.interruptAll();
+        // A body that starts on an entity on its way out is born told to stop.
+        // The Delete and the retire say so first and then interrupt under this
+        // same lock, so a registration lands before that interrupt and is
+        // reached by it, or after it and sees it here: no body runs untold.
+        if (leaving_ || retiring_.load(::std::memory_order_seq_cst)) scope_.tellAll();
         return reg;
     }
     /*
@@ -1191,14 +1222,24 @@ public:
         scope_.collect(out);
     }
     /*
- * Signals every in-flight scope on this entity. Public because
- * drainEntityScopes (DynamicLoader.h) calls it from the CALLER's thread
+ * THE DOOR CLOSES, THEN THE ROOM EMPTIES. A Delete says here that this entity
+ * is leaving and signals every scope on it. From then on no stream call gets on
+ * (EdgeFrame), and a body that one already on it still starts is told at once
+ * (registerScope), so what awaitScopesDrained waits for only gets less. Public
+ * because drainEntityScopes (DynamicLoader.h) calls it from the CALLER's thread
  * before a destroy is ever enqueued -- see that function's own comment.
  */
-    void interruptAllScopes()
+    void closeForDelete()
+    {
+        ::std::lock_guard<::std::mutex> gate(gate_mu_);
+        ::std::lock_guard<::std::mutex> lock(m_tagMutex);
+        leaving_ = true;
+        scope_.interruptAll();
+    }
+    void tellAllScopes()
     {
         ::std::lock_guard<::std::mutex> lock(m_tagMutex);
-        scope_.interruptAll();
+        scope_.tellAll();
     }
     Scope::Removal unregisterScope(uint64_t scope_id)
     {
@@ -1215,17 +1256,54 @@ public:
         }
         return r;
     }
-    // Returns once no scope is live on this entity. Woken by the
-    // unregisterScope that empties it; no deadline, same as awaitQuiesced.
-    void awaitScopesDrained()
+    /*
+     * A stream call on one of its two entities: a Delete of it waits for this to
+     * go. False when the entity is leaving already, and then the call does not
+     * start.
+     *
+     * THE CONSUMER'S STANDS TO THE TEARDOWN. The page is in its arena and the
+     * call's frame reads it after the consume body has left. THE PRODUCER'S
+     * STANDS UNTIL ITS BODY IS STARTED, and the body's own scope is on it by
+     * then. No longer, because a consume body may Delete the producer it reads,
+     * and that Delete would wait for the call it is made in.
+     */
+    class EdgeFrame
     {
-        ::std::unique_lock<::std::mutex> lk(gate_mu_);
-        gate_cv_.wait(lk, [this] { return !anyScopeActive(); });
-    }
+    public:
+        explicit EdgeFrame(Entity* on);
+        ~EdgeFrame() { leave(); }
+        EdgeFrame(EdgeFrame&& o) noexcept : rid_(o.rid_), key_(o.key_), on_(o.on_) { o.on_ = false; }
+        EdgeFrame(const EdgeFrame&)            = delete;
+        EdgeFrame& operator=(const EdgeFrame&) = delete;
+        explicit operator bool() const { return on_; }
+        void leave();
+    private:
+        const RID          rid_;
+        const ETCS::Buffer key_;
+        bool               on_ = false;
+    };
     bool anyScopeActive() const
     {
         ::std::lock_guard<::std::mutex> lock(m_tagMutex);
         return !scope_.empty();
+    }
+    // Returns once no edge and no call is on this entity, to the end of its
+    // body: ~ScopeTag takes the call off the registry and then has the ordering
+    // thread take its flag down, on this entity still, and the thread it runs on
+    // waits for that. Woken by the one that leaves last; no deadline, same as
+    // awaitQuiesced. Not for the ordering thread, which the flag needs.
+    void awaitScopesDrained()
+    {
+        ::std::unique_lock<::std::mutex> lk(gate_mu_);
+        gate_cv_.wait(lk, [this] { return edges_ == 0 && !anyScopeLeaving(); });
+    }
+    bool anyScopeLeaving() const
+    {
+        ::std::lock_guard<::std::mutex> lock(m_tagMutex);
+        if (!scope_.empty()) return true;
+        for (const auto& [key, _] : flags_)
+            if (key.toString().rfind(ETCS::ScopeTag::kPrefix, 0) == 0) return true;
+        return false;
     }
     /*
  * -----------------------------------------------------------------------
@@ -1345,7 +1423,7 @@ public:
  * record appended only when a tag is genuinely new to
  * that entity, and we only reach here when find() missed.
  */
-                    newParent->typed_child_order_.push_back(tag);
+                    newParent->orderChildType(tag);
                 }
                 /*
  * Insert BEFORE remove: with both locks held nothing can
@@ -1375,6 +1453,8 @@ public:
                 child->ctx_.setProvider(&newParent->ctx_);
                 moved = true;
             }
+            // This entity's arena can outlive it, and that module.
+            dropListIfEmpty(sit);
         }
         }
         /*
@@ -1455,14 +1535,12 @@ public:
     {
         return ETCS::TagModifyEvent{this, tag, true, &Entity::tagModifyImpl}();
     }
-    /*
- * See addTag's own overload. ScopeTag's destructor must pass the same extra
- * bits its constructor did, or the pair's removal orders differently from
- * its insertion.
- */
-    bool removeTag(const ETCS::Buffer& tag, const ETCS::TagMask& extra)
+    // The scope flag, taken down by the call it stood for (scopeLeftImpl).
+    // ScopeTag's destructor passes the same extra bits its constructor did,
+    // or the pair's removal orders differently from its insertion.
+    bool retractScopeFlag(const ETCS::Buffer& tag, const ETCS::TagMask& extra)
     {
-        return ETCS::TagModifyEvent{this, tag, true, &Entity::tagModifyImpl, extra}();
+        return ETCS::TagModifyEvent{this, tag, true, &Entity::scopeLeftImpl, extra}();
     }
     /*
  * -----------------------------------------------------------------------
@@ -1850,6 +1928,8 @@ public:
  * Both ends remote is refused: no half would run here, so this runtime has
  * no frame to own. After the near half returns, RemoteResume asks whether a
  * lost link has healed; if so the pair is opened again on it.
+ *
+ * The caller stands on both ends (EdgeFrame) until this returns.
  */
 private:
     bool callRemote(ETCS::Entity*        producer_entity,
@@ -2024,6 +2104,8 @@ public:
         // keeps the RID the far runtime sent (an identity there, not here).
         const uint64_t from = produces ? getRID() : half.producerRid();
         const uint64_t to   = produces ? half.consumerRid() : getRID();
+        const EdgeFrame edge(this);
+        if (!edge) return refuse("this node is being deleted");
         ETCS::SharedPage* page = ETCS::SharedPage::allocate(getArena(), getRID());
         ETCS::MirrorBuffer::makeRemoteHalf(half, produces, page, fd, from, to, this);
         half.setPairMasks(ETCS::TagMask{}, ETCS::resolvePairModuleMask(tag, tag));
@@ -2064,6 +2146,39 @@ public:
               SignalContext        ctx = {})
     {
         if (!producer_entity) return;
+        EdgeFrame       from(producer_entity);
+        const EdgeFrame to(this);
+        refuseLeaving(from, conjugateAction, to, conjugateActionRcv);
+        wire(producer_entity, ::std::move(from), conjugateAction, conjugateActionRcv, config, ctx);
+    }
+    /*
+ * The same for whoever finds its two ends by name, as a script line does while
+ * another script may be deleting one. The holds keep both here until the call
+ * stands on them, and are dropped before anything is emitted
+ * (ETCS_ASSERT_NO_LIFETIME_HOLD).
+ */
+    static void call(LifetimeHold&        producer,
+                     const ETCS::Buffer&  conjugateAction,
+                     LifetimeHold&        consumer,
+                     const ETCS::Buffer&  conjugateActionRcv,
+                     const ETCS::Buffer&  config,
+                     SignalContext        ctx = {});
+private:
+    static void refuseLeaving(const EdgeFrame& from, const ETCS::Buffer& conjugateAction,
+                              const EdgeFrame& to,   const ETCS::Buffer& conjugateActionRcv)
+    {
+        if (!from || !to)
+            throw ::std::runtime_error((!from ? conjugateAction : conjugateActionRcv).toString()
+                                       + ": what it is on is being deleted");
+    }
+    // The caller stands on this, the consumer, until this has returned.
+    void wire(ETCS::Entity*        producer_entity,
+              EdgeFrame            from,
+              const ETCS::Buffer&  conjugateAction,
+              const ETCS::Buffer&  conjugateActionRcv,
+              const ETCS::Buffer&  config,
+              SignalContext        ctx)
+    {
         /*
      * NAMED LOCALS, not the structured bindings themselves. A lambda below
      * captures tag_type and action, and capturing a structured binding is a
@@ -2130,9 +2245,10 @@ public:
         ETCS::ProducerLiveness* dispatch_token = producer.producerEnter();
         producer_entity->getThreadPool().enqueue(
             ETCS::Priority::High, ctx,
-            [producer_entity, tag_type, action, transportProducer, ctx, dispatch_token]() mutable
+            [producer_entity, from = ::std::move(from), tag_type, action, transportProducer, ctx, dispatch_token]() mutable
         {
             ETCS::ProducerLiveGuard _dispatch_live(dispatch_token);
+            const EdgeFrame         _from(::std::move(from));
             try
             {
                 if (ModuleBundle* b = producer_entity->safeBundleFor(tag_type, "producer"))
@@ -2208,6 +2324,7 @@ public:
         ETCS::MirrorBuffer::teardownPair<ETCS::StrategyPipe, ETCS::SharedPage>(
             producer, consumer, page);
     }
+public:
 #endif /*
  * ETCS_LOADER
  * -----------------------------------------------------------------------
@@ -2279,6 +2396,15 @@ public:
                      << hasTag(tag_type_r));
             return;
         }
+        EdgeFrame       from(producer_entity);
+        const EdgeFrame to(this);
+        if (!from || !to)
+        {
+            ETCS_LOG("[CALL]", "Stream call " << conjugateAction << " -> " << conjugateActionRcv
+                     << " does not start -- RID:" << (!from ? producer_entity : this)->getRID()
+                     << " is being deleted.");
+            return;
+        }
         // A Remote tag (compile time) or an entity with a remote wire (run
         // time) puts one half in another runtime; callRemote runs this side.
         if (callRemote(producer_entity, conjugateAction, conjugateActionRcv, config, ctx,
@@ -2326,6 +2452,7 @@ public:
             if (ModuleBundle* b = producer_entity->safeBundleFor(tag_type, "producer"))
                 (*b)(producer_entity->getRID(), producer_entity->myConjugateKey(),
                          action, transportProducer, ctx);
+            from.leave();
         }
         catch (const ::std::exception& e)
         {
@@ -2655,6 +2782,33 @@ private:
         return changed;
     }
 
+    // ~ScopeTag's own half of the scope flag: the last call of a label has
+    // left, so the flag goes -- unless another of that label has started
+    // since, whose flag it is now. Never a request to stop, which is what the
+    // same key means coming from anyone else (tagModifyBody).
+    static bool scopeLeftImpl(Entity* target, const ETCS::Buffer& key, bool)
+    {
+        const ::std::string label = key.toString().substr(::std::string(ETCS::ScopeTag::kPrefix).size());
+        // Whoever waits for the flag to go may delete this entity then, so it is
+        // held over the mark, which climbs to its parents and is made with no
+        // lock. One that is going already has no hold to give and needs no mark.
+        const bool held = target->tryHold();
+        const bool gone = [&]
+        {
+            ::std::lock_guard<::std::mutex> gate(target->gate_mu_);
+            {
+                ::std::lock_guard<::std::mutex> lock(target->m_tagMutex);
+                if (target->scope_.live(label) || target->flags_.erase(key) == 0) return false;
+            }
+            target->gate_cv_.notify_all();   // awaitScopesDrained
+            return true;
+        }();
+        if (!held) return gone;
+        if (gone) markStateChange(target, target->getRID());
+        target->releaseHold();
+        return gone;
+    }
+
     static bool tagModifyBody(Entity* target, const ETCS::Buffer& key, bool is_remove)
     {
         if (!is_remove)
@@ -2697,12 +2851,8 @@ private:
  */
                 if (target->scope_.interruptLabel(label) > 0)
                     return false;
-                /*
- * Zero live scopes: fall through. This is the ordinary path
- * when ~ScopeTag removes the flag after unregistering the LAST
- * entry -- there is genuinely nothing left to signal, and the
- * flag itself should now be erased from flags_ below.
- */
+                // Zero live scopes: fall through. The flag of a call that
+                // has just left, asked for before ~ScopeTag took it down.
             }
         }
  
@@ -2807,6 +2957,7 @@ template<typename T>
         auto it = parent->typed_children_.find(tag);
         if (it == parent->typed_children_.end())
         {
+            static_assert(sizeof(RIDList<T*>) == sizeof(RIDList<Entity*>), "dropListIfEmpty gives back a list of any type");
             auto* list = parent->local_arena_->allocate<RIDList<T*>>(*parent->local_arena_);
             it = parent->typed_children_.emplace(tag, list->handle(tag.c_str())).first;
             /*
@@ -2816,7 +2967,7 @@ template<typename T>
  * per type) - see typed_child_order_'s own comment for why
  * this is a type-level, not instance-level, record.
  */
-            parent->typed_child_order_.push_back(tag);
+            parent->orderChildType(tag);
         }
  
         RID rid = child->getRID(); // virtual call - no cast needed
@@ -3046,6 +3197,60 @@ inline ETCS::RIDListHandle* etcs_ridmap_handle(ETCS::EventNode* owner,
 }
 
 /*
+ * HOW MANY LIFETIME HOLDS THIS THREAD IS INSIDE, a turn on the mirror (FoundList)
+ * counted as one.
+ *
+ * Not for correctness -- the counts on the entities are that -- but so the one
+ * rule a held region carries can be CHECKED. A hold makes the loader's
+ * ordering thread wait, and so does a turn; emitting an ordered event from
+ * inside one makes this thread wait on the loader. Both at once is the
+ * deadlock, and it is the only way to build one out of this mechanism.
+ */
+inline thread_local int lifetime_hold_depth = 0;
+
+/*
+ * A LIST FOUND BY NAME, AND THE TURN IT WAS FOUND IN (EventNode::mirror_turn).
+ * The list is another module's, which may unload once the turn is over, so the
+ * two are one object: what is wanted out of the list is taken while this
+ * stands, and an entity that has to outlast it is held out of it (invoke_hold).
+ *
+ * Nothing is emitted inside one, for the reason nothing is inside a
+ * LifetimeHold, and the same count checks it.
+ */
+class FoundList
+{
+public:
+    FoundList() = default;
+    explicit FoundList(ETCS::EventNode* owner) : turn_(owner->mirror_turn) { ++lifetime_hold_depth; }
+    ~FoundList() { release(); }
+    FoundList(FoundList&& o) noexcept : turn_(::std::move(o.turn_)), list_(o.list_) { o.list_ = nullptr; }
+    FoundList& operator=(FoundList&&) = delete;
+
+    // This turn with `list` as its answer. With none, the turn ends here.
+    FoundList with(const RIDListHandle* list) &&
+    {
+        list_ = list;
+        if (!list) release();
+        return ::std::move(*this);
+    }
+    void release()
+    {
+        list_ = nullptr;
+        if (!turn_.owns_lock()) return;
+        turn_.unlock();
+        --lifetime_hold_depth;
+    }
+    const RIDListHandle* operator->() const { return list_; }
+    const RIDListHandle& operator*()  const { return *list_; }
+    explicit operator bool() const { return list_ != nullptr; }
+    bool operator==(::std::nullptr_t) const { return !list_; }
+    bool operator!=(::std::nullptr_t) const { return list_ != nullptr; }
+private:
+    ::std::shared_lock<::std::shared_mutex> turn_;
+    const RIDListHandle*                    list_ = nullptr;
+};
+
+/*
  * THE LIST A NAME NAMES, WITH NO RID TO DISAMBIGUATE -- for the questions that
  * are about the list rather than about an entity in it: is this type published,
  * how many are live, search it by order.
@@ -3057,15 +3262,21 @@ inline ETCS::RIDListHandle* etcs_ridmap_handle(ETCS::EventNode* owner,
  * one resolve_in_family makes on a genuine ambiguity, and for the same reason:
  * a wrong answer here looks exactly like a right one.
  */
-inline ETCS::RIDListHandle* etcs_ridmap_named(ETCS::EventNode* owner,
-                                              const ETCS::Buffer& key)
+inline FoundList etcs_ridmap_named(ETCS::EventNode* owner, const ETCS::Buffer& key)
 {
-    if (!owner || key.written == 0) return nullptr;
+    if (!owner || key.written == 0) return {};
     const ::std::string s = key.toString();
     const auto colon = s.rfind(':');
     const ::std::string wanted = (colon == ::std::string::npos)
                                  ? ::std::string() : s.substr(0, colon);
     const ETCS::Buffer bare = etcs_bare_family_key(key);
+    FoundList turn(owner);
+    auto answer = [&turn](const RIDListHandle* list) { return ::std::move(turn).with(list); };
+    auto own    = [&]
+    {
+        auto it = owner->ridMap.find(bare);
+        return answer(it != owner->ridMap.end() ? &it->second : nullptr);
+    };
 
     /*
  * A NAMED MODULE IS ANSWERED BY THAT MODULE OR NOT AT ALL. The caller said
@@ -3074,19 +3285,15 @@ inline ETCS::RIDListHandle* etcs_ridmap_named(ETCS::EventNode* owner,
  */
     if (!wanted.empty())
     {
-        if (wanted == (owner->scope ? owner->scope : ""))
-        {
-            auto it = owner->ridMap.find(bare);
-            return (it != owner->ridMap.end()) ? &it->second : nullptr;
-        }
+        if (wanted == (owner->scope ? owner->scope : "")) return own();
         auto mirror = owner->ridMirror.find(bare);
         if (mirror != owner->ridMirror.end())
         {
             for (auto& row : mirror->second)
-                if (row.module.toString() == wanted) return &row.handle;
+                if (row.module.toString() == wanted) return answer(&row.handle);
             // The name IS mirrored, just not by that module. A different
             // provider's list is not an answer to a question that named one.
-            return nullptr;
+            return {};
         }
         /*
  * NO MIRROR BUCKET AT ALL MEANS THERE IS ONLY ONE IMAGE, so this image is that
@@ -3103,8 +3310,7 @@ inline ETCS::RIDListHandle* etcs_ridmap_named(ETCS::EventNode* owner,
  * the own map is the sole candidate anyway -- so the rule is not a special case
  * for one platform, it is the general statement the mirror was always making.
  */
-        auto it = owner->ridMap.find(bare);
-        return (it != owner->ridMap.end()) ? &it->second : nullptr;
+        return own();
     }
 
     /*
@@ -3125,11 +3331,10 @@ inline ETCS::RIDListHandle* etcs_ridmap_named(ETCS::EventNode* owner,
     if (mirror != owner->ridMirror.end())
     {
         auto& rows = mirror->second;
-        if (rows.size() == 1) return &rows.front().handle;
-        if (rows.size() > 1)  return nullptr;
+        if (rows.size() == 1) return answer(&rows.front().handle);
+        if (rows.size() > 1)  return {};
     }
-    auto it = owner->ridMap.find(bare);
-    return (it != owner->ridMap.end()) ? &it->second : nullptr;
+    return own();
 }
 
 /*
@@ -3147,26 +3352,27 @@ inline ETCS::RIDListHandle* etcs_ridmap_named(ETCS::EventNode* owner,
  * the ambiguity report and the unload log both want to name a provider, and
  * reconstructing one by parsing a key string is what this avoids.
  */
-inline ETCS::RIDListHandle* etcs_ridmap_row(ETCS::EventNode* owner,
-                                            const ETCS::Buffer& key, RID rid,
-                                            ETCS::Buffer* which = nullptr)
+inline FoundList etcs_ridmap_row(ETCS::EventNode* owner,
+                                 const ETCS::Buffer& key, RID rid,
+                                 ETCS::Buffer* which = nullptr)
 {
-    if (!owner || key.written == 0 || rid == 0) return nullptr;
+    if (!owner || key.written == 0 || rid == 0) return {};
     const ETCS::Buffer bare = etcs_bare_family_key(key);
+    FoundList turn(owner);
 
     auto it = owner->ridMap.find(bare);
     if (it != owner->ridMap.end() && it->second.invoke_contains(rid))
-        return &it->second;
+        return ::std::move(turn).with(&it->second);
 
     auto mirror = owner->ridMirror.find(bare);
-    if (mirror == owner->ridMirror.end()) return nullptr;
+    if (mirror == owner->ridMirror.end()) return {};
     for (auto& row : mirror->second)
         if (row.handle.invoke_contains(rid))
         {
             if (which) *which = row.module;
-            return &row.handle;
+            return ::std::move(turn).with(&row.handle);
         }
-    return nullptr;
+    return {};
 }
 
 /*
@@ -3186,6 +3392,7 @@ inline ETCS::RIDListHandle* etcs_ridmap_row(ETCS::EventNode* owner,
 inline Entity* etcs_resolve_rid_anywhere(ETCS::EventNode* owner, RID rid)
 {
     if (!owner || rid == 0) return nullptr;
+    const FoundList turn(owner);
     for (auto& entry : owner->ridMap)
         if (Entity* e = entry.second.invoke_get(rid)) return e;
     for (auto& bucket : owner->ridMirror)
@@ -3199,7 +3406,7 @@ inline Entity* etcs_resolve_by_key(const ETCS::Buffer& conjugate_key, RID rid)
     if (rid == 0 || conjugate_key.written == 0) return nullptr;
     ETCS::EventNode* owner = etcs_loader_event_node();
     if (!owner) return nullptr;
-    ETCS::RIDListHandle* h = etcs_ridmap_row(owner, conjugate_key, rid);
+    const FoundList h = etcs_ridmap_row(owner, conjugate_key, rid);
     if (!h) return nullptr;
     return h->invoke_get(rid);
 }
@@ -3217,15 +3424,9 @@ inline ETCS::ScopeTag::~ScopeTag()
     ETCS::Entity* live = etcs_resolve_by_key(conjugate_key, rid);
     if (!live) return;
     Scope::Removal rem = live->unregisterScope(scope_id);
-    /*
- * Unregister first, THEN removeTag -- load-bearing ordering. removeTag
- * fires a TagModifyEvent whose handler calls interruptLabel(label) for
- * this exact flag; having already removed this entry means that call
- * finds zero live scopes, returns 0, and correctly falls through to
- * erasing the flag from flags_ rather than treating the removal as an
- * interrupt request and returning early with the flag still set.
- */
-    if (rem.found && rem.last_of_label) live->removeTag(tag, extra_mask);
+    // Unregister first, THEN the flag: scopeLeftImpl reads the registry, and
+    // this entry still in it would keep the flag up.
+    if (rem.found && rem.last_of_label) live->retractScopeFlag(tag, extra_mask);
 }
  
 /*
@@ -3740,6 +3941,8 @@ T* spawn(ETCS::MemoryArena& arena, Args&&... args)
 }
  
  
+inline ETCS::DestroyEvent::DestroyEvent(const char* key, ETCS::RID r, bool children)
+        : Event(key), rid(r), delete_children(children) {};
 inline ETCS::DestroyEvent::DestroyEvent(const char* key, ETCS::Entity* t, bool children)
         : Event(key), rid(t->getRID()), delete_children(children), target(t) {};
 inline ETCS::DestroyEvent::DestroyEvent(const ETCS::Buffer& key, ETCS::Entity* t, bool children)
@@ -3800,6 +4003,7 @@ inline Entity* spawn(const ::std::string& module_name, const ::std::string& tag,
 // comment there. Defined here, where the class is complete: it is the one
 // member call RIDList's handle lambdas need and cannot make themselves.
 inline void* etcs_true_type(Entity* e) { return e ? e->getTrueType() : nullptr; }
+inline bool etcs_try_hold(Entity* e) { return e && e->tryHold(); }
 
 /*
  * Declared in MemoryArena.h, where Entity is necessarily incomplete -- same
@@ -3908,8 +4112,9 @@ inline bool etcs_retire_entity(Entity* e)
     // Then tell every body running on it to stop, before anything it is using
     // is taken away. Cooperative, so this does not wait: a body stops at its
     // next look at its own context. A body that starts after this is told at
-    // once (registerScope).
-    e->interruptAllScopes();
+    // once (registerScope). One an explicit Delete has told already is not told
+    // a second time for it.
+    e->tellAllScopes();
     // Then wait for what was already inside. After the interrupt,
     // deliberately: a body that has been asked to stop drains in one iteration.
     e->awaitQuiesced();
@@ -4009,17 +4214,6 @@ ETCS::EventNode* etcs_loader_event_node();
 // Defined below; resolve_held is stated in terms of it.
 template <typename Base> inline Base* resolve_in_family(const char* family, RID rid);
 
-/*
- * HOW MANY LIFETIME HOLDS THIS THREAD IS INSIDE.
- *
- * Not for correctness -- the counts on the entities are that -- but so the one
- * rule a held region carries can be CHECKED. A hold makes the loader's
- * ordering thread wait; emitting an ordered event from inside one makes this
- * thread wait on the loader. Both at once is the deadlock, and it is the only
- * way to build one out of this mechanism.
- */
-inline thread_local int lifetime_hold_depth = 0;
-
 #define ETCS_ASSERT_NO_LIFETIME_HOLD(who)                                     \
     assert(ETCS::lifetime_hold_depth == 0 &&                                  \
            who ": emitted from inside a lifetime hold. The ordering thread "  \
@@ -4054,7 +4248,16 @@ public:
     LifetimeHold(const LifetimeHold&)            = delete;
     LifetimeHold& operator=(const LifetimeHold&) = delete;
 
+    // One already taken by a list's own lookup (RIDListHandle::hold).
+    static LifetimeHold adopt(Entity* held)
+    {
+        LifetimeHold h;
+        if (held) { h.held_ = held; ++lifetime_hold_depth; }
+        return h;
+    }
+
     explicit operator bool() const { return held_ != nullptr; }
+    Entity* get() const { return held_; }
 
     // Drop it early, which is what a walk does before it emits anything.
     void release()
@@ -4068,6 +4271,74 @@ public:
 private:
     Entity* held_ = nullptr;
 };
+
+inline LifetimeHold Entity::holdTypedChild(const ETCS::Buffer& tag, RID rid) const
+{
+    ::std::lock_guard<::std::mutex> lock(m_tagMutex);
+    auto it = typed_children_.find(tag);
+    return LifetimeHold::adopt(it == typed_children_.end() ? nullptr : it->second.invoke_hold(rid));
+}
+
+// etcs_resolve_rid_anywhere, held the same way.
+inline LifetimeHold etcs_hold_rid_anywhere(ETCS::EventNode* owner, RID rid)
+{
+    if (!owner || rid == 0) return {};
+    const FoundList turn(owner);
+    for (auto& entry : owner->ridMap)
+        if (Entity* e = entry.second.invoke_hold(rid)) return LifetimeHold::adopt(e);
+    for (auto& bucket : owner->ridMirror)
+        for (auto& row : bucket.second)
+            if (Entity* e = row.handle.invoke_hold(rid)) return LifetimeHold::adopt(e);
+    return {};
+}
+
+// etcs_resolve_by_key, held the same way.
+inline LifetimeHold etcs_hold_by_key(const ETCS::Buffer& conjugate_key, RID rid)
+{
+    if (rid == 0 || conjugate_key.written == 0) return {};
+    ETCS::EventNode* owner = etcs_loader_event_node();
+    if (!owner) return {};
+    const FoundList h = etcs_ridmap_row(owner, conjugate_key, rid);
+    return LifetimeHold::adopt(h ? h->invoke_hold(rid) : nullptr);
+}
+
+inline Entity::EdgeFrame::EdgeFrame(Entity* on)
+    : rid_(on->getRID()), key_(on->myConjugateKey())
+{
+    ::std::lock_guard<::std::mutex> gate(on->gate_mu_);
+    if (on->leaving_) return;
+    ++on->edges_;
+    on_ = true;
+}
+
+// Held, because a reclaim does not wait for the frame.
+inline void Entity::EdgeFrame::leave()
+{
+    if (!on_) return;
+    on_ = false;
+    const LifetimeHold live = etcs_hold_by_key(key_, rid_);
+    if (!live) return;
+    Entity* e = live.get();
+    ::std::lock_guard<::std::mutex> gate(e->gate_mu_);
+    if (--e->edges_ == 0) e->gate_cv_.notify_all();
+}
+
+#ifdef ETCS_LOADER
+inline void Entity::call(LifetimeHold& producer, const ETCS::Buffer& conjugateAction,
+                         LifetimeHold& consumer, const ETCS::Buffer& conjugateActionRcv,
+                         const ETCS::Buffer& config, SignalContext ctx)
+{
+    Entity* const   p = producer.get();
+    Entity* const   c = consumer.get();
+    if (!p || !c) return;
+    EdgeFrame       from(p);
+    const EdgeFrame to(c);
+    producer.release();
+    consumer.release();
+    refuseLeaving(from, conjugateAction, to, conjugateActionRcv);
+    c->wire(p, ::std::move(from), conjugateAction, conjugateActionRcv, config, ctx);
+}
+#endif
 
 /*
  * A resolved interface pointer WITH the interval over which it stays valid.
@@ -4226,6 +4497,7 @@ inline Base* resolve_in_family(const char* family, RID rid)
     ::std::string found_owner;
     int           matches = 0;
 
+    const FoundList turn(owner);
     auto mirror = owner->ridMirror.find(bare);
 
     /*
@@ -4321,6 +4593,7 @@ inline size_t collect_in_family(const char* family, RID rid, ::std::vector<Base*
 
     if (!owner) return added;
 
+    const FoundList turn(owner);
     auto mirror = owner->ridMirror.find(bare);
     // Same candidacy rule as resolve_in_family: a named module also matches the
     // own map when nothing mirrored the name, which is the collapsed build.
@@ -4393,7 +4666,7 @@ inline size_t search_in_family(const char* qualified, RID exemplar, ::std::vecto
 
     ETCS::EventNode* owner = etcs_loader_event_node();
     if (!owner) return 0;
-    ETCS::RIDListHandle* h = etcs_ridmap_named(owner, ETCS::Buffer(qualified));
+    const FoundList h = etcs_ridmap_named(owner, ETCS::Buffer(qualified));
     if (!h) return 0;
 
     if (!h->invoke_searchable())
@@ -4425,7 +4698,7 @@ inline size_t search_in_family(const char* qualified, const Leaf& exemplar,
 
     ETCS::EventNode* owner = etcs_loader_event_node();
     if (!owner) return 0;
-    ETCS::RIDListHandle* h = etcs_ridmap_named(owner, ETCS::Buffer(qualified));
+    const FoundList h = etcs_ridmap_named(owner, ETCS::Buffer(qualified));
     if (!h) return 0;
 
     if (!h->invoke_searchable())

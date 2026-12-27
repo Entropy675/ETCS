@@ -151,8 +151,7 @@ inline void exec_warn(const ExecSource& src, const ::std::string& msg)
 
 #ifdef ETCS_EXECUTOR_HOST
 
-inline const ETCS::RIDListHandle* get_handle(const ::std::string& module,
-                                             const ::std::string& tag)
+inline ETCS::FoundList get_handle(const ::std::string& module, const ::std::string& tag)
 {
     // ONE lookup. The bare tag and "Module:Tag" reduce to the same key
     // (etcs_bare_family_key), so trying both was two calls with one possible
@@ -161,7 +160,7 @@ inline const ETCS::RIDListHandle* get_handle(const ::std::string& module,
     ETCS::EventNode* owner = &ETCS::EventNode::getInstance();
     ETCS::Buffer qualified;
     qualified.writeString((module + ":" + tag).c_str());
-    if (ETCS::RIDListHandle* h = ETCS::etcs_ridmap_named(owner, qualified))
+    if (ETCS::FoundList h = ETCS::etcs_ridmap_named(owner, qualified))
         return h;
     return ETCS::etcs_ridmap_named(owner, ETCS::Buffer(tag.c_str()));
 }
@@ -210,7 +209,7 @@ inline ETCS::Entity* get_entity_by_rid(const ::std::string& module,
                                        ETCS::RID rid,
                                        const ExecSource& src)
 {
-    const ETCS::RIDListHandle* handle = get_handle(module, tag);
+    const ETCS::FoundList handle = get_handle(module, tag);
     if (!handle)
     {
         exec_warn(src, ::std::string("No ridlist for '") + module + "::" + tag + "'.");
@@ -240,10 +239,21 @@ inline ETCS::Entity* resolve_bound_entity(const NameBinding& b)
     if (b.rid == 0) return nullptr;
     if (!b.module.empty() && !b.tag.empty())
     {
-        const ETCS::RIDListHandle* handle = get_handle(b.module, b.tag);
+        const ETCS::FoundList handle = get_handle(b.module, b.tag);
         return handle ? handle->invoke_get(b.rid) : nullptr;
     }
     return resolve_entity_anywhere(b.rid);
+}
+
+// The same, held: whoever reads the entity needs it to stay while it does. No
+// event is emitted from inside one (LifetimeHold, Entity.h).
+inline ETCS::LifetimeHold hold_bound_entity(const NameBinding& b)
+{
+    if (b.rid == 0) return {};
+    if (b.module.empty() || b.tag.empty())
+        return ETCS::etcs_hold_rid_anywhere(ETCS::etcs_loader_event_node(), b.rid);
+    const ETCS::FoundList handle = get_handle(b.module, b.tag);
+    return ETCS::LifetimeHold::adopt(handle ? handle->invoke_hold(b.rid) : nullptr);
 }
 
 // spawn_entity — always creates. No name table consulted, no retarget.
@@ -402,7 +412,8 @@ inline ::std::optional<ResolvedName> resolve_receiver(const ::std::string& name,
         return ::std::nullopt;
     }
 
-    ETCS::Entity* e = resolve_bound_entity(*b);
+    const ETCS::LifetimeHold held = hold_bound_entity(*b);
+    ETCS::Entity* e = held.get();
     // Retract a dead global here too, so the next line sees the name as free
     // rather than as something that resolves to nothing.
     if (!e && !ctx.introduced(name)) GlobalNames::getInstance().forget(name);
@@ -1132,6 +1143,9 @@ struct DetachedRegistry
 {
     ::std::mutex                                     mutex_;
     ::std::vector<::std::unique_ptr<DetachedExecutor>> executors_;
+    // Members of a closure that is over [join_members]. Off the list, and not freed: what one of them started
+    // reads the signal through its flags until its last task returns.
+    ::std::vector<::std::unique_ptr<DetachedExecutor>> joined_;
     ::std::atomic<uint64_t>                          next_id_{1};
 
     // `session`: a control-socket session, marked under the lock that adds it,
@@ -1221,6 +1235,8 @@ struct DetachedRegistry
     // Joined outside the lock, as join_members joins: a member's last act is
     // finish() and a member may still be creating, and both take this lock.
     // In rounds, because a member being joined can have started another.
+    // Joined, not erased: a body a script started may still be closing, and it
+    // reads the signal through the script's flags [reap_finished_sessions].
     void join_all()
     {
         for (;;)
@@ -1230,7 +1246,7 @@ struct DetachedRegistry
                 ::std::lock_guard<::std::mutex> lock(mutex_);
                 for (auto& e : executors_)
                     if (e->thread.joinable()) taken.push_back(::std::move(e->thread));
-                if (taken.empty()) { executors_.clear(); return; }
+                if (taken.empty()) return;
             }
             for (auto& t : taken) t.join();
         }
@@ -1296,6 +1312,8 @@ struct DetachedRegistry
                 else ++it;
         }
         for (auto& e : taken) if (e->thread.joinable()) e->thread.join();
+        ::std::lock_guard<::std::mutex> lock(mutex_);
+        for (auto& e : taken) joined_.push_back(::std::move(e));
     }
 
     /*
@@ -1338,13 +1356,13 @@ struct DetachedRegistry
         ::std::lock_guard<::std::mutex> lock(mutex_);
         size_t n = 0;
         for (auto& e : executors_)
-            if (descends(e.get(), root)) { e->local_interrupt = 1; ++n; }
+            if (descends(e.get(), root)) { e->local_interrupt.tell(); ++n; }
         return n;
     }
     void join_members(const DetachedExecutor* root)
     {
         // Every member's own members are members too, so the set taken out is closed under `creator`: nothing
-        // left behind points at an executor freed here.
+        // left on the list points at an executor taken off it here.
         ::std::vector<::std::unique_ptr<DetachedExecutor>> taken;
         {
             ::std::lock_guard<::std::mutex> lock(mutex_);
@@ -1353,6 +1371,8 @@ struct DetachedRegistry
                 else ++it;
         }
         for (auto& e : taken) if (e->thread.joinable()) e->thread.join();
+        ::std::lock_guard<::std::mutex> lock(mutex_);
+        for (auto& e : taken) joined_.push_back(::std::move(e));
     }
 
     /*
@@ -1394,26 +1414,39 @@ struct DetachedRegistry
 
 // ---------------------------------------------------------------------------
 // RunSignalScope — the synchronous counterpart to DetachedExecutor's
-// local_sig, minus the thread and the registry bookkeeping. A `run` scope is
-// gone by the time control returns to the parent line, so there is nothing to
-// list or signal after the fact.
+// local_sig, minus the thread and the registry bookkeeping. A `run` is over by
+// the time control returns to the parent line, so there is nothing to list or
+// signal after the fact.
 //
-// Never copy/move: local_sig holds raw pointers into this object's own
-// atomics, so its address must stay stable for its whole lifetime.
+// ITS FLAGS STAY WHILE ANYTHING READS THEM. What the script made belongs to the
+// caller from here on, and a server among it carries a copy of this context,
+// which points at the flags. So they are an open call's record (ScopeHold), and
+// it goes with the last copy of the context: here when the script left nothing
+// running, with the server otherwise.
+//
+// THE CONTEXT ABOVE IS COPIED ONLY WHEN IT IS A CALL'S. One that is a call's
+// ends with it, so the record keeps a copy, which holds the caller's record in
+// turn. Any other (main's, an executor's, a closure's boundary) outlives all
+// that is under it, and a boundary is parented to by its ADDRESS
+// (DetachedRegistry::create), so a copy must not stand in for it.
 // ---------------------------------------------------------------------------
 struct RunSignalScope
 {
-    SignalFlag    local_interrupt{0};
-    SignalFlag    local_terminate{0};
-    SignalFlag    local_user1{0};
     SignalContext local_sig;
 
     RunSignalScope(const ::std::string& script, SignalContext* parent)
     {
         local_sig.tag       = ETCS::Buffer(("run:" + script).c_str());
-        local_sig.interrupt = &local_interrupt;
-        local_sig.terminate = &local_terminate;
-        local_sig.user1     = &local_user1;
+        local_sig.scope     = ScopeHold(new ScopeRecord);
+        ScopeRecord& record = *local_sig.scope.of;
+        local_sig.interrupt = &record.flag;
+        local_sig.terminate = &record.terminate;
+        local_sig.user1     = &record.user1;
+        if (parent && parent->scope.of)
+        {
+            record.called_with = *parent;
+            parent = &record.called_with;
+        }
         local_sig.setParent(parent);
     }
     RunSignalScope(const RunSignalScope&)            = delete;
@@ -1852,12 +1885,20 @@ inline ExecuteResult execute_command(const Command& cmd,
                 ETCS_LOG("CommandExecutor", c.receiver << "." << c.action
                          << " -> " << c.consumer_receiver << "." << c.consumer_action
                          << (payload.empty() ? "" : " [" + payload + "]"));
-                try { cons->entity->call(r->entity, prod_buf, cons_buf, config, *ctx.sig); }
+                // Found again and held, since another script may have deleted
+                // one of them in the meantime.
+                ETCS::LifetimeHold from = ETCS::hold_bound_entity(r->binding);
+                ETCS::LifetimeHold to   = ETCS::hold_bound_entity(cons->binding);
+                if (!from || !to)
+                    return {ExecuteStatus::Error, "stream: '" + (!from ? c.receiver : c.consumer_receiver)
+                        + "' was deleted before the line could start."};
+                try { ETCS::Entity::call(from, prod_buf, to, cons_buf, config, *ctx.sig); }
                 catch (const ::std::exception& ex)
                 {
                     ETCS::exec_warn(src, ::std::string("stream error: ") + ex.what());
                     return {ExecuteStatus::Error, ex.what()};
                 }
+                ETCS_PASS_CANCEL
                 catch (...)
                 {
                     ETCS::exec_warn(src, "stream crashed (unknown exception).");
@@ -1901,6 +1942,7 @@ inline ExecuteResult execute_command(const Command& cmd,
                                   + "): " + ex.what());
                 return {ExecuteStatus::Error, ex.what()};
             }
+            ETCS_PASS_CANCEL
             catch (...)
             {
                 ETCS::exec_warn(src, "action crashed (unknown exception).");
@@ -1918,25 +1960,7 @@ inline ExecuteResult execute_command(const Command& cmd,
                 return {ExecuteStatus::Error, "detach: binding resolution failed."};
  
             ::std::string script_path = ETCS::resolve_script_path(src.origin, c.script);
-            /*
- * A DETACHED SCRIPT IS A CONTROL THREAD, AND THE REGISTRY IS ITS RECORD.
- *
- * One path, whatever is running us. The executor is the job's identity and its
- * signal authority [local_sig, parented at create to the closure it was
- * detached inside]; `creator` is the edge to the thread that started it, so
- * "which jobs did this script start" is the registry's descendants of it; and
- * the job's own Root, built on its own stack below, is what its entities hang
- * off for as long as it runs.
- *
- * Nothing is asked of the entity an execution is rooted on. A type that runs
- * scripts is a provider's; starting, signalling and joining a control thread
- * are the executor's, here.
- */
-            DetachedExecutor* exec = DetachedRegistry::getInstance().create(c.script, ctx.sig);
-            uint64_t exec_id = exec->id;
-            ETCS_LOG("CommandExecutor", "detach: launching " << script_path
-                     << " [id:" << exec_id << "]");
- 
+
             /*
  * THE LAUNCHER READS THE SCRIPT, not the thread it launches.
  *
@@ -2007,6 +2031,28 @@ inline ExecuteResult execute_command(const Command& cmd,
                             + "\n  Nothing was launched. If this path is served rather "
                               "than local, what arrived is probably not the file."};
             }
+
+            /*
+ * A DETACHED SCRIPT IS A CONTROL THREAD, AND THE REGISTRY IS ITS RECORD.
+ *
+ * One path, whatever is running us. The executor is the job's identity and its
+ * signal authority [local_sig, parented at create to the closure it was
+ * detached inside]; `creator` is the edge to the thread that started it, so
+ * "which jobs did this script start" is the registry's descendants of it; and
+ * the job's own Root, built on its own stack below, is what its entities hang
+ * off for as long as it runs.
+ *
+ * Nothing is asked of the entity an execution is rooted on. A type that runs
+ * scripts is a provider's; starting, signalling and joining a control thread
+ * are the executor's, here.
+ *
+ * Made only now, with the script read and parsed: a row stands for a thread, and
+ * whoever waits for every row to finish waits on this one.
+ */
+            DetachedExecutor* exec = DetachedRegistry::getInstance().create(c.script, ctx.sig);
+            uint64_t exec_id = exec->id;
+            ETCS_LOG("CommandExecutor", "detach: launching " << script_path
+                     << " [id:" << exec_id << "]");
 
             // Deliberately NOT capturing ctx.root_entity for the child.
             // Handing the parent's Root straight to the child would mean
@@ -2101,9 +2147,9 @@ inline ExecuteResult execute_command(const Command& cmd,
                 return {ExecuteStatus::Error, "run: file not found."};
             }
  
-            // Own local sig and own local Root, both scoped to exactly this
-            // run's lifetime -- same reasoning as detach's, in sequential
-            // form. A nested run wanting a DIFFERENT module than the parent's
+            // Own local sig, and own local Root scoped to exactly this run's
+            // lifetime -- same reasoning as detach's, in sequential form. A
+            // nested run wanting a DIFFERENT module than the parent's
             // root already has bound would otherwise be silently dropped by
             // attachModule's already-bound guard.
             RunSignalScope run_scope(c.script, ctx.sig);
@@ -2722,7 +2768,7 @@ inline void wait_for_environment_drain(SignalContext& sig)
 // would make a root script block on its own detached children
 // before ever returning, defeating the entire point of `detach`.
 //
-// Writes g_sig_term directly rather than through any one ctx.sig --
+// Raises g_sig_term directly rather than through any one ctx.sig --
 // RootSignalContext()'s terminate slot is wired to this exact global, so
 // every SignalContext whose parent chain traces back to the root observes it,
 // the same path Ctrl+C already uses.
@@ -2735,10 +2781,89 @@ inline void wait_for_environment_drain(SignalContext& sig)
 // depends on.
 inline void shutdown_detached_executors()
 {
-    g_sig_term = 1;
+    g_sig_term.tell();   // after a kill it is up already, and this is no second one
     DetachedRegistry::getInstance().join_all();
     GlobalNames::getInstance().clear();
 }
+
+#ifdef ETCS_LOADER
+// Every entity from `e` down with a body on it, the lowest first: what a child
+// starts on its parent is there before the child's own body closes.
+inline void collect_running(const ETCS::Entity& e, ::std::vector<ETCS::RID>& out)
+{
+    ::std::vector<::std::pair<ETCS::Buffer, ETCS::RID>> children;
+    e.getTypedChildren(children);
+    for (const auto& [tag, rid] : children)
+    {
+        const LifetimeHold child = e.holdTypedChild(tag, rid);
+        if (child) collect_running(*child.get(), out);
+    }
+    if (e.anyScopeLeaving()) out.push_back(e.getRID());
+}
+
+/*
+ * await_scopes_closed -- returns once no body runs under the root any more.
+ *
+ * The exit raises the root's signal (shutdown_detached_executors) and then
+ * waits here, before main returns: a body that hears the signal still needs
+ * the pool it runs on, the ordering thread, the module's lists its scope finds
+ * its entity in and the context main holds, and static destruction takes all
+ * of them down.
+ *
+ * It ends nothing itself. Each wait is on the entity's own scopes and is woken
+ * by the last one closing (Entity::awaitScopesDrained). A body that ignores the
+ * signal keeps this waiting, which is the watchdog's to answer.
+ *
+ * Unloads in flight are settled first, so which modules are here does not
+ * change while this reads it.
+ */
+inline void await_scopes_closed()
+{
+    for (;;)
+    {
+        PendingUnloadRegistry::getInstance().settle();
+        ::std::vector<ETCS::RID> running;
+        auto& stream = ETCS::EventNode::getInstance().stream;
+        for (const auto& [name, anchor] : stream.module_registry)
+        {
+            auto arena = stream.module_arena_registry.find(name);
+            if (!anchor || arena == stream.module_arena_registry.end() || !arena->second) continue;
+            ::std::vector<ETCS::RID> standing;
+            arena->second->findNextCandidateScope([&](ETCS::Entity* e) {
+                standing.push_back(e->getRID());
+                return false;   // every one of them
+            });
+            for (const ETCS::RID rid : standing)
+                if (const LifetimeHold e = etcs_hold_rid_anywhere(&ETCS::getLoader(), rid)) collect_running(*e.get(), running);
+        }
+        if (running.empty()) return;
+        for (const ETCS::RID rid : running)
+            if (const LifetimeHold e = etcs_hold_rid_anywhere(&ETCS::getLoader(), rid)) e.get()->awaitScopesDrained();
+    }
+}
+
+/*
+ * stay_while_running -- the root stands for as long as something started under
+ * it runs: a detached script, or a body on any entity, such as the accept of a
+ * server a script started and left.
+ *
+ * It ends when the last of them closes. A signal ends it the same way, because
+ * the signal is what closes them, so there is nothing to watch for beside
+ * that. With nothing running it returns at once.
+ *
+ * Asked again after a wait, since a body may have detached a script before it
+ * closed.
+ */
+inline void stay_while_running(SignalContext& sig)
+{
+    do
+    {
+        wait_for_environment_drain(sig);
+        await_scopes_closed();
+    }
+    while (!sig.isInterrupted() && !sig.isTerminated() && !DetachedRegistry::getInstance().all_finished());
+}
+#endif  // ETCS_LOADER
  
 } // namespace ETCS
  
@@ -3033,7 +3158,7 @@ inline thread_local bool repl_owns_console = false;
 // beside repl_owns_console and for the same reason: `attach` borrows the
 // process's line editor, so it is answerable only by the shell that holds it,
 // and a socket session holds none.
-inline thread_local ETCS::Entity* repl_console_shell = nullptr;
+inline thread_local ETCS::RID repl_console_shell = 0;
 
 namespace ETCS {
 
@@ -3241,8 +3366,10 @@ extern "C" void etcs_web_shell_write(const char* text);
 
 inline ReplLineSource repl_shell_line_source(ETCS::Entity* shell, ETCS::SignalContext& sig)
 {
-    return [shell, &sig](const ::std::string& prompt, ::std::string& out) -> bool
+    // A line can delete the shell, so each read asks for it by RID.
+    return [rid = shell ? shell->getRID() : ETCS::RID{0}, &sig](const ::std::string& prompt, ::std::string& out) -> bool
     {
+        ETCS::Entity* shell = ETCS::resolve_entity_anywhere(rid);
         if (!shell) return false;
         if (sig.isInterrupted() || sig.isTerminated()) return false;
 
@@ -3639,7 +3766,7 @@ inline void repl_shell_action_loop(ETCS::Entity* e, ETCS::Root& nav_root,
     {
         ETCS::Buffer key;
         key.writeString((mod_name + ":" + tag_name).c_str());
-        ETCS::RIDListHandle* h =
+        const ETCS::FoundList h =
             ETCS::etcs_ridmap_row(&ETCS::EventNode::getInstance(), key, target_rid);
         return h ? h->invoke_get(target_rid) : nullptr;
     };
@@ -3650,7 +3777,7 @@ inline void repl_shell_action_loop(ETCS::Entity* e, ETCS::Root& nav_root,
     {
         ETCS::Buffer key;
         key.writeString((m + ":" + t).c_str());
-        ETCS::RIDListHandle* h =
+        const ETCS::FoundList h =
             ETCS::etcs_ridmap_row(&ETCS::EventNode::getInstance(), key, rid);
         return h ? h->invoke_get(rid) : nullptr;
     };
@@ -3985,15 +4112,14 @@ inline void repl_shell_instance_loop(const ::std::string& mod_name, const ::std:
     {
         if (sig.isInterrupted() || sig.isTerminated()) break;
 
-        const ETCS::RIDListHandle* handle = ETCS::get_handle(mod_name, tag_name);
-        if (!handle)
+        ::std::vector<ETCS::RID> live_rids;
+        if (const ETCS::FoundList handle = ETCS::get_handle(mod_name, tag_name))
+            handle->invoke_collect_rids(live_rids);
+        else
         {
             ETCS_SHELL("Navigator", COLOR_WARN << " Tag is invalid!" << COLOR_RESET);
             return;
         }
-
-        ::std::vector<ETCS::RID> live_rids;
-        handle->invoke_collect_rids(live_rids);
 
         ETCS_SHELL("Navigator", "\n--- Live instances of " << COLOR_LIB << tag_name
             << COLOR_RESET << " in " << COLOR_DIR << mod_name << COLOR_RESET
@@ -4125,7 +4251,7 @@ inline void repl_shell_instance_loop(const ::std::string& mod_name, const ::std:
                 size_t idx = ::std::stoul(i_in);
                 if (idx < live_rids.size())
                 {
-                    ETCS::Entity* e = handle->invoke_get(live_rids[idx]);
+                    ETCS::Entity* e = ETCS::get_entity_by_rid(mod_name, tag_name, live_rids[idx], src);
                     if (e)
                     {
                         repl_shell_action_loop(e, nav_root, sig, in);
@@ -4162,9 +4288,11 @@ inline void repl_shell_tag_loop(const ::std::string& mod_name, ETCS::Root& nav_r
              * Keys are the bare contract tag ("Shell") everywhere; which
              * PROVIDER published it is the mirror row, not the key.
              */
-            const ETCS::RIDListHandle* handle =
-                ETCS::get_handle(mod_name, tags[i].toString());
-            size_t live_count = handle ? handle->invoke_count() : 0;
+            const size_t live_count = [&]() -> size_t
+            {
+                const ETCS::FoundList handle = ETCS::get_handle(mod_name, tags[i].toString());
+                return handle ? handle->invoke_count() : 0;
+            }();
             ETCS_SHELL("Navigator", COLOR_LIB << "  [" << i << "] " << tags[i].toString()
                 << COLOR_RESET << "  (" << COLOR_RID << live_count << " live" << COLOR_RESET << ")");
         }
@@ -4378,14 +4506,14 @@ inline void repl_shell_loop_with(ETCS::SignalContext& sig, ReplLineSource& in)
                            << COLOR_RESET << "\n";
                 continue;
             }
-            if (!repl_owns_console || !repl_console_shell)
+            ETCS::Entity* shell = repl_owns_console ? ETCS::resolve_entity_anywhere(repl_console_shell) : nullptr;
+            if (!shell)
             {
                 repl_err() << COLOR_WARN << "attach: no terminal on this session."
                            << COLOR_RESET << "\n";
                 continue;
             }
-            repl_console_shell->call("Shell.Attach",
-                                     apath.substr(as, ae - as + 1).c_str(), sig);
+            shell->call("Shell.Attach", apath.substr(as, ae - as + 1).c_str(), sig);
             // Clear so a Ctrl+C aimed at the remote session doesn't also exit
             // this shell -- same reason the script path clears it.
             g_sig_int.store(0, ::std::memory_order_release);
@@ -4673,6 +4801,35 @@ inline void shell_startup()
 }
 
 /*
+ * unload_modules -- lets go of every module still mapped, last attached first,
+ * so a module goes after everything attached on top of it.
+ *
+ * Called by main once its last Root is gone (join_all has closed the recheck
+ * barrier by then, so those Roots start no unload of their own). It has to be
+ * inside main: a library a module opened, a GPU driver say, registers its exit
+ * handler while the process runs, so at exit it is torn down before the
+ * loader's statics, and its own threads and devices with it still in use.
+ */
+inline void unload_modules()
+{
+    auto& stream = ETCS::EventNode::getInstance().stream;
+    ::std::vector<ETCS::Module*> mods;
+    for (auto& [name, mod] : stream.module_registry)
+        if (mod && mod->hasLibrary()) mods.push_back(mod);
+    ::std::sort(mods.begin(), mods.end(), [](const ETCS::Module* a, const ETCS::Module* b)
+        { return a->attached_at > b->attached_at; });
+    for (ETCS::Module* mod : mods)
+    {
+        const ::std::string name = mod->name;
+        stream.module_registry.erase(name);
+        ETCS::module_log_nodes().erase(name);
+        stream.module_arena_registry.erase(name);
+        stream.type_catalog_registry.erase(name);
+        mod->unmapLibrary(&ETCS::EventNode::getInstance());
+    }
+}
+
+/*
  * WHAT -DETCS_REPL_SHELL MEANS.
  *
  * A LOADER flag and nothing else: "this binary should give the operator a
@@ -4688,7 +4845,7 @@ inline void shell_startup()
  * control_socket, when non-empty, replaces the drain wait with a control
  * listener -- the headless build's substitute for stdin.
  *
- * Either branch runs shutdown_detached_executors() and
+ * Either branch runs shutdown_detached_executors(), await_scopes_closed() and
  * PendingUnloadRegistry::join_all() exactly once before returning. Without the
  * join, main() returning lets process exit race a module's still-in-flight
  * RequestUnload recheck, and its dlclose, against that module's own running
@@ -4744,14 +4901,15 @@ inline int drive_main_loop_then_exit(ETCS::SignalContext& ctx, int code,
                 ETCS::Buffer none;
                 shell->call(ETCS::Buffer("Shell.OpenConsole"), none, ctx);
                 repl_owns_console  = true;
-                repl_console_shell = shell;
+                repl_console_shell = shell->getRID();
 
                 ReplLineSource in = repl_shell_line_source(shell, ctx);
                 repl_shell_loop_with(ctx, in);
 
-                repl_console_shell = nullptr;
+                shell = ETCS::resolve_entity_anywhere(repl_console_shell);
+                repl_console_shell = 0;
                 repl_owns_console  = false;
-                shell->call(ETCS::Buffer("Shell.CloseConsole"), none, ctx);
+                if (shell) shell->call(ETCS::Buffer("Shell.CloseConsole"), none, ctx);
                 ETCS_LOG("ETCS", "[trace] web repl thread: left the loop");
               }
               catch (const ::std::exception& ex)
@@ -4800,7 +4958,7 @@ inline int drive_main_loop_then_exit(ETCS::SignalContext& ctx, int code,
         shell->call(ETCS::Buffer("Shell.OpenConsole"), none, ctx);
         ETCS_LOG("ETCS", "[trace] after Shell.OpenConsole");
         repl_owns_console = true;
-        repl_console_shell = shell;
+        repl_console_shell = shell->getRID();
 
         ETCS_LOG("ETCS", "[trace] before repl_shell_line_source");
         ReplLineSource in = repl_shell_line_source(shell, ctx);
@@ -4808,9 +4966,10 @@ inline int drive_main_loop_then_exit(ETCS::SignalContext& ctx, int code,
         repl_shell_loop_with(ctx, in);
         ETCS_LOG("ETCS", "[trace] after repl_shell_loop_with");
 
-        repl_console_shell = nullptr;
+        shell = ETCS::resolve_entity_anywhere(repl_console_shell);
+        repl_console_shell = 0;
         repl_owns_console = false;
-        shell->call(ETCS::Buffer("Shell.CloseConsole"), none, ctx);
+        if (shell) shell->call(ETCS::Buffer("Shell.CloseConsole"), none, ctx);
     }
     else
     {
@@ -4819,7 +4978,7 @@ inline int drive_main_loop_then_exit(ETCS::SignalContext& ctx, int code,
                       "be spawned (ShellProvider" << DL_EXTENSION
                    << " next to the binary?). Draining instead of prompting."
                    << COLOR_RESET << "\n";
-        ETCS::wait_for_environment_drain(ctx);
+        ETCS::stay_while_running(ctx);
     }
 #else
     // Held, not driven: nobody is typing, but the runtime still has its
@@ -4829,13 +4988,14 @@ inline int drive_main_loop_then_exit(ETCS::SignalContext& ctx, int code,
     if (!control_socket.empty())
         ETCS::run_control_listener(control_socket, ctx);
     else
-        ETCS::wait_for_environment_drain(ctx);
+        ETCS::stay_while_running(ctx);
   #else
     (void)control_socket;
-    ETCS::wait_for_environment_drain(ctx);
+    ETCS::stay_while_running(ctx);
   #endif
 #endif
     ETCS::shutdown_detached_executors();
+    ETCS::await_scopes_closed();
     ETCS::PendingUnloadRegistry::getInstance().join_all();
     return code;
 }

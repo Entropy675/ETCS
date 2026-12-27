@@ -152,54 +152,19 @@ inline size_t etcs_flush_deferred_rid_registrars()
 #define MAX_MIRROR_TRANSPORT_SIZE       4096
 /*
  * HEADERS AND ANYTHING SIZED LIKE A HEADER. 64 KiB, which is what a request
- * line plus headers plus a parser accumulator actually needs.
+ * line plus headers plus a parser accumulator actually needs. It sizes each
+ * buffer a pooled connection holds (receive, send, the TLS ciphertext in and
+ * out, the parser's accumulator) and ETCS::NBuffer, so every connection and
+ * every entity holding one pays for it.
  *
- * ONE CONSTANT AT 2 MiB WOULD BE DOING FOUR JOBS. A .wasm asset is sent in
- * ONE shot, so the send buffer has to hold the whole binary -- but this macro
- * also sizes the RECEIVE buffer, both TLS ciphertext staging buffers, the HTTP
- * parser's accumulator, and ETCS::NBuffer, per pooled connection and per
- * entity that holds one.
- *
- * A CONSTANT IS THE WRONG SHAPE FOR ANY OF IT, which is why the split below is
- * a stopgap and says so. Two things replace it, and neither is a tuned number:
- *
- *   CHUNKING on the send path. A body sent across several sends needs a buffer
- *   sized by the transfer unit, not by the largest asset it will ever carry.
- *
- *   ELASTIC per-connection buffers, grown and shrunk on the same discipline
- *   ConnectionManager already applies to the connections themselves -- expand
- *   under load, rebalance back down when it passes.
- *
- *   AND THE ARENA MAKES THAT CHEAP RATHER THAN MERELY TIDY, which is the part
- *   worth being precise about: the root arena is GROW-ONLY, so shrinking gives
- *   nothing back to the OS. What it does is return a page to its SIZE CLASS,
- *   and same-sized requests reuse it. So the cost of a 2 MiB buffer is not the
- *   buffer, it is the 2 MiB size class existing at all -- and with elastic
- *   sizing that class only gets pages when something genuinely serves a 2 MiB
- *   asset, after which those same pages carry the next one. A fixed constant
- *   instead charges the high-water mark to every connection on the first
- *   accept, whether anything ever asks for an asset or not.
- *
- * With both, these two constants become a ceiling nobody reaches rather than an
- * allocation everybody pays. Until then the send path keeps its own constant so
- * the cost stays where the need was instead of being charged to every
- * connection and every page.
+ * It does not bound a response. A page keeps its own bytes, and a send reads
+ * whatever does not fit behind the headers from there.
  */
 #define ETCS_NETWORK_MAX_HEADER_SIZE    8*8192
 /*
- * WHAT ONE SEND CALL MUST BE ABLE TO HOLD -- a whole response, headers and body
- * together, because there is no chunked path yet.
- *
- * 8 MiB, AS ITS OWN NUMBER rather than as a multiple of the header size,
- * because a multiple ties the two together and makes raising one raise the
- * other.
- *
- * NOT 2 MiB, the "tidier" number: a 3 MiB etcs.wasm fits here and would not
- * fit a 2 MiB buffer, so the smaller number would be a refusal to serve it.
- *
- * A CEILING, not a target, once the send buffer can chunk and resize -- at
- * which point this stops being an allocation and becomes the refusal threshold
- * it already reads like.
+ * THE LARGEST FILE THAT IS SERVED. A refusal threshold and nothing else: no
+ * buffer has this size. Its own number rather than a multiple of the header
+ * size, so that raising one does not raise the other.
  */
 #define ETCS_NETWORK_MAX_ASSET_SIZE     (8*1024*1024)
 #define ETCS_SLOT_SIZE                  64
@@ -814,9 +779,9 @@ public: \
         stream.bindContext(ctx); \
         if (!stream.unpack(data, handler)) \
         { \
-            ETCS_LOG(#Type, "::" #Name " -- unpack() failed graceful capability " \
-                     "negotiation (a required wrap-chain stage could not be " \
-                     "bootstrapped on this side); refusing to dispatch."); \
+            /* The reader is told: a stream nobody writes to has ended. */ \
+            ETCS_LOG(#Type, "::" #Name " -- the stream's wrappers were refused; not dispatched."); \
+            stream.closeWrite(); \
             return; \
         } \
         ETCS::Buffer config = stream.getConfig(); \
@@ -840,10 +805,14 @@ public: \
         try { \
         self->getThreadPool().enqueue(ETCS::Priority::Medium, ctx, [self, stream = ::std::move(stream), config, _pair_mod, _live_token, _auto_scope = ::std::move(_auto_scope)]() mutable { \
             ETCS::ProducerLiveGuard _auto_live(_live_token); \
+            /* Below the guard, so the scope closes before the count drops: \
+             * the frame that waits for this body also waits for its scope. \
+             * As a capture it would close after both. */ \
+            ETCS::ScopeTag _body_scope(::std::move(_auto_scope)); \
             ETCS::PairScope _pair_scope(_pair_mod); \
             ETCS_CAUSAL_SCOPE(Type, Name); \
             ETCS::StreamWriteGuard _auto_close(stream); \
-            _implProduce_##Type##_##Name(*self, stream, config, _auto_scope.ctx()); \
+            _implProduce_##Type##_##Name(*self, stream, config, _body_scope.ctx()); \
         }); \
         } catch (...) { \
             /* enqueue throws once the pool is stopping. The body will never \

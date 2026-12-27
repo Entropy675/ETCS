@@ -1,5 +1,6 @@
 #ifndef MIRRORBUFFER_H__
 #define MIRRORBUFFER_H__
+#include <algorithm>
 #include <fcntl.h>
 #ifdef _WIN32
 #  include <io.h>
@@ -24,6 +25,13 @@
 #include "SignalContext.h"
 #include "InterfaceWire.h"
 #include "SharedPage.h"
+
+// fdio::wait with no timeout, which a raise of `ctx` ends as well: an op of the
+// pool's, so it is defined there (ThreadPool.h).
+namespace ETCS { inline int etcs_wait_fd(int fd, short events, const SignalContext& ctx); }
+
+// WaitWord, which a raise of `ctx` ends as well (ThreadPool.h).
+namespace ETCS { inline void etcs_wait_word(CrossingWord& w, uint32_t seen, const SignalContext& ctx); }
 
 /*
  * THE DESCRIPTOR CALLS THIS FILE MAKES, in one place, because they are not the
@@ -177,7 +185,7 @@ namespace ETCS
 // undefined; an invalid (Strategy, PageType) combination is a linker error,
 // not a runtime assertion.
 // ---------------------------------------------------------------------------
-struct StrategyLMAX   {};   // in-process ring     — MBuffer* in LBuffer slot, frame in the scratch pool
+struct StrategyLMAX   {};   // in-process ring     — frame pointer in LBuffer slot, frame in the scratch pool
 struct StrategyPipe   {};   // same-machine OOP    — SharedPage staging buffer + fd pair
 struct StrategySocket {};   // the other half is in another runtime — SharedPage staging + one connected fd (makeRemoteHalf)
 // ---------------------------------------------------------------------------
@@ -278,8 +286,8 @@ struct WrapStageIdentity
 //
 // LMAX path (in-process):
 //   writeRaw(Buffer&) — copies the frame into the ring-indexed scratch pool
-//                       and writes its MBuffer* into a ring LBuffer slot.
-//   readRaw(Buffer&)  — reads the MBuffer* from the ring slot and copies out
+//                       and writes its address into a ring LBuffer slot.
+//   readRaw(Buffer&)  — reads the address from the ring slot and copies out
 //                       before marking the slot consumed.
 //
 // Pipe / Socket path (cross-process / networked):
@@ -288,7 +296,8 @@ struct WrapStageIdentity
 //
 // closeWrite() — signals EOF to the consumer on all three strategies.
 //
-// MirrorBuffer never allocates. teardownPair is the symmetric release point.
+// MirrorBuffer never allocates. The page is its opener's, and teardownPair is the
+// symmetric release point: it gives a ring back to the arena it came from.
 //
 // ---------------------------------------------------------------------------
 // SIGNAL AUTHORITY NOTE (applies to every blocking loop in this file)
@@ -334,18 +343,18 @@ struct WrapStageIdentity
 //   Buffer can't be that frame -- the produce body runs on a pool thread
 //   and may reuse it at once -- and a wrapper may grow the payload past
 //   Buffer::bufsize anyway. wrap_scratch_pool_ solves
-//   this WITHOUT any new synchronization: this MirrorBuffer is the sole
-//   producer for its pair (SPSC, same as the ring itself), so a local
-//   monotonic counter (wrap_scratch_next_seq_) that advances exactly
-//   once per successful ring write stays in lockstep with the ring's own
-//   internal sequence_ counter. Indexing the scratch pool by that same
-//   counter, masked the identical way the ring indexes its own slots
-//   (& (slot_count_-1)), makes reusing a pool slot exactly as safe as
-//   the ring reusing its OWN internal LBuffer slot at that index — both
-//   are gated by the same "consumer must have markConsumed() the
-//   previous occupant" backpressure write() already enforces. No
-//   EventStream/custom-event ordering needed: the ring's existing
-//   guarantee already covers it.
+//   this WITHOUT any new synchronization: the pool has one frame per ring
+//   slot, and a write claims its sequence from the ring before it copies
+//   (LMAXSequentialSharedPage::claim). The claim is what makes the pool
+//   slot at that sequence this writer's, and it is given only once the
+//   consumer has copied the slot's last frame out.
+//
+//   Several producer halves, one consumer: each half is packed once by the
+//   call, claims its own slots, and the stream ends when the last of them
+//   closes. Their frames interleave whole, each half's own in its order.
+//   A stage on such a pair has to judge one frame at a time: the halves run
+//   it from their own threads, and the consumer's one copy of it sees the
+//   frames in ring order, not in the order any half wrapped them.
 // ---------------------------------------------------------------------------
 // IWireWrapper and WireScope live in core/InterfaceWire.h, with every
 // other slot the runtime calls an ontology family through. They are the same
@@ -428,20 +437,28 @@ private:
     size_t            wrap_manifest_len_              = 0;
     Entity*           ephemeral_entities_[MAX_WRAP_STAGES] = {};
     size_t            ephemeral_count_                = 0;
-    // LMAX only. Allocated once, from owner->getArena(), by
-    // buildWrapManifest — see its own comment for why allocation has to
-    // happen there (out-of-line, where Entity is complete) rather than
-    // inline in makePair's own specialization. Sized to lmax_page_'s own
-    // slot_count_ at allocation time, for every LMAX pair (makePair
-    // refuses an LMAX pair with no owner, so there is always an arena);
+    // LMAX only: the ring's own frames, one for each slot, which
+    // buildWrapManifest asks it for once the walk has said how wide they are.
     // nullptr on Pipe/Socket, which never touch it.
     //
-    // wrap_scratch_next_seq_ is PRODUCER-SIDE-ONLY bookkeeping — see the
-    // class-level wire-protocol comment above for why this stays in
-    // lockstep with the ring's own internal sequence_ with no separate
-    // synchronization needed.
-    MBuffer* wrap_scratch_pool_     = nullptr;
-    uint64_t wrap_scratch_next_seq_ = 0;
+    // UNTYPED, because a pair's frames are one of two sizes: MBuffer when a
+    // stage may grow the payload, Buffer when none will. wideFrames() says
+    // which, from the manifest, which both halves carry -- so the two ends
+    // of the pointer in the ring cannot disagree about what it points at.
+    //
+    // Which frame is whose is the ring's to say: a write uses the one at the
+    // sequence it claimed (emitWrapped).
+    void* wrap_scratch_pool_ = nullptr;
+    bool wideFrames() const { return wrap_manifest_len_ > 0; }
+    // Copies one frame, which fits, into pool slot `idx`.
+    template<typename Frame, size_t N>
+    const void* stageFrame(size_t idx, const TBuffer<N>& from)
+    {
+        Frame& scratch = static_cast<Frame*>(wrap_scratch_pool_)[idx];
+        scratch.reset();
+        scratch.writeRaw(from.buf, from.written);
+        return &scratch;
+    }
     // TAG SCOPE. The connected types' closures, from streamPairMask<P,C>
     // (Entity.h) -- the only place both types are known. Empty from the untyped
     // overload. The trampolines hand it to the ScopeTag, so the call's
@@ -459,9 +476,10 @@ private:
     // up from inside carries both modules -- which is what stops an unload of
     // the far side commuting past a call still using it.
     ETCS::TagMask pair_module_mask_;
-    // Set by resolveWrapChain's unwrap branch if any stage's LoadEvent
+    // Set by resolveWrapChain: on the unwrap side if any stage's LoadEvent
     // bootstrap fails (missing module/type — the far side lacks the
-    // capability the manifest asked for). unpack() surfaces this as its
+    // capability the manifest asked for), on the wrap side if the producer's
+    // stages are not the manifest's. unpack() surfaces this as its
     // own bool return, which the DEFINE_STREAM_FUNC_PRODUCE/_CONSUME
     // trampolines (ETCS_API.h) check and bail on BEFORE ever invoking the
     // developer's own _implProduce_/_implConsume_ body.
@@ -484,11 +502,9 @@ private:
      * when it is an emscripten socket (recv answers EAGAIN until data
      * arrives), so there it would be a spin for the life of the connection.
      *
-     * NO TIMEOUT. The wait blocks in the kernel until the fd is ready; a
-     * signal ends it the way it ends every blocked call in the runtime: the
-     * handlers are installed without SA_RESTART (WIRE_ROOT_SIGNAL_CONTEXT),
-     * so poll returns EINTR, the flag walk below sees the raise, and a raise
-     * that reached no thread's syscall is the watchdog's (ThreadPool.h).
+     * NO TIMEOUT. The wait blocks in the kernel until the fd is ready or its
+     * own context is raised, whoever raised it: a Delete, a kill or a signal
+     * from outside (ThreadPool::wait_fd). The flag walk below then sees it.
      * HUP and ERR count as ready; the read or write that follows reports them.
      *
      * Windows is the exception: an anonymous pipe there has no readiness to
@@ -504,17 +520,18 @@ private:
     {
         while (true)
         {
-            if (ctx.isInterrupted() || ctx.isTerminated()) return 0;
+            // A look, and no wait: a frame sent before the raise is still read.
+            if (ctx.isInterrupted() || ctx.isTerminated())
+                return static_cast<short>(::std::max(fdio::wait(fd, events, 0), 0));
 #ifdef _WIN32
             const int r = fdio::wait(fd, events, 1);
 #else
-            const int r = fdio::wait(fd, events, -1);
+            const int r = etcs_wait_fd(fd, events, ctx);
 #endif
             if (r > 0) return static_cast<short>(r);
             if (r < 0 && errno != EINTR) return 0;
         }
     }
-    static void setBlocking(int fd)    { fdio::blocking(fd, true); }
     static void setNonBlocking(int fd) { fdio::blocking(fd, false); }
     // This strategy's own WireScope bit — the mask a stage's Scope()
     // result gets tested against at resolution time. No Entity/ontology
@@ -534,21 +551,24 @@ private:
     {
         return (static_cast<uint8_t>(stageScope) & static_cast<uint8_t>(active)) != 0;
     }
-    // Spin until the next LMAX frame is published, EOF is reached, or a
-    // signal fires.
+    // Asleep until the next LMAX frame is published, EOF is reached, or a
+    // signal is raised, whoever raised it: after a few looks this sleeps on the
+    // ring's bell, and a raise rings it (ThreadPool::wait_word).
     //
     // The tombstone check is the LMAX equivalent of Pipe's read()==0 --
     // closeWrite() tombstones the ring, and without testing it here a
     // consumer whose producer has closed spins forever: on an LMAX pair the
     // Pipe EOF path is not involved.
     //
-    // Checked AFTER acquireRead, not before: a frame published
-    // immediately prior to closeWrite() must still be delivered rather
-    // than dropped, so the drain has to win the race against the
-    // tombstone. This ordering requires that
+    // The tombstone only says no more will come, so the ring is asked once
+    // more after it is seen: a frame can be published, and the ring closed
+    // behind it, between an acquireRead that found nothing and this load.
+    // The close is a release after the last publish, so that second answer
+    // is final. This ordering requires that
     // LMAXSequentialSharedPage::acquireRead NOT assert on tombstoned --
     // reading already-published frames after close is legitimate. (write()
-    // after close is refused there: it returns UINT64_MAX.)
+    // after close is refused there: it returns UINT64_MAX.) A raise is asked the
+    // same way, so a frame sent before it is read.
     const LBuffer* lmaxAcquireBlocking(const SignalContext& ctx)
     {
         int retries = 0;
@@ -556,10 +576,12 @@ private:
         {
             const LBuffer* buf = lmax_page_->acquireRead(next_read_seq_);
             if (buf) return buf;
-            if (lmax_page_->tombstoned.load(::std::memory_order_acquire))
-                return nullptr; // EOF -- producer closed and nothing left to drain
-            if (ctx.isInterrupted() || ctx.isTerminated()) return nullptr;
-            LMAXSequentialSharedPage::progressiveYield(retries);
+            if (lmax_page_->tombstoned.load(::std::memory_order_acquire) || ctx.isInterrupted() || ctx.isTerminated())
+                return lmax_page_->acquireRead(next_read_seq_); // nullptr: closed or told to stop, and drained
+            if (!LookAgain(retries))
+                lmax_page_->frame_bell->sleep(
+                    [this] { return lmax_page_->acquireRead(next_read_seq_) || lmax_page_->tombstoned.load(::std::memory_order_acquire); },
+                    [&ctx](CrossingWord& w, uint32_t seen) { etcs_wait_word(w, seen, ctx); });
         }
     }
 public:
@@ -575,9 +597,8 @@ public:
     // defined outside the class body in namespace scope.
     //
     // owner — the entity whose live addTag'd children get walked for
-    // wrapper stages (buildWrapManifest, below). Defaulted to nullptr: on
-    // Pipe a null owner just means an empty wrap_manifest_ (no wrapping);
-    // an LMAX pair is refused without one (see its specialization).
+    // wrapper stages (buildWrapManifest, below). None means an empty
+    // wrap_manifest_ (no wrapping).
     // Deliberately NOT gated by Strategy — an All-scope wrapper (access
     // control, say) applies even to an LMAX pair, so the walk itself
     // must run regardless of which strategy this particular pair uses;
@@ -657,12 +678,9 @@ public:
     // over to the consumer object directly (no reason to repeat the walk
     // — see makePair's own definition).
     //
-    // LMAX-strategy responsibility, additionally: whenever
-    // active_ == ActiveStrategy::LMAX, wrapped or not, this ALSO allocates wrap_scratch_pool_ — a lmax_page_->slot_count_-sized
-    // array of MBuffer, from owner->getArena() — since that allocation
-    // needs Entity complete (getArena()) exactly like the manifest walk
-    // does, and needs to happen exactly once, at the same call site, for
-    // the identical out-of-line reason.
+    // On an LMAX pair, wrapped or not, it then asks the ring for
+    // wrap_scratch_pool_ (LMAXSequentialSharedPage::makeFrames): MBuffers if the
+    // walk found a stage, Buffers if not (wideFrames).
     //
     // Declared here, DEFINED in DynamicLoader.h — needs Entity complete
     // (getTypedChildren/getTypedChild/hasTag/getInterfacePointer/getArena),
@@ -680,10 +698,8 @@ public:
     //   Wrap side (is_producer_ == true): re-walks handler's OWN typed
     //   children directly (identical logic to buildWrapManifest, just
     //   resolving live IWireWrapper* instead of recording identities) —
-    //   handler is already known, in-process, nothing to bootstrap.
-    //   wrap_manifest_ itself is read from the wire here only for
-    //   symmetry/uniformity; this branch does not actually need it, since
-    //   the direct walk reproduces the identical, deterministic result.
+    //   handler is already known, in-process, nothing to bootstrap. Stages
+    //   that are not the manifest's refuse the stream (unwrap_failed_).
     //
     //   Unwrap side (is_producer_ == false): treats wrap_manifest_ as a
     //   capability manifest and fires one LoadEvent per entry, in order,
@@ -702,7 +718,7 @@ public:
     // writeRaw — public I/O surface, Buffer on all paths.
     //
     // LMAX:        copies the frame into the ring-indexed scratch pool and
-    //              writes its MBuffer* into a ring LBuffer slot.
+    //              writes its address into a ring LBuffer slot.
     //
     // Pipe/Socket: stages Buffer into SharedPage, flushes to fd in chunks.
     //              When wrap_chain_len_ > 0, the plaintext Buffer is first
@@ -753,9 +769,7 @@ public:
                     // runs on a pool thread, so this returns before the
                     // consumer copies out, and the caller is free to reuse
                     // or leave that Buffer.
-                    MBuffer staged;
-                    staged.writeRaw(slot.buf, slot.written);
-                    return emitWrapped(staged);
+                    return emitWrapped(slot);
                 }
                 // Wrap path — see this struct's own wire-protocol comment
                 // for the full reasoning. The caller's own slot can't be
@@ -787,7 +801,7 @@ public:
     // -----------------------------------------------------------------------
     // readRaw — public I/O surface, Buffer on all paths.
     //
-    // LMAX:        reads MBuffer* from ring slot, copies it out, marks consumed.
+    // LMAX:        reads the frame's address from the ring slot, copies it out, marks consumed.
     //              Blocks (spinning) until the frame is published, the ring
     //              is tombstoned (EOF), or a signal fires — see
     //              lmaxAcquireBlocking.
@@ -813,9 +827,20 @@ public:
                 // or not (see writeRaw's mirror-image comment). Copy out
                 // BEFORE markConsumed, so the pool slot is free to be reused
                 // by a later write the instant this call returns.
-                const MBuffer* ptr = nullptr;
-                ::std::memcpy(&ptr, lbuf->buf, sizeof(MBuffer*));
-                MBuffer frame = *ptr;
+                const void* ptr = nullptr;
+                ::std::memcpy(&ptr, lbuf->buf, sizeof(ptr));
+                if (!wideFrames())
+                {
+                    // No stage on this pair, so nothing to unwrap: the pool's
+                    // frame is the caller's Buffer, straight across.
+                    const Buffer& plain = *static_cast<const Buffer*>(ptr);
+                    slot.reset();
+                    slot.writeRaw(plain.buf, plain.written);
+                    lmax_page_->markConsumed(next_read_seq_);
+                    ++next_read_seq_;
+                    return true;
+                }
+                MBuffer frame = *static_cast<const MBuffer*>(ptr);
                 lmax_page_->markConsumed(next_read_seq_);
                 ++next_read_seq_;
                 if (wrap_chain_len_ && !directionAllows(false, "Unwrap")) return false;
@@ -894,8 +919,9 @@ public:
     // -----------------------------------------------------------------------
     // closeWrite — signals EOF to the consumer.
     //
-    // LMAX:   tombstones the ring; the consumer's lmaxAcquireBlocking sees
-    //         it after its next failed acquireRead and returns nullptr.
+    // LMAX:   this half leaves the ring, and the last one to leave tombstones
+    //         it; the consumer's lmaxAcquireBlocking sees that after its next
+    //         failed acquireRead and returns nullptr.
     // Pipe:   closes write_fd_; consumer sees read() == 0.
     // Socket: shuts down send direction without closing the fd.
     //
@@ -936,17 +962,17 @@ public:
         switch (active_)
         {
             case ActiveStrategy::LMAX:
-                if (lmax_page_) { lmax_page_->tombstone(); lmax_page_ = nullptr; }
+                if (lmax_page_) { lmax_page_->closeWriter(); lmax_page_ = nullptr; }
                 break;
             case ActiveStrategy::Pipe:
-                if (write_fd_ != -1) { fdio::close(write_fd_); write_fd_ = -1; }
+                closeFd(write_fd_);
                 break;
             case ActiveStrategy::Socket:
                 // A one-way fd (a link channel's pipe, NetworkProvider/Edge.h)
                 // has no direction to shut down: this half is its only user,
                 // so the end of the stream is closing it.
                 if (write_fd_ != -1 && fdio::shut(write_fd_, true) != 0 && errno == ENOTSOCK)
-                { fdio::close(write_fd_); write_fd_ = -1; }
+                    closeFd(write_fd_);
                 break;
         }
     }
@@ -975,6 +1001,11 @@ public:
     // LMAX:   tombstones the ring; it has no fd to close, and a writer
     //         reads the tombstone as EOF (writeRaw / emitWrapped).
     //
+    // A PRODUCER WITH NOTHING TO WRITE MEETS NONE OF THOSE. So the departure
+    // is on the page too, where isOpen reads it, and it is a crossing: a
+    // produce body asleep in WaitCrossing wakes and asks. Only while a body is
+    // live, so a stream that ended from its own side crosses nothing.
+    //
     // Idempotent, like closeWrite. Leaves write_fd_ alone -- on a Pipe
     // consumer that is the ack channel, not this stream.
     // -----------------------------------------------------------------------
@@ -988,12 +1019,12 @@ public:
                 if (lmax_page_) lmax_page_->tombstone();
                 break;
             case ActiveStrategy::Pipe:
-                if (read_fd_ != -1) { fdio::close(read_fd_); read_fd_ = -1; }
-                break;
             case ActiveStrategy::Socket:
-                if (read_fd_ != -1) { fdio::close(read_fd_); read_fd_ = -1; }
+                closeFd(read_fd_);
+                if (shared_page_) shared_page_->tombstone();
                 break;
         }
+        if (producerBusy()) ETCS::Cross();
     }
     /*
  * Producer-body liveness. See SharedPage::producers_live for what this
@@ -1047,8 +1078,8 @@ public:
         switch (active_)
         {
             case ActiveStrategy::LMAX:
+                // A closed ring still holds what was written before the close.
                 return lmax_page_ != nullptr
-                    && !lmax_page_->tombstoned.load(::std::memory_order_acquire)
                     && lmax_page_->acquireRead(next_read_seq_) != nullptr;
             case ActiveStrategy::Pipe:
             case ActiveStrategy::Socket:
@@ -1068,15 +1099,22 @@ public:
         }
         return false;
     }
+    // False on a producing half once its reader has left (closeRead). A reader
+    // in another runtime is not on this page: its leaving is the next write's
+    // to find. A reading half is open until it has read what was written before
+    // the close: the tombstone is asked first, so the look after it is final.
     bool isOpen() const
     {
         switch (active_)
         {
             case ActiveStrategy::LMAX:
                 return lmax_page_ != nullptr
-                    && !lmax_page_->tombstoned.load(::std::memory_order_acquire);
+                    && (!lmax_page_->tombstoned.load(::std::memory_order_acquire)
+                        || (!is_producer_ && lmax_page_->acquireRead(next_read_seq_) != nullptr));
             case ActiveStrategy::Pipe:
             case ActiveStrategy::Socket:
+                if (is_producer_ && shared_page_
+                    && shared_page_->tombstoned.load(::std::memory_order_acquire)) return false;
                 return read_fd_ != -1 || write_fd_ != -1;
         }
         return false;
@@ -1160,9 +1198,12 @@ public:
         // than token-by-token (e.g. a disk path).
         transport.write(config.c_str());
     }
+    // On LMAX, call it once per producer half, and for all of them before any
+    // is dispatched: each is a writer the ring stays open for (closeWrite).
     void packProducer(MBuffer& transport) const
     {
         const bool is_lmax = (active_ == ActiveStrategy::LMAX);
+        if (is_lmax) lmax_page_->openWriter();
         transport << static_cast<int>(active_) << true; // is_producer = true; see packConsumer
         transport << read_fd_ << write_fd_;
         transport << (is_lmax ? reinterpret_cast<uint64_t>(lmax_page_)
@@ -1245,10 +1286,10 @@ public:
             {
                 assert(r != -1 && w != -1 && "[MirrorBuffer] unpack: invalid fds");
                 active_ = ActiveStrategy::Pipe;
-                // Producer gets non-blocking on both ends — it writes and moves on.
-                // Consumer gets blocking read so it waits for the producer's data.
-                if (is_producer_) { setNonBlocking(read_fd_); setNonBlocking(write_fd_); }
-                else              { setBlocking(read_fd_);    setNonBlocking(write_fd_); }
+                // Non-blocking on every end, a reader's too: what waits is
+                // waitFd, which a raise ends, and never the read itself.
+                setNonBlocking(read_fd_);
+                setNonBlocking(write_fd_);
             }
         }
         resolveWrapChain(handler);
@@ -1294,6 +1335,13 @@ public:
         return false;
     }
 
+    // Closes one of this half's fds, unless another copy of it already has
+    // (SharedPage::take).
+    void closeFd(int& fd)
+    {
+        if (fd != -1 && (!shared_page_ || shared_page_->take(fd))) fdio::close(fd);
+        fd = -1;
+    }
     int    readFd()  const { return read_fd_; }
     int    writeFd() const { return write_fd_; }
     bool   isProducer() const { return is_producer_; }
@@ -1319,7 +1367,6 @@ public:
           wrap_manifest_len_(o.wrap_manifest_len_),
           ephemeral_count_(o.ephemeral_count_),
           wrap_scratch_pool_(o.wrap_scratch_pool_),
-          wrap_scratch_next_seq_(o.wrap_scratch_next_seq_),
           pair_tag_mask_(o.pair_tag_mask_),
           pair_module_mask_(o.pair_module_mask_),
           unwrap_failed_(o.unwrap_failed_), 
@@ -1361,7 +1408,8 @@ public:
 private:
     // -----------------------------------------------------------------------
     // emitWrapped — puts one ALREADY-WRAPPED frame on the wire, whichever wire
-    // this is. The single place that knows how a wrapped frame leaves.
+    // this is. The single place that knows how a wrapped frame leaves. An LMAX
+    // pair with no stage sends its plain Buffer through here too.
     //
     // Both callers go through it: writeRaw, and closeWrite's terminator loop
     // -- the stage Close() tails, which are payload exactly like any other
@@ -1375,7 +1423,8 @@ private:
     // Every other strategy-dependent operation in this file switches on
     // active_. This is that switch, reachable from both callers.
     // -----------------------------------------------------------------------
-    bool emitWrapped(MBuffer& staged)
+    template<size_t N>
+    bool emitWrapped(const TBuffer<N>& staged)
     {
         switch (active_)
         {
@@ -1387,20 +1436,12 @@ private:
                     "buildWrapManifest should have allocated one alongside the ring.");
                 if (!lmax_page_ || !wrap_scratch_pool_) return false;
                 // The frame must outlive this stack frame: the ring carries a
-                // POINTER, and the consumer reads it after this returns. The
-                // scratch pool is ring-sized and indexed by the same sequence,
-                // so a slot is only reused once the ring itself has wrapped
-                // past it -- which write() refuses to do while it is unread.
-                size_t scratch_idx = static_cast<size_t>(wrap_scratch_next_seq_)
-                                    & static_cast<size_t>(lmax_page_->index_mask_);
-                MBuffer& scratch = wrap_scratch_pool_[scratch_idx];
-                scratch = staged;
-                LBuffer ptr_slot;
-                const MBuffer* ptr = &scratch;
-                ::std::memcpy(ptr_slot.buf, &ptr, sizeof(MBuffer*));
-                ptr_slot.written = sizeof(MBuffer*);
+                // POINTER, and the consumer reads it after this returns. So it
+                // goes in the pool, in the slot of the sequence claimed here:
+                // this writer's alone until it is published.
+                uint64_t seq;
                 int retries = 0;
-                while (lmax_page_->write(writer_rid_, ptr_slot) == UINT64_MAX)
+                while ((seq = lmax_page_->claim()) == UINT64_MAX)
                 {
                     // A full ring with its reader gone never drains: the
                     // tombstone is the reader's EOF (closeRead), checked
@@ -1408,9 +1449,19 @@ private:
                     if (lmax_page_->tombstoned.load(::std::memory_order_acquire)
                         || bound_ctx_.isInterrupted() || bound_ctx_.isTerminated())
                         return false;
-                    LMAXSequentialSharedPage::progressiveYield(retries);
+                    if (!LookAgain(retries))
+                        lmax_page_->room_bell.sleep(
+                            [this] { return !lmax_page_->isFull() || lmax_page_->tombstoned.load(::std::memory_order_acquire); },
+                            [this](CrossingWord& w, uint32_t seen) { etcs_wait_word(w, seen, bound_ctx_); });
                 }
-                ++wrap_scratch_next_seq_;
+                const size_t idx = static_cast<size_t>(seq)
+                                 & static_cast<size_t>(lmax_page_->index_mask_);
+                const void* ptr = wideFrames() ? stageFrame<MBuffer>(idx, staged)
+                                               : stageFrame<Buffer>(idx, staged);
+                LBuffer ptr_slot;
+                ::std::memcpy(ptr_slot.buf, &ptr, sizeof(ptr));
+                ptr_slot.written = sizeof(ptr);
+                lmax_page_->publish(seq, writer_rid_, ptr_slot);
                 return true;
             }
             case ActiveStrategy::Pipe:
@@ -1738,10 +1789,9 @@ struct StreamWriteGuard
 // makePair explicit specializations — namespace scope (C++17).
 // ===========================================================================
 // ---- StrategyLMAX -----------------------------------------------------------
-// Ring carries MBuffer* pointers into wrap_scratch_pool_, which is allocated
-// from the owner's arena (buildWrapManifest). So an LMAX pair needs an owner:
-// one built without it has nowhere to stage a frame, and is refused here
-// rather than on its first write.
+// Ring carries frame pointers into wrap_scratch_pool_, which stands beside the
+// ring, in the arena the page came from (buildWrapManifest). `owner` is whose
+// wrappers the frames go through; a pair without one has none.
 template<>
 inline void MirrorBuffer::makePair<StrategyLMAX, LMAXSequentialSharedPage>(
     MirrorBuffer&             producer,
@@ -1752,8 +1802,6 @@ inline void MirrorBuffer::makePair<StrategyLMAX, LMAXSequentialSharedPage>(
     Entity*                   owner)
 {
     assert(page && "[MirrorBuffer] LMAX makePair: null page");
-    assert(owner && "[MirrorBuffer] LMAX makePair: null owner -- the scratch "
-                    "pool comes from the owner's arena");
     producer.active_        = MirrorBuffer::ActiveStrategy::LMAX;
     producer.lmax_page_     = page;
     producer.is_producer_   = true;
@@ -1776,14 +1824,11 @@ inline void MirrorBuffer::makePair<StrategyLMAX, LMAXSequentialSharedPage>(
     // into arena memory shared by both sides of this pair (same relationship
     // as lmax_page_ itself) -- copied here, not re-allocated, so producer
     // and consumer index the identical pool.
-    if (owner)
-    {
-        producer.buildWrapManifest(owner);
-        consumer.wrap_manifest_len_ = producer.wrap_manifest_len_;
-        for (size_t i = 0; i < producer.wrap_manifest_len_; ++i)
-            consumer.wrap_manifest_[i] = producer.wrap_manifest_[i];
-        consumer.wrap_scratch_pool_ = producer.wrap_scratch_pool_;
-    }
+    producer.buildWrapManifest(owner);
+    consumer.wrap_manifest_len_ = producer.wrap_manifest_len_;
+    for (size_t i = 0; i < producer.wrap_manifest_len_; ++i)
+        consumer.wrap_manifest_[i] = producer.wrap_manifest_[i];
+    consumer.wrap_scratch_pool_ = producer.wrap_scratch_pool_;
     if (producer.debug_ || consumer.debug_)
         ETCS_LOG("MirrorBuffer", "LMAX Pair Created."
                  << " writer=" << writer_rid
@@ -1805,6 +1850,7 @@ inline void MirrorBuffer::makePair<StrategyPipe, SharedPage>(
     int fds_data[2], fds_ack[2];
     if (fdio::pipe(fds_data) < 0 || fdio::pipe(fds_ack) < 0)
         throw ::std::runtime_error("[MirrorBuffer] Pipe makePair: pipe() failed");
+    for (const int fd : { fds_data[0], fds_data[1], fds_ack[0], fds_ack[1] }) page->opened(fd);
  
     producer.active_      = MirrorBuffer::ActiveStrategy::Pipe;
     producer.shared_page_ = page;
@@ -1825,7 +1871,7 @@ inline void MirrorBuffer::makePair<StrategyPipe, SharedPage>(
     consumer.edge_to_rid_   = reader_rid;
     consumer.read_fd_     = fds_data[0];
     consumer.write_fd_    = fds_ack[1];
-    MirrorBuffer::setBlocking(consumer.read_fd_);
+    MirrorBuffer::setNonBlocking(consumer.read_fd_);
     MirrorBuffer::setNonBlocking(consumer.write_fd_);
     if (owner)
     {
@@ -1866,11 +1912,17 @@ inline void MirrorBuffer::teardownPair<StrategyLMAX, LMAXSequentialSharedPage>(
         ETCS_LOG("MirrorBuffer", "LMAX teardown."
                  << " slots=" << (page ? page->slot_count_ : 0));
  
-    if (page) page->tombstone();
     producer.lmax_page_     = nullptr;
     consumer.lmax_page_     = nullptr;
     producer.next_read_seq_ = 0;
     consumer.next_read_seq_ = 0;
+    producer.wrap_scratch_pool_ = nullptr;
+    consumer.wrap_scratch_pool_ = nullptr;
+    if (!page) return;
+    // A body that is still in would write into the next stream's ring.
+    page->tombstone();
+    page->awaitProducers();
+    LMAXSequentialSharedPage::release(page);
 }
  
 template<>
@@ -1882,11 +1934,10 @@ inline void MirrorBuffer::teardownPair<StrategyPipe, SharedPage>(
     if (producer.debug_ || consumer.debug_)
         ETCS_LOG("MirrorBuffer", "Pipe teardown.");
  
-    auto closefd = [](int& fd) { if (fd != -1) { fdio::close(fd); fd = -1; } };
-    closefd(producer.read_fd_);
-    closefd(producer.write_fd_);
-    closefd(consumer.read_fd_);
-    closefd(consumer.write_fd_);
+    producer.closeFd(producer.read_fd_);
+    producer.closeFd(producer.write_fd_);
+    consumer.closeFd(consumer.read_fd_);
+    consumer.closeFd(consumer.write_fd_);
  
     if (page) page->tombstone();
     producer.shared_page_ = nullptr;
@@ -1958,6 +2009,7 @@ inline void MirrorBuffer::makeRemoteHalf(
     // -1, so closeWrite/closeRead shut one direction of the one socket.
     half.read_fd_       = produces ? -1 : fd;
     half.write_fd_      = produces ? fd : -1;
+    page->opened(fd);
     setNonBlocking(fd);
     // The wrap manifest is resolved on the PRODUCE side's entity, as makePair
     // does; a serving consumer takes it from the offer instead.
@@ -1973,10 +2025,8 @@ inline void MirrorBuffer::teardownRemoteHalf(MirrorBuffer& half, SharedPage* pag
     // This runtime owns its end of the connection: closing it is what the
     // far half observes (EOF on its reads, EPIPE/reset on its writes), the
     // same connection-drop behaviour a Pipe pair gets from its fds.
-    const int fd = half.remoteFd();
-    if (fd != -1) fdio::close(fd);
-    half.read_fd_  = -1;
-    half.write_fd_ = -1;
+    half.closeFd(half.read_fd_);
+    half.closeFd(half.write_fd_);
     if (page) page->tombstone();
     half.shared_page_ = nullptr;
 }
