@@ -6,7 +6,6 @@
 #include "ArenaAllocator.h"
 #include "MemoryArena.h"
 #include "RIDList.h"
-#include "CoreOwned.h"
 /*
  * EventNode.h - needed for AddTagEvent (addTag<T>, below), EntityUnloadEvent
  * (tagModifyBody, below), and for the EventNode::ridMap access in
@@ -522,28 +521,15 @@ public:
     }
 private:
     /*
- * allocatePage - compile-time dispatched per Strategy.
- *
- * LMAX:        allocates a ring: one consumer, any number of producers.
- *              slot_count = 64 is a reasonable default for stream calls;
- *              adjust per call site if the stream depth is known.
- *
- * Pipe/Socket: allocates a SharedPage staging buffer. SharedPage::allocate
- *              sizes to one arena chunk (2MB on huge-page systems), which
- *              comfortably covers any single Buffer payload.
+ * The ring a stream call opens, from the arena of the entity it is called on:
+ * the consumer, whose return ends the call. The call stands on that entity until
+ * then, and gives the ring back (MirrorBuffer::teardownPair). One reader, any
+ * number of writers.
  */
-    template<typename Strategy, typename Page>
-    Page* allocatePage(uint64_t rid)
+    static constexpr long long STREAM_SLOTS = 64;
+    ETCS::LMAXSequentialSharedPage* openRing()
     {
-        if constexpr (::std::is_same<Strategy, ETCS::StrategyLMAX>::value)
-        {
-            return ETCS::LMAXSequentialSharedPage::allocate(
-                getArena(), rid, /* slot_count */ 64);
-        }
-        else
-        {
-            return ETCS::SharedPage::allocate(getArena(), rid);
-        }
+        return ETCS::LMAXSequentialSharedPage::allocate(getArena(), getRID(), STREAM_SLOTS);
     }
 public:
 
@@ -1877,180 +1863,6 @@ public:
     }
  
  
-#ifdef ETCS_LOADER
-    /*
- * -----------------------------------------------------------------------
- * Untyped stream call - ETCS_LOADER only.
- *
- * The loader's exclusive interface. It is the root of the causal graph -
- * it owns the global sequence, assigns highest-priority events, and
- * dictates runtime causal time. It does not have tag type information at
- * its call sites (the shell executor works in runtime string space), so
- * it always uses StrategyPipe with a SharedPage staging buffer.
- *
- * Modules compiled without ETCS_LOADER cannot reach this overload -
- * the preprocessor removes it entirely, making this a build-time
- * enforcement rather than a runtime check.
- * -----------------------------------------------------------------------
- */
-    void call(const ETCS::Buffer& conjugateAction,
-              const ETCS::Buffer& conjugateActionRcv,
-              const ETCS::Buffer& config,
-              SignalContext        ctx = {})
-    {
-        call(this, conjugateAction, conjugateActionRcv, config, ctx);
-    }
-    /*
- * THE STREAM PAIR WITH ONE HALF IN ANOTHER RUNTIME (StrategySocket).
- *
- * An entity with a remote wire stands for a node in another runtime
- * (setRemoteWire). When one end of a stream pair is such an entity, the half
- * that names it is not this runtime's to run: the wire's RemoteStream opens a
- * connected fd whose far end will run it, and this runtime runs the other
- * half on that fd -- one MirrorBuffer, not a pair (makeRemoteHalf). The
- * produce/consume contract holds on this side exactly as in-process:
- *
- *   far half PRODUCES  -- the near consumer runs inline on this frame and owns
- *                         it; when it returns, the fd closes and the far
- *                         producer's next write fails.
- *   far half CONSUMES  -- the near producer is queued to the pool as on Pipe;
- *                         this frame blocks until the far consumer has
- *                         returned (its runtime closes the fd), then waits out
- *                         the produce body, then tears down.
- *
- * Before any stream frame the far half is OFFERED (MirrorBuffer::offerRemote):
- * "Tag.action", that tag's hash as this runtime has it, and the edge. The far
- * runtime refuses a tag it does not have or hashes differently, and both
- * sides log why -- a mismatch ends the connection, it never streams.
- *
- * Returns false only when neither end has a wire (the pair is local); every
- * other outcome, refusal included, is handled here and returns true.
- * Both ends remote is refused: no half would run here, so this runtime has
- * no frame to own. After the near half returns, RemoteResume asks whether a
- * lost link has healed; if so the pair is opened again on it.
- *
- * The caller stands on both ends (EdgeFrame) until this returns.
- */
-private:
-    bool callRemote(ETCS::Entity*        producer_entity,
-                    const ETCS::Buffer&  conjugateAction,
-                    const ETCS::Buffer&  conjugateActionRcv,
-                    const ETCS::Buffer&  config,
-                    SignalContext        ctx,
-                    const ETCS::TagMask& tag_mask)
-    {
-        const bool far_produces = producer_entity->remoteWire() != nullptr;
-        const bool far_consumes = remoteWire() != nullptr;
-        if (!far_produces && !far_consumes) return false;
-        if (far_produces && far_consumes)
-        {
-            ETCS_LOG("[CALL]", "Stream call refused -- both " << conjugateAction
-                     << " and " << conjugateActionRcv << " are on remote nodes; "
-                     "neither half would run in this runtime.");
-            return true;
-        }
-        ETCS::Entity*       far_proxy = far_produces ? producer_entity : this;
-        ETCS::Entity*       near      = far_produces ? this : producer_entity;
-        const ETCS::Buffer& far_key   = far_produces ? conjugateAction : conjugateActionRcv;
-        const ETCS::Buffer& near_key  = far_produces ? conjugateActionRcv : conjugateAction;
-        auto [far_tag, far_action_b]   = parseConjugateActionKey(far_key);
-        auto [near_tag_b, near_act_b]  = parseConjugateActionKey(near_key);
-        (void)far_action_b;
-        const ETCS::Buffer near_tag    = near_tag_b;   // named locals: captured below (C++17)
-        const ETCS::Buffer near_action = near_act_b;
-        const HASH_TYPE    far_hash    = far_proxy->tagHash(far_tag);
-        if (!far_hash)
-        {
-            ETCS_LOG("[CALL]", "Stream call refused -- " << far_key << " has no loaded bundle "
-                     "here to hash, so its far code cannot be checked against this side's.");
-            return true;
-        }
-        while (true)
-        {
-            int fd = -1;
-            {
-                ::std::shared_lock<::std::shared_mutex> through(far_proxy->remote_mu_);
-                if (ETCS::IWireRemote* wire = far_proxy->remoteWire())
-                    fd = wire->RemoteStream(far_key, config, far_produces, ctx);
-            }
-            if (fd < 0)
-            {
-                ETCS_LOG("[CALL]", "Stream call failed -- the remote wire for " << far_key
-                         << " opened no connection.");
-                return true;
-            }
-            ETCS::SharedPage* page = ETCS::SharedPage::allocate(getArena(), getRID());
-            ETCS::MirrorBuffer half(config, ctx);
-            ETCS::MirrorBuffer::makeRemoteHalf(half, !far_produces, page, fd,
-                producer_entity->getRID(), getRID(), near);
-            half.setPairMasks(tag_mask, ETCS::resolvePairModuleMask(near_tag, near_tag));
-            ::std::string why;
-            if (!half.offerRemote(far_key, far_hash, why))
-            {
-                ETCS_LOG("[CALL]", "Stream call " << conjugateAction << " -> " << conjugateActionRcv
-                         << " ended before streaming: " << why);
-                ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
-                return true;
-            }
-            ETCS::MBuffer transport;
-            if (far_produces)
-            {
-                half.packConsumer(transport);
-                try
-                {
-                    if (ModuleBundle* b = near->safeBundleFor(near_tag, "consumer"))
-                        (*b)(near->getRID(), near->myConjugateKey(), near_action, transport, ctx);
-                }
-                catch (const ::std::exception& e)
-                {
-                    ETCS_LOG("[CALL]", "Consumer failed: " << e.what());
-                    ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
-                    throw;
-                }
-                ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
-            }
-            else
-            {
-                half.packProducer(transport);
-                // Dispatch token: the same window the Pipe pair closes (see
-                // the untyped call below) -- raised before the enqueue.
-                ETCS::ProducerLiveness* dispatch_token = half.producerEnter();
-                near->getThreadPool().enqueue(
-                    ETCS::Priority::High, ctx,
-                    [near, near_tag, near_action, transport, ctx, dispatch_token]() mutable
-                {
-                    ETCS::ProducerLiveGuard _dispatch_live(dispatch_token);
-                    try
-                    {
-                        if (ModuleBundle* b = near->safeBundleFor(near_tag, "producer"))
-                            (*b)(near->getRID(), near->myConjugateKey(),
-                                 near_action, transport, ctx);
-                    }
-                    catch (const ::std::exception& e)
-                    {
-                        ETCS_LOG("[CALL]", "Producer failed: " << e.what());
-                    }
-                });
-                // The far consumer owns the pair's lifetime from its side:
-                // its runtime closes the fd when its body returns. Then shut
-                // this side too, so a body still writing gets EPIPE rather
-                // than waiting on a reader that is gone, and wait it out.
-                ETCS::MirrorBuffer::awaitFarClose(fd, ctx);
-                ETCS::fdio::shut(fd, true);
-                ETCS::fdio::shut(fd, false);
-                half.awaitProducers();
-                ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
-            }
-            bool resumed = false;
-            {
-                ::std::shared_lock<::std::shared_mutex> through(far_proxy->remote_mu_);
-                if (ETCS::IWireRemote* wire = far_proxy->remoteWire())
-                    resumed = wire->RemoteResume(ctx);
-            }
-            if (!resumed) return true;
-        }
-    }
-public:
     /*
  * The serving side of callRemote: a broker that accepted a connection hands
  * its fd to the entity that serves it, on a thread the broker owns. Reads the
@@ -2061,9 +1873,18 @@ public:
  * waited out. The fd is this call's from the moment it is handed over --
  * closed on every path, refusal included.
  *
+ * `serves` is the broker's own say on which actions it reaches here for this
+ * connection, asked with the bare action before anything runs; none given
+ * means every one the tag has.
+ *
+ * IN EVERY MODULE, unlike the untyped stream call below: a module is what
+ * holds the socket, and nothing untyped is said here. The tag and the action
+ * are the far caller's, checked against this node before anything runs.
+ *
  * Returns true if the offered work function ran.
  */
-    bool serveRemoteStream(int fd, SignalContext ctx = {})
+    bool serveRemoteStream(int fd, SignalContext ctx = {},
+                           const ::std::function<bool(const ETCS::Buffer&)>& serves = {})
     {
         ETCS::MirrorBuffer half;
         half.bindContext(ctx);
@@ -2093,6 +1914,15 @@ public:
         catch (const ::std::exception&) { return refuse("'" + key + "' is not Tag.action"); }
         if (!hasTag(tag))
             return refuse("this node has no tag " + ::std::string(tag.c_str()));
+        if (serves && !serves(action))
+            return refuse(::std::string(action.c_str()) + " is not reached on this link");
+        // A verb asked of a surface goes on through its wire (call()). A stream
+        // would run on the instance that stands here for the far one.
+        if (remoteWire())
+            return refuse("it stands here for a " + ::std::string(tag.c_str())
+                          + " in another runtime, and a stream is not passed on");
+        if (!half.carriesChainOf(this))
+            return refuse("the surface does not carry this node's wrappers");
         ModuleBundle* b = safeBundleFor(tag, produces ? "producer" : "consumer");
         if (!b)
             return refuse("tag " + ::std::string(tag.c_str()) + " has no loaded bundle here");
@@ -2134,10 +1964,183 @@ public:
         ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
         return true;
     }
+#if defined(ETCS_LOADER) || defined(ETCS_SHELL_HOST)
     /*
- * Producer action on producer_entity, consumer action on this. Loader
- * always uses Pipe -- it crosses the DSO boundary with no tag type
- * information to justify a ring.
+ * -----------------------------------------------------------------------
+ * Untyped stream call - for whoever runs scripts.
+ *
+ * What a script line `a.X() -> b.Y()` is: two entities and two names, with
+ * no types. The transport does not ask for them: both halves run here, so the
+ * stream is a ring, as it is between any two (core/MirrorBuffer.h).
+ *
+ * OPENING THE PAIR IS AN EVENT, and that is what orders it. The mask both
+ * halves carry comes from PairMaskEvent, on the loader's ordering thread, and
+ * every event a body raises while the pair is live is ordered under it
+ * (Bundles.h, ActivePairModuleMask). It is the same event from any image, so
+ * the pair is the same whether the loader or a Shell opened it.
+ *
+ * NOT IN EVERY MODULE. Which entities are wired to which is a script's to
+ * say. A module that runs none is compiled without this overload, and has the
+ * typed one below for the types it knows.
+ * -----------------------------------------------------------------------
+ */
+    void call(const ETCS::Buffer& conjugateAction,
+              const ETCS::Buffer& conjugateActionRcv,
+              const ETCS::Buffer& config,
+              SignalContext        ctx = {})
+    {
+        call(this, conjugateAction, conjugateActionRcv, config, ctx);
+    }
+#endif
+    /*
+ * THE STREAM PAIR WITH ONE HALF IN ANOTHER RUNTIME (StrategySocket).
+ *
+ * An entity with a remote wire stands for a node in another runtime
+ * (setRemoteWire). When one end of a stream pair is such an entity, the half
+ * that names it is not this runtime's to run: the wire's RemoteStream opens a
+ * connected fd whose far end will run it, and this runtime runs the other
+ * half on that fd -- one MirrorBuffer, not a pair (makeRemoteHalf). The
+ * produce/consume contract holds on this side exactly as in-process:
+ *
+ *   far half PRODUCES  -- the near consumer runs inline on this frame and owns
+ *                         it; when it returns, the fd closes and the far
+ *                         producer's next write fails.
+ *   far half CONSUMES  -- the near producer is queued to the pool as on a ring;
+ *                         this frame blocks until the far consumer has
+ *                         returned (its runtime closes the fd), then waits out
+ *                         the produce body, then tears down.
+ *
+ * Before any stream frame the far half is OFFERED (MirrorBuffer::offerRemote):
+ * "Tag.action", that tag's hash as this runtime has it, and the edge. The far
+ * runtime refuses a tag it does not have or hashes differently, and both
+ * sides log why -- a mismatch ends the connection, it never streams.
+ *
+ * Returns false only when neither end has a wire (the pair is local); every
+ * other outcome, refusal included, is handled here and returns true.
+ * Both ends remote is refused: no half would run here, so this runtime has
+ * no frame to own.
+ *
+ * The caller stands on both ends (EdgeFrame) until this returns.
+ *
+ * THE WRAPPERS ON THE EDGE ARE THE NODE'S (ontology/Remote.h): the far node's
+ * own there, and here the surface's, which must be the same types in the same
+ * order. So both halves take their chain from the entity that stands on the
+ * edge, not from whichever entity happens to produce.
+ */
+private:
+    bool callRemote(ETCS::Entity*        producer_entity,
+                    const ETCS::Buffer&  conjugateAction,
+                    const ETCS::Buffer&  conjugateActionRcv,
+                    const ETCS::Buffer&  config,
+                    SignalContext        ctx,
+                    const ETCS::TagMask& tag_mask)
+    {
+        const bool far_produces = producer_entity->remoteWire() != nullptr;
+        const bool far_consumes = remoteWire() != nullptr;
+        if (!far_produces && !far_consumes) return false;
+        if (far_produces && far_consumes)
+        {
+            ETCS_LOG("[CALL]", "Stream call refused -- both " << conjugateAction
+                     << " and " << conjugateActionRcv << " are on remote nodes; "
+                     "neither half would run in this runtime.");
+            return true;
+        }
+        ETCS::Entity*       far_proxy = far_produces ? producer_entity : this;
+        ETCS::Entity*       near      = far_produces ? this : producer_entity;
+        const ETCS::Buffer& far_key   = far_produces ? conjugateAction : conjugateActionRcv;
+        const ETCS::Buffer& near_key  = far_produces ? conjugateActionRcv : conjugateAction;
+        auto [far_tag, far_action_b]   = parseConjugateActionKey(far_key);
+        auto [near_tag_b, near_act_b]  = parseConjugateActionKey(near_key);
+        (void)far_action_b;
+        const ETCS::Buffer near_tag    = near_tag_b;   // named locals: captured below (C++17)
+        const ETCS::Buffer near_action = near_act_b;
+        const HASH_TYPE    far_hash    = far_proxy->tagHash(far_tag);
+        if (!far_hash)
+        {
+            ETCS_LOG("[CALL]", "Stream call refused -- " << far_key << " has no loaded bundle "
+                     "here to hash, so its far code cannot be checked against this side's.");
+            return true;
+        }
+        int fd = -1;
+        {
+            ::std::shared_lock<::std::shared_mutex> through(far_proxy->remote_mu_);
+            if (ETCS::IWireRemote* wire = far_proxy->remoteWire())
+                fd = wire->RemoteStream(far_key, config, far_produces, ctx);
+        }
+        if (fd < 0)
+        {
+            ETCS_LOG("[CALL]", "Stream call failed -- the remote wire for " << far_key
+                     << " opened no connection.");
+            return true;
+        }
+        ETCS::SharedPage* page = ETCS::SharedPage::allocate(getArena(), getRID());
+        ETCS::MirrorBuffer half(config, ctx);
+        ETCS::MirrorBuffer::makeRemoteHalf(half, !far_produces, page, fd,
+            producer_entity->getRID(), getRID(), far_proxy);
+        half.setPairMasks(tag_mask, ETCS::resolvePairModuleMask(near_tag, near_tag));
+        ::std::string why;
+        if (!half.offerRemote(far_key, far_hash, why))
+        {
+            ETCS_LOG("[CALL]", "Stream call " << conjugateAction << " -> " << conjugateActionRcv
+                     << " ended before streaming: " << why);
+            ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
+            return true;
+        }
+        ETCS::MBuffer transport;
+        if (far_produces)
+        {
+            half.packConsumer(transport);
+            try
+            {
+                if (ModuleBundle* b = near->safeBundleFor(near_tag, "consumer"))
+                    (*b)(near->getRID(), near->myConjugateKey(), near_action, transport, ctx);
+            }
+            catch (const ::std::exception& e)
+            {
+                ETCS_LOG("[CALL]", "Consumer failed: " << e.what());
+                ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
+                throw;
+            }
+            ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
+        }
+        else
+        {
+            half.packProducer(transport);
+            // Dispatch token: the same window the local pair closes (see
+            // the untyped call below) -- raised before the enqueue.
+            ETCS::ProducerLiveness* dispatch_token = half.producerEnter();
+            near->getThreadPool().enqueue(
+                ETCS::Priority::High, ctx,
+                [near, near_tag, near_action, transport, ctx, dispatch_token]() mutable
+            {
+                ETCS::ProducerLiveGuard _dispatch_live(dispatch_token);
+                try
+                {
+                    if (ModuleBundle* b = near->safeBundleFor(near_tag, "producer"))
+                        (*b)(near->getRID(), near->myConjugateKey(),
+                             near_action, transport, ctx);
+                }
+                catch (const ::std::exception& e)
+                {
+                    ETCS_LOG("[CALL]", "Producer failed: " << e.what());
+                }
+            });
+            // The far consumer owns the pair's lifetime from its side:
+            // its runtime closes the fd when its body returns. Then shut
+            // this side too, so a body still writing gets EPIPE rather
+            // than waiting on a reader that is gone, and wait it out.
+            ETCS::MirrorBuffer::awaitFarClose(fd, ctx);
+            ETCS::fdio::shut(fd, true);
+            ETCS::fdio::shut(fd, false);
+            half.awaitProducers();
+            ETCS::MirrorBuffer::teardownRemoteHalf(half, page);
+        }
+        return true;
+    }
+public:
+#if defined(ETCS_LOADER) || defined(ETCS_SHELL_HOST)
+    /*
+ * Producer action on producer_entity, consumer action on this.
  */
     void call(ETCS::Entity*        producer_entity,
               const ETCS::Buffer&  conjugateAction,
@@ -2204,15 +2207,12 @@ private:
         if (callRemote(producer_entity, conjugateAction, conjugateActionRcv,
                        config, ctx, ETCS::TagMask{}))
             return;
-        ETCS::SharedPage* page = ETCS::SharedPage::allocate(getArena(), getRID());
+        ETCS::LMAXSequentialSharedPage* page = openRing();
         ETCS::MirrorBuffer producer(config, ctx);
         ETCS::MirrorBuffer consumer(config, ctx);
-        {   // core's own pair for this call, torn down below [CoreOwned.h]
-            ETCS::CoreOwned mine;
-            ETCS::MirrorBuffer::makePair<ETCS::StrategyPipe, ETCS::SharedPage>(
-                producer, consumer, page,
-                producer_entity->getRID(), getRID(), producer_entity);
-        }
+        ETCS::MirrorBuffer::makePair<ETCS::StrategyLMAX, ETCS::LMAXSequentialSharedPage>(
+            producer, consumer, page,
+            producer_entity->getRID(), getRID(), producer_entity);
         /*
  * No compile-time types, so no tag mask -- TagModifyEvent's fail-shut
  * substitution gives these scopes all(). The MODULE mask is still
@@ -2276,7 +2276,7 @@ private:
  * (SharedPage::producers_live).
  *
  * Order is load-bearing. The wait comes AFTER the consumer returns (which
- * is what stops draining the pipe, so a blocked producer can make
+ * is what stops draining the ring, so a blocked producer can make
  * progress) and BEFORE teardownPair (which frees the very page the
  * producer writes through). A producer blocked in writeRaw is woken by
  * the signal, not by the teardown -- every MirrorBuffer wait tests
@@ -2295,14 +2295,13 @@ private:
  *
  * A consumer can end for reasons the transport knows nothing about --
  * Surface::ConsumeFrames returns when its surface retires, and no
- * interrupt is raised anywhere. The producer is then blocked in
- * flushStaged waiting for pipe space that only a reader frees, with
- * nothing to observe, while the wait below is for that very body to
- * leave.
+ * interrupt is raised anywhere. The producer is then asleep on a full
+ * ring that only a reader empties, with nothing to observe, while the
+ * wait below is for that very body to leave.
  *
- * closeRead makes the reader's departure a fact on the transport, so
- * the next write fails EPIPE and the body leaves through its own
- * error path.
+ * closeRead makes the reader's departure a fact on the ring and wakes
+ * that writer: its write answers false and the body leaves the way it
+ * leaves any stream that ended.
  */
             consumer.closeRead();
             producer.awaitProducers();
@@ -2316,36 +2315,23 @@ private:
         {
             ETCS_LOG("[CALL]", "Consumer failed: " << e.what());
             wait_for_producer();
-            ETCS::MirrorBuffer::teardownPair<ETCS::StrategyPipe, ETCS::SharedPage>(
+            ETCS::MirrorBuffer::teardownPair<ETCS::StrategyLMAX, ETCS::LMAXSequentialSharedPage>(
                 producer, consumer, page);
             throw;
         }
         wait_for_producer();
-        ETCS::MirrorBuffer::teardownPair<ETCS::StrategyPipe, ETCS::SharedPage>(
+        ETCS::MirrorBuffer::teardownPair<ETCS::StrategyLMAX, ETCS::LMAXSequentialSharedPage>(
             producer, consumer, page);
     }
 public:
 #endif /*
- * ETCS_LOADER
+ * ETCS_LOADER || ETCS_SHELL_HOST
  * -----------------------------------------------------------------------
  * Typed stream call - available to all translation units.
  *
- * ProducerTag and ConsumerTag are the CRTP leaf tag types. Transport is
- * resolved at compile time via StrategyFor<ProducerTag, ConsumerTag>:
- *
- *   Same tag, not Remote   --> StrategyLMAX
- *     Ring carries Buffer* into this call frame's stack. No payload copy.
- *     Lifetime is guaranteed by this function blocking on consumer
- *     completion - the frame does not unwind until the consumer returns.
- *     makePair takes the LMAXSequentialSharedPage* allocated below.
- *
- *   CalleeTag : Remote     --> StrategySocket
- *     SharedPage staging buffer + connected socket fds.
- *     makePair takes the SharedPage* allocated below.
- *
- *   Otherwise              --> StrategyPipe
- *     SharedPage staging buffer + anonymous pipe fd pair.
- *     makePair takes the SharedPage* allocated below.
+ * ProducerTag and ConsumerTag are the CRTP leaf tag types. They give the
+ * pair its tag mask, and say which half is Remote. The transport is the
+ * boundary's (core/MirrorBuffer.h): a ring here, a socket to a far half.
  *
  * getRID() is used for both writer and reader so the entity's runtime
  * identity transfers across the transport boundary on both sides.
@@ -2380,8 +2366,6 @@ public:
               const ETCS::Buffer&  config,
               SignalContext        ctx = {})
     {
-        using Strategy = typename ETCS::StrategyFor<ProducerTag, ConsumerTag>::type;
-        using Page     = typename ETCS::PageFor<Strategy>::type;
         static_assert(!(ETCS::IsRemote<ProducerTag>::value && ETCS::IsRemote<ConsumerTag>::value),
                       "Both stream tags are Remote: neither half would run in this runtime.");
         if (!producer_entity) return;
@@ -2410,7 +2394,7 @@ public:
         if (callRemote(producer_entity, conjugateAction, conjugateActionRcv, config, ctx,
                        ETCS::streamPairMask<ProducerTag, ConsumerTag>()))
             return;
-        if constexpr (::std::is_same<Strategy, ETCS::StrategySocket>::value)
+        if constexpr (ETCS::IsRemote<ProducerTag>::value || ETCS::IsRemote<ConsumerTag>::value)
         {
             // Never a RID as an fd: a Remote tag whose entity has no wire has
             // no connection to stream on.
@@ -2421,15 +2405,12 @@ public:
         }
         else
         {
-        Page* page = allocatePage<Strategy, Page>(getRID());
+        ETCS::LMAXSequentialSharedPage* page = openRing();
         ETCS::MirrorBuffer producer(config, ctx);
         ETCS::MirrorBuffer consumer(config, ctx);
-        {   // core's own pair for this call, torn down below [CoreOwned.h]
-            ETCS::CoreOwned mine;
-            ETCS::MirrorBuffer::makePair<Strategy, Page>(
-                producer, consumer, page,
-                producer_entity->getRID(), getRID(), producer_entity);
-        }
+        ETCS::MirrorBuffer::makePair<ETCS::StrategyLMAX, ETCS::LMAXSequentialSharedPage>(
+            producer, consumer, page,
+            producer_entity->getRID(), getRID(), producer_entity);
         /*
  * Both halves right after makePair: the only site where ProducerTag and
  * ConsumerTag are both known, and makePair's three specializations
@@ -2468,16 +2449,15 @@ public:
             ETCS_LOG("[CALL] Consumer failed: " << e.what());
             consumer.closeRead();
             producer.awaitProducers();
-            ETCS::MirrorBuffer::teardownPair<Strategy, Page>(producer, consumer, page);
+            ETCS::MirrorBuffer::teardownPair<ETCS::StrategyLMAX, ETCS::LMAXSequentialSharedPage>(producer, consumer, page);
             throw;
         }
-        // Same wait as the loader's stream call, for the same reason: the
+        // Same wait as the untyped stream call, for the same reason: the
         // produce body runs on the module's pool and still holds this pair's
-        // page and its entity after the consumer returns. No-op on LMAX
-        // pairs (no staging page).
+        // page and its entity after the consumer returns.
         consumer.closeRead();
         producer.awaitProducers();
-        ETCS::MirrorBuffer::teardownPair<Strategy, Page>(producer, consumer, page);
+        ETCS::MirrorBuffer::teardownPair<ETCS::StrategyLMAX, ETCS::LMAXSequentialSharedPage>(producer, consumer, page);
         }
     }
  
@@ -4323,7 +4303,7 @@ inline void Entity::EdgeFrame::leave()
     if (--e->edges_ == 0) e->gate_cv_.notify_all();
 }
 
-#ifdef ETCS_LOADER
+#if defined(ETCS_LOADER) || defined(ETCS_SHELL_HOST)
 inline void Entity::call(LifetimeHold& producer, const ETCS::Buffer& conjugateAction,
                          LifetimeHold& consumer, const ETCS::Buffer& conjugateActionRcv,
                          const ETCS::Buffer& config, SignalContext ctx)

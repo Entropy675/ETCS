@@ -47,7 +47,7 @@
  * The child's own verbs (binding, reporting) are the only ones answered
  * locally, so nothing the far node can be asked is shadowed by something only
  * this side understands. ETCS::Remote is the compile-time marker for the same
- * fact (core/MirrorBuffer.h, StrategyFor), and a Wrapper can never be one.
+ * fact (core/MirrorBuffer.h, IsRemote), and a Wrapper can never be one.
  */
 class Remote_ : public ETCS::IWireRemote, public ETCS::Remote, virtual public ETCS::Entity
 {

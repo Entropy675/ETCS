@@ -99,14 +99,15 @@ enum class IOOp : uint8_t
  *
  * A word of its own, and not the crossing word: an op that ends is news to one
  * thread. The op points at this until it ends, so whoever holds one stays until
- * then.
+ * then, or has it ended (ThreadPool::end_wait).
  */
 struct IOWait
 {
     CrossingWord ended{0};
     int          result = 0;
 
-    void end(int r)
+    virtual ~IOWait() = default;
+    virtual void end(int r)   // on the completion loop: no wait in here
     {
         result = r;
         ended.store(1, ::std::memory_order_release);
@@ -395,12 +396,13 @@ private:
         return true;
     }
 
-    void cancel_signalled_io()
+    template<typename Which>
+    void cancel_ops(Which which)
     {
         ::std::lock_guard<::std::mutex> lock(submit_mutex_);
         bool any = false;
         for (IOSubmission* s = parked_; s; s = s->parked_next)
-            if (!s->told && signalled(*s)) { if (!cancel_op(s)) break; any = true; }
+            if (!s->told && which(*s)) { if (!cancel_op(s)) break; any = true; }
         if (any) io_uring_submit(&ring_);
     }
 
@@ -641,13 +643,14 @@ private:
 
     void wake_io() { if (wake_fd_ >= 0) { uint64_t one = 1; (void)!::write(wake_fd_, &one, sizeof one); } }
 
-    void cancel_signalled_io()
+    template<typename Which>
+    void cancel_ops(Which which)
     {
         ::std::vector<IOSubmission*> gone;
         {
             ::std::lock_guard<::std::mutex> lock(submit_mutex_);
             for (auto it = pending_.begin(); it != pending_.end(); )
-                if (signalled(**it)) { gone.push_back(*it); it = pending_.erase(it); }
+                if (which(**it)) { gone.push_back(*it); it = pending_.erase(it); }
                 else ++it;
         }
         for (IOSubmission* s : gone) complete(s, -ECANCELED);
@@ -701,7 +704,7 @@ private:
     }
     // Shutdown's wake: an empty completion packet, no OVERLAPPED attached.
     void wake_io() { if (iocp_ != INVALID_HANDLE_VALUE) PostQueuedCompletionStatus(iocp_, 0, 0, nullptr); }
-    void cancel_signalled_io() {}   // accept has no backend here, so no server parks an op
+    template<typename Which> void cancel_ops(Which) {}   // accept has no backend here, so no server parks an op
     void end_waits() {}
 #elif defined(__EMSCRIPTEN__)
     // No kernel async IO (io_uring / IOCP). The completion thread parks until
@@ -714,9 +717,11 @@ private:
         io_park_cv_.wait(lock, [this] { return io_stop_.load(); });
     }
     void wake_io() { ::std::lock_guard<::std::mutex> lock(io_park_mu_); io_park_cv_.notify_all(); }
-    void cancel_signalled_io() {}   // nothing is ever submitted
+    template<typename Which> void cancel_ops(Which) {}   // nothing is ever submitted
     void end_waits() {}
 #endif
+
+    void cancel_signalled_io() { cancel_ops(signalled); }
 
     struct Task
     {
@@ -1186,6 +1191,14 @@ public:
         return false;
 #endif
         return true;
+    }
+
+    // Ends the op `w` stands on, if it still stands on one, and returns once it
+    // has: nothing the op pointed at is read again.
+    void end_wait(IOWait& w)
+    {
+        cancel_ops([&w](const IOSubmission& s) { return s.wait == &w; });
+        w.sleep();
     }
 
 #if defined(ETCS_IO_URING) || defined(ETCS_IO_POLL)

@@ -133,17 +133,9 @@ inline void exec_warn(const ExecSource& src, const ::std::string& msg)
  * which is right for the one module hosting a shell and pure footgun for the
  * rest. ShellProvider declares itself a host; nothing else does.
  *
- * TWO OPERATIONS STAY LOADER-ONLY, because they reach machinery a module does
- * not have rather than because of policy:
- *
- *   receiver-scoped spawn   make_typed_child dlsyms <Tag>_MakeChild off
- *                           EventNode::stream.module_registry -- which only
- *                           LoaderStream has; a module's ModuleProxy does not.
- *   stream pairs (a -> b)   Entity::call(producer, ...) is itself inside
- *                           ETCS_LOADER (Entity.h).
- *
- * Both refuse with a message in a non-loader host rather than silently doing
- * nothing, so a script that needs them says so.
+ * A HOST ASKS THE LOADER, whichever image it is in. Making an entity, making one
+ * under another and resolving a module are events the loader orders, and a
+ * module raises them as the loader does.
  */
 #if defined(ETCS_LOADER) || defined(ETCS_SHELL_HOST)
     #define ETCS_EXECUTOR_HOST 1
@@ -156,8 +148,10 @@ inline ETCS::FoundList get_handle(const ::std::string& module, const ::std::stri
     // ONE lookup. The bare tag and "Module:Tag" reduce to the same key
     // (etcs_bare_family_key), so trying both was two calls with one possible
     // answer; the module half is now matched against the mirror ROW instead,
-    // which is what etcs_ridmap_named does with it.
-    ETCS::EventNode* owner = &ETCS::EventNode::getInstance();
+    // which is what etcs_ridmap_named does with it. The loader's node, since that
+    // is where every module's lists are: a host that is a module has its own
+    // lists only.
+    ETCS::EventNode* owner = ETCS::etcs_loader_event_node();
     ETCS::Buffer qualified;
     qualified.writeString((module + ":" + tag).c_str());
     if (ETCS::FoundList h = ETCS::etcs_ridmap_named(owner, qualified))
@@ -168,18 +162,31 @@ inline ETCS::FoundList get_handle(const ::std::string& module, const ::std::stri
 // resolve_module — takes LifetimeOwner. A Root holds ONE module_ at a time,
 // so a script naming a second module would hit attachModule's already-bound
 // guard and get DROPPED, surfacing much later as "no ridlist for X::Y".
-// changeModule is the operation meant for this. Unconditional: changeModule
-// is a documented no-op for the module already attached. Roots only -- an
-// Entity's module is its type's origin, not a navigable slot.
+// changeModule is the operation meant for this. Roots only -- an Entity's
+// module is its type's origin, not a navigable slot.
+//
+// The loader is asked only when `entity` stands somewhere else. Where it
+// stands is the loader's own answer, read off the entity and kept nowhere.
 inline bool resolve_module(const ::std::string& module_name,
                            const ExecSource& src, ETCS::LifetimeOwner entity)
 {
+    const auto there = [&]
+    {
+        const ETCS::Module* at = entity.module().parent;
+        return at && at->name == module_name;
+    };
+    if (there()) return true;
     try
     {
+        bool ok;
         if (entity.kind == ETCS::LifetimeOwner::Kind::Root)
+        {
             entity.asRoot().changeModule(module_name);
+            ok = there();
+        }
+        else ok = ETCS::ResolveEvent{module_name.c_str(), entity}();
 
-        if (!ETCS::ResolveEvent{module_name.c_str(), entity}())
+        if (!ok)
         {
             exec_warn(src, ::std::string("Module '") + module_name + "' not available.");
             return false;
@@ -230,7 +237,7 @@ inline ETCS::Entity* resolve_entity_anywhere(ETCS::RID rid)
 {
     // One walk, defined once (Entity.h): own lists then the mirror, which is
     // where every module's lists actually are.
-    return ETCS::etcs_resolve_rid_anywhere(&ETCS::EventNode::getInstance(), rid);
+    return ETCS::etcs_resolve_rid_anywhere(ETCS::etcs_loader_event_node(), rid);
 }
 
 // resolve_bound_entity — targeted; the one to reach for.
@@ -256,18 +263,7 @@ inline ETCS::LifetimeHold hold_bound_entity(const NameBinding& b)
     return ETCS::LifetimeHold::adopt(handle ? handle->invoke_hold(b.rid) : nullptr);
 }
 
-// spawn_entity — always creates. No name table consulted, no retarget.
-// A script that wants the closure's entity says attach or ensure.
-inline ETCS::Entity* spawn_entity(const ::std::string& module, const ::std::string& tag,
-                                  ExecutionContext& ctx, const ExecSource& src)
-{
-    if (!ctx.root_entity)
-    {
-        exec_warn(src, "spawn: current execution context has no root_entity set -- "
-                       "a top-level entry point failed to wire one in before this ran.");
-        return nullptr;
-    }
-    /*
+/*
  * THE BOOTSTRAP HOST IS NOT ALWAYS THE EXECUTION ROOT.
  *
  * loadImpl's vacant branch bootstraps a module against whatever `root` names,
@@ -280,7 +276,9 @@ inline ETCS::Entity* spawn_entity(const ::std::string& module, const ::std::stri
  * entity/Root" as the correct way to target a different module. But an
  * execution root that is a real ENTITY (a Shell running a script) already has
  * its own module bound, so it can never host a second one. Every `spawn` of a
- * foreign module from such a root would therefore be refused before it began.
+ * foreign module's type from such a root would therefore be refused before it
+ * began. A line that acts on an entity needs no host: the entity is found in its
+ * module's own list, and that list goes when the module does.
  *
  * So the bootstrap goes on a Root, which CAN migrate in place --
  * Root::changeModule, the path attachModule's own comment names. One per
@@ -293,6 +291,8 @@ inline ETCS::Entity* spawn_entity(const ::std::string& module, const ::std::stri
  * identical either way, and a Root-rooted execution never allocates a host at
  * all.
  */
+inline ETCS::LifetimeOwner module_host(const ::std::string& module, ExecutionContext& ctx)
+{
     ETCS::LifetimeOwner host = ctx.root_entity;
     if (host.kind == ETCS::LifetimeOwner::Kind::Entity)
     {
@@ -302,10 +302,24 @@ inline ETCS::Entity* spawn_entity(const ::std::string& module, const ::std::stri
             if (!ctx.spawn_host)
                 ctx.spawn_host = ::std::make_shared<ETCS::Root>(
                     ctx.sig ? *ctx.sig : ETCS::SignalContext{});
-            ctx.spawn_host->changeModule(module);   // migrate in place
-            host = ctx.spawn_host.get();
+            host = ctx.spawn_host.get();            // resolve_module moves it
         }
     }
+    return host;
+}
+
+// spawn_entity — always creates. No name table consulted, no retarget.
+// A script that wants the closure's entity says attach or ensure.
+inline ETCS::Entity* spawn_entity(const ::std::string& module, const ::std::string& tag,
+                                  ExecutionContext& ctx, const ExecSource& src)
+{
+    if (!ctx.root_entity)
+    {
+        exec_warn(src, "spawn: current execution context has no root_entity set -- "
+                       "a top-level entry point failed to wire one in before this ran.");
+        return nullptr;
+    }
+    ETCS::LifetimeOwner host = module_host(module, ctx);
 
     if (!resolve_module(module, src, host)) return nullptr;
     if (!verify_tag(host, module, tag, src)) return nullptr;
@@ -345,27 +359,23 @@ inline ETCS::Entity* spawn_entity(const ::std::string& module, const ::std::stri
 // resolves every other symbol it needs at load time, on the thread that loaded
 // it; this one goes with them (ModuleBundle::makeChildFunc).
 //
-// Called on THIS thread, never the ordering thread: the export blocks on an
-// AddTagEvent internally, which the ordering thread would have to service.
-inline ETCS::Entity* make_typed_child(const ::std::string& module, const ::std::string& tag,
+// `from` is the module as whoever asks holds it: resolved on a Root or an
+// entity of theirs (module_host), which keeps it loaded across this call. So a
+// module asks the way the loader does, and the making is the loader's in both:
+// the AddTagEvent the export raises is ordered on its thread.
+//
+// Called on THIS thread, never the ordering thread: the export blocks on that
+// AddTagEvent, which the ordering thread would have to service.
+inline ETCS::Entity* make_typed_child(ETCS::Module& from, const ::std::string& tag,
                                       ETCS::Entity* parent, const ExecSource& src)
 {
-#ifndef ETCS_LOADER
-    // module_registry lives on LoaderStream; a module's ModuleProxy has no such
-    // member, so this one operation cannot be served from a module host.
-    (void)module; (void)tag; (void)parent;
-    exec_warn(src, "spawn/ensure child: receiver-scoped spawn needs the loader; "
-                   "this host has no module catalog to take a _MakeChild from.");
-    return nullptr;
-#else
-    auto& registry = ETCS::EventNode::getInstance().stream.module_registry;
-    auto it = registry.find(module);
-    if (it == registry.end() || !it->second)
+    const ::std::string module = from.parent ? from.parent->name : from.name;
+    if (!from.parent && !from.type_catalog)
     {
         exec_warn(src, "spawn/ensure child: module '" + module + "' is not anchored.");
         return nullptr;
     }
-    auto& catalog = it->second->catalog();
+    auto& catalog = from.catalog();
     auto  entry   = catalog.find(tag);
     if (entry == catalog.end())
     {
@@ -386,8 +396,24 @@ inline ETCS::Entity* make_typed_child(const ::std::string& module, const ::std::
         exec_warn(src, ::std::string("spawn/ensure child: ") + ex.what());
         return nullptr;
     }
-#endif  // ETCS_LOADER
 }
+
+#ifdef ETCS_LOADER
+// The same by the module's name, off the loader's own registry, for a loader
+// that wires entities with no script and so no host to have resolved it on.
+inline ETCS::Entity* make_typed_child(const ::std::string& module, const ::std::string& tag,
+                                      ETCS::Entity* parent, const ExecSource& src)
+{
+    auto& registry = ETCS::EventNode::getInstance().stream.module_registry;
+    auto it = registry.find(module);
+    if (it == registry.end() || !it->second)
+    {
+        exec_warn(src, "spawn/ensure child: module '" + module + "' is not anchored.");
+        return nullptr;
+    }
+    return make_typed_child(*it->second, tag, parent, src);
+}
+#endif  // ETCS_LOADER
 
 // resolve_receiver — the ONE place a name becomes an entity, and so the one
 // liveness check site.
@@ -1755,10 +1781,11 @@ inline ExecuteResult execute_command(const Command& cmd,
                         "mean " + c.parent_name + ".ensure?"};
             }
 
-            if (!ETCS::resolve_module(c.module, src, ctx.root_entity))
+            const ETCS::LifetimeOwner host = ETCS::module_host(c.module, ctx);
+            if (!ETCS::resolve_module(c.module, src, host))
                 return {ExecuteStatus::Error, "module not found: " + c.module};
 
-            ETCS::Entity* child = ETCS::make_typed_child(c.module, c.tag,
+            ETCS::Entity* child = ETCS::make_typed_child(host.module(), c.tag,
                                                          parent->entity, src);
             if (!child) return {ExecuteStatus::Error, "child construction failed."};
 
@@ -1841,9 +1868,6 @@ inline ExecuteResult execute_command(const Command& cmd,
                 return {ctx.lost_rid ? ExecuteStatus::Vanished : ExecuteStatus::Error,
                         "receiver '" + c.receiver + "' unavailable."};
 
-            if (!ETCS::resolve_module(r->binding.module, src, ctx.root_entity))
-                return {ExecuteStatus::Error, "module not found: " + r->binding.module};
-
             // ---- stream: one line, both ends -----------------------------
             //
             // The CONSUMER owns the frame -- DEFINE_STREAM_FUNC_CONSUME runs
@@ -1851,7 +1875,6 @@ inline ExecuteResult execute_command(const Command& cmd,
             // pair is built on the consumer and the producer is handed in.
             // That is also what lets the two ends live on different entities,
             // and therefore different modules.
-#ifdef ETCS_LOADER   // Entity::call(producer, ...) is itself loader-gated (Entity.h)
             if (c.is_stream)
             {
                 auto cons = ETCS::resolve_receiver(c.consumer_receiver, ctx, src);
@@ -1906,7 +1929,6 @@ inline ExecuteResult execute_command(const Command& cmd,
                 }
                 return {ExecuteStatus::Ok, ""};
             }
-#endif  // ETCS_LOADER -- stream pairs need Entity::call(producer, ...)
 
             // ---- ordinary action -----------------------------------------
             ETCS::Buffer act_buf;
@@ -2529,6 +2551,16 @@ inline bool run_script(::std::istream& in,
                     return false;
                 }
             }
+        }
+
+        // The lines of an execution that has no root above it to sweep what it
+        // made (ExecutionContext::ends_on_signal). Whoever runs it sweeps.
+        if (!ctx.is_root && ctx.ends_on_signal && ctx.sig
+            && (ctx.sig->isInterrupted() || ctx.sig->isTerminated()))
+        {
+            exec_log(src, "signalled -- stopping.");
+            if (out_status) *out_status = ExecuteStatus::Vanished;
+            return false;
         }
 #endif
 

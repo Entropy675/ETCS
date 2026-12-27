@@ -237,12 +237,9 @@ struct IWireObservable
 //                   the far node, as the producer (`produces`) or consumer
 //                   of the pair, with this config. The near half is then an
 //                   ordinary pair on it. -1 if none opened.
-//   RemoteResume -- asked once the near half of a stream on this wire has
-//                   returned: true if the link it ran on was LOST, not ended
-//                   by the far side, and is back -- the caller then opens the
-//                   pair again on the healed link. It waits while the link is
-//                   healing and the caller is not interrupted (ctx); false
-//                   when there is nothing to resume.
+//
+// A link that is lost ends the stream that ran on it: whoever wants the pair
+// again asks for it again, and that is a new crossing.
 // ---------------------------------------------------------------------------
 struct IWireRemote
 {
@@ -250,7 +247,6 @@ struct IWireRemote
     virtual bool RemoteWork(const Buffer& action, Buffer& data, const SignalContext& ctx) = 0;
     virtual int  RemoteStream(const Buffer& action, const Buffer& config, bool produces,
                               const SignalContext& ctx) = 0;
-    virtual bool RemoteResume(const SignalContext& ctx) = 0;
 };
 
 } // namespace ETCS

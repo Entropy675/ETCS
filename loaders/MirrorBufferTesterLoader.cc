@@ -64,7 +64,7 @@ static void section(const char* name)
 // are what buildWrapManifest walks for wrap stages, and it starts with none.
 struct PairOwner : virtual public ETCS::Entity { WIRE_TYPE_IDENTITY(PairOwner); };
 
-static constexpr long long SLOTS = 64;   // what Entity::allocatePage gives a typed call
+static constexpr long long SLOTS = 64;   // what Entity::openRing gives a stream call
 
 struct LmaxPair
 {
@@ -1265,6 +1265,7 @@ int main()
     test_reader_wakes_idle_producer(*owner);
     test_raise_ends_a_wait(*owner);
     test_ring_sleeps(*owner);
+    test_ring_of_a_call(*owner);
 #if defined(__linux__) && !defined(__EMSCRIPTEN__)
     test_every_worker_asleep();
 #endif
@@ -1308,7 +1309,6 @@ int main()
     test_reader_leaves_fan_in(*owner);
     test_await_every_producer(*owner);
 
-    test_ring_of_a_call(*owner);
 
     section("A type's own events beside the ring");
     test_own_events(*owner);

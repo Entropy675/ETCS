@@ -190,8 +190,7 @@ struct StrategyPipe   {};   // same-machine OOP    — SharedPage staging buffer
 struct StrategySocket {};   // the other half is in another runtime — SharedPage staging + one connected fd (makeRemoteHalf)
 // ---------------------------------------------------------------------------
 // EntityLocale — runtime locale tag carried on Entity instances.
-// Not used for compile-time strategy resolution (that is StrategyFor's job);
-// retained for runtime inspection and logging.
+// For inspection and logging; no transport is chosen by it.
 // ---------------------------------------------------------------------------
 enum class EntityLocale : uint8_t
 {
@@ -202,7 +201,7 @@ enum class EntityLocale : uint8_t
 // ---------------------------------------------------------------------------
 // Remote — trivial base struct.
 // Any tag type whose entity lives on a remote VM inherits from this.
-// StrategyFor detects it via ::std::is_base_of — no macro changes required.
+// IsRemote detects it via ::std::is_base_of — no macro changes required.
 //
 // Usage:
 //   struct MyRemoteTag : ETCS::Remote { static constexpr const char* TAG = "MyRemote"; };
@@ -214,52 +213,14 @@ struct Remote {};
 template<typename T>
 using IsRemote = ::std::is_base_of<Remote, T>;
 // ---------------------------------------------------------------------------
-// StrategyFor<CallerTag, CalleeTag> — compile-time transport selection.
+// THE TRANSPORT FOLLOWS THE BOUNDARY. A stream whose two halves both run in this
+// runtime goes over a ring, whatever their types are and whoever opened it. One
+// whose other half runs in another runtime goes over a socket: an entity with a
+// remote wire, or a Remote tag (Entity::callRemote). Nothing else is asked.
 //
-// Priority order — Remote wins unconditionally so a remote entity of the
-// same tag type is still routed over a socket, not a ring:
-//
-//   1. IsRemote<either tag>                       → StrategySocket
-//   2. is_same<CallerTag, CalleeTag> && !Remote   → StrategyLMAX
-//   3. otherwise                                  → StrategyPipe
-//
-// Either side, not only the callee: the far half can be the producer or the
-// consumer, and the pair is one edge whichever end is out of the runtime.
-// Both Remote is refused at the call (Entity::call<P,C>): neither half would
-// run here, so this runtime has no frame to own.
+// Both ends remote is refused at the call: neither half would run here, so this
+// runtime has no frame to own.
 // ---------------------------------------------------------------------------
-// Base case: different non-remote tags, same machine → Pipe
-template<typename CallerTag, typename CalleeTag, typename = void>
-struct StrategyFor { using type = StrategyPipe; };
-// Same tag type, not remote → LMAX (in-process, pointer exchange)
-template<typename CallerTag, typename CalleeTag>
-struct StrategyFor<CallerTag, CalleeTag,
-    ::std::enable_if_t<
-        ::std::is_same<CallerTag, CalleeTag>::value &&
-        !IsRemote<CalleeTag>::value>>
-{ using type = StrategyLMAX; };
-// Either tag inherits Remote → Socket (beats same-type match)
-template<typename CallerTag, typename CalleeTag>
-struct StrategyFor<CallerTag, CalleeTag,
-    ::std::enable_if_t<IsRemote<CallerTag>::value || IsRemote<CalleeTag>::value>>
-{ using type = StrategySocket; };
-// ---------------------------------------------------------------------------
-// PageFor<Strategy> — maps a strategy to its page type.
-//
-//   StrategyLMAX   → LMAXSequentialSharedPage   (zero-copy; see the LMAX path
-//                    on the MirrorBuffer class comment for why that is safe)
-//
-//   StrategyPipe   → SharedPage
-//                    Staging buffer for fd writes — decouples logical payload
-//                    size from OS pipe buffer limits.
-//
-//   StrategySocket → SharedPage
-//                    Same staging role as Pipe, for socket sends.
-// ---------------------------------------------------------------------------
-template<typename Strategy> struct PageFor;
-template<> struct PageFor<StrategyLMAX>   { using type = LMAXSequentialSharedPage; };
-template<> struct PageFor<StrategyPipe>   { using type = SharedPage; };
-template<> struct PageFor<StrategySocket> { using type = SharedPage; };
 // Hard ceiling on tag-stack depth for a single MirrorBuffer pair. Lives
 // here (not Wrapper.h) since MirrorBuffer is what actually owns the fixed
 // arrays this bounds — no allocation anywhere in this file, per its own
@@ -435,6 +396,10 @@ private:
     size_t            wrap_chain_len_                = 0;
     WrapStageIdentity wrap_manifest_[MAX_WRAP_STAGES];
     size_t            wrap_manifest_len_              = 0;
+    // The entity whose wrappers a remote half carries, on both roles: the
+    // node an edge out of this runtime stands on (makeRemoteHalf). 0 on a
+    // pair inside one runtime, whose stages are the producer's.
+    uint64_t          chain_rid_                      = 0;
     Entity*           ephemeral_entities_[MAX_WRAP_STAGES] = {};
     size_t            ephemeral_count_                = 0;
     // LMAX only: the ring's own frames, one for each slot, which
@@ -656,10 +621,7 @@ public:
     // with, and whether THIS side produces. False if no whole offer arrived.
     bool takeOffer(int fd, ::std::string& action, HASH_TYPE& tag_hash,
                    bool& produces, const SignalContext& ctx);
-    // Serving side: the answer. Empty `why` accepts, and the accept carries
-    // this half's wrap manifest: when the far (asking) half consumes, the
-    // stages are the ones on THIS producer's entity, and only this side can
-    // name them. An asking producer already sent its own and ignores it.
+    // Serving side: the answer. Empty `why` accepts.
     bool answerOffer(int fd, const ::std::string& why, const SignalContext& ctx) const;
     // Asking side, far half consuming: blocks until the far runtime closes
     // its end (its consumer returned), a signal ends the wait, or the link
@@ -689,6 +651,8 @@ public:
     // codebase, for the identical reason.
     // -----------------------------------------------------------------------
     void buildWrapManifest(Entity* owner);
+    // A remote half's stages are `node`'s: records it and its manifest.
+    void standOn(Entity* node);
     // -----------------------------------------------------------------------
     // resolveWrapChain(handler) — populates wrap_chain_/wrap_chain_len_
     // (and, on the unwrap side only, ephemeral_entities_/ephemeral_count_)
@@ -710,10 +674,18 @@ public:
     //   stage failing to load sets unwrap_failed_ and aborts the chain —
     //   this IS the graceful capability-negotiation failure path.
     //
+    // A REMOTE HALF does neither. Its stages are the live wrapper children of
+    // the entity on the edge (chain_rid_), whichever role it plays: they hold
+    // this side's own keys, which a stage built from a name on the wire would
+    // not have.
+    //
     // Out-of-line in DynamicLoader.h for the reason above, plus LoadEvent's
     // real operator()() body.
     // -----------------------------------------------------------------------
     void resolveWrapChain(Entity* handler);
+    // Whether the manifest this half was offered names exactly the wrappers
+    // `node` carries on a socket, in order.
+    bool carriesChainOf(Entity* node) const;
     // -----------------------------------------------------------------------
     // writeRaw — public I/O surface, Buffer on all paths.
     //
@@ -1183,7 +1155,7 @@ public:
         // The edge, both ends, in producer-then-consumer order on BOTH halves
         // -- the direction is the field order, so it survives the wire without
         // needing is_producer_ to interpret it.
-        transport << edge_from_rid_ << edge_to_rid_;
+        transport << edge_from_rid_ << edge_to_rid_ << chain_rid_;
         packWrapManifest(transport);
         // Plain write(), not operator<<, for this last field specifically:
         // config is always the terminal field, and unpack() reconstructs
@@ -1216,7 +1188,7 @@ public:
         // The edge, both ends, in producer-then-consumer order on BOTH halves
         // -- the direction is the field order, so it survives the wire without
         // needing is_producer_ to interpret it.
-        transport << edge_from_rid_ << edge_to_rid_;
+        transport << edge_from_rid_ << edge_to_rid_ << chain_rid_;
         packWrapManifest(transport);
         transport.write(config.c_str()); // see packConsumer's own comment
     }
@@ -1253,7 +1225,7 @@ public:
         wrap_scratch_pool_ = reinterpret_cast<MBuffer*>(wrap_scratch_p); // nullptr if 0, as intended
         for (size_t i = 0; i < ETCS::TAG_WORDS; ++i) transport >> pair_tag_mask_.w[i];
         for (size_t i = 0; i < ETCS::TAG_WORDS; ++i) transport >> pair_module_mask_.w[i];
-        transport >> edge_from_rid_ >> edge_to_rid_;
+        transport >> edge_from_rid_ >> edge_to_rid_ >> chain_rid_;
         unpackWrapManifest(transport);
         config.writeString(transport.restAsString().c_str());
         if (is_lmax)
@@ -1365,6 +1337,7 @@ public:
           active_(o.active_),
           wrap_chain_len_(o.wrap_chain_len_),
           wrap_manifest_len_(o.wrap_manifest_len_),
+          chain_rid_(o.chain_rid_),
           ephemeral_count_(o.ephemeral_count_),
           wrap_scratch_pool_(o.wrap_scratch_pool_),
           pair_tag_mask_(o.pair_tag_mask_),
@@ -2011,9 +1984,8 @@ inline void MirrorBuffer::makeRemoteHalf(
     half.write_fd_      = produces ? fd : -1;
     page->opened(fd);
     setNonBlocking(fd);
-    // The wrap manifest is resolved on the PRODUCE side's entity, as makePair
-    // does; a serving consumer takes it from the offer instead.
-    if (owner && produces) half.buildWrapManifest(owner);
+    // The stages are the ones on the entity this edge stands on, both ways.
+    half.standOn(owner);
     if (half.debug_)
         ETCS_LOG("MirrorBuffer", "Remote half created. " << half.sideStr()
                  << " fd=" << fd << " edge " << producer_rid << " -> " << consumer_rid);
@@ -2055,15 +2027,13 @@ inline bool MirrorBuffer::offerRemote(const Buffer& far_action, HASH_TYPE far_ta
     { why = "the far side closed mid-answer"; return false; }
     answer.buf[alen] = '\0';
     answer.written   = alen;
-    // '+' then the far producer's manifest, or '-' then the reason.
+    // '+', or '-' then the reason.
     if (answer.buf[0] == '-')
     {
         why = ::std::string("the far side refused: ") + (answer.buf + 1);
         return false;
     }
     if (answer.buf[0] != '+') { why = "the far side's answer is malformed"; return false; }
-    answer.read_offset = 1;
-    if (!is_producer_) unpackWrapManifest(answer);
     return true;
 }
 
@@ -2092,7 +2062,6 @@ inline bool MirrorBuffer::answerOffer(int fd, const ::std::string& why, const Si
     if (why.empty())
     {
         answer.writeRaw("+", 1);
-        packWrapManifest(answer);
     }
     else
     {

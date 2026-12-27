@@ -15,8 +15,7 @@
 //   2. Listen->ServeTree is a produce/consume PAIR, not a plain work-func --
 //      Entity::call()'s ordinary overloads refuse stream actions outright.
 //      The correct surface is the third, non-templated, ETCS_LOADER-only
-//      call() overload (Entity.h): runtime-string, always StrategyPipe since
-//      it crosses the DSO boundary. This is what a plain unwrapped .etcs
+//      call() overload (Entity.h): runtime-string. This is what a plain unwrapped .etcs
 //      script (e.g. file_server.etcs's "Listen server 8080 ./www" /
 //      "ServeTree server") compiles down to -- no leading name token, since
 //      that stripping is CommandExecutor.h's concern for script-level name

@@ -191,6 +191,13 @@ struct ExecutionContext
     // and owns GlobalNames (see that struct).
     bool is_root = true;
 
+    // For an execution that is not the root: whether it stops at its next line
+    // once its signal is raised, as the root does. Not for a script reached by
+    // `detach` or `run`. The lines after the one a signal ended are its own
+    // teardown (window_events.etcs closes its window there), and the root it is
+    // under is what stops.
+    bool ends_on_signal = false;
+
     /*
      * The module BOOTSTRAP HOST for this execution, when the execution root
      * cannot be one.

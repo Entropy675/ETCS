@@ -805,11 +805,34 @@ void ETCS::MirrorBuffer::buildWrapManifest(ETCS::Entity* owner)
  * see each branch's own comment for why the wrap and unwrap sides
  * resolve their chains through genuinely different mechanisms.
  */
+void ETCS::MirrorBuffer::standOn(ETCS::Entity* node)
+{
+    chain_rid_ = node ? node->getRID() : 0;
+    buildWrapManifest(node);
+}
+bool ETCS::MirrorBuffer::carriesChainOf(ETCS::Entity* node) const
+{
+    MirrorBuffer own;
+    own.active_ = ActiveStrategy::Socket;
+    own.buildWrapManifest(node);
+    if (own.wrap_manifest_len_ != wrap_manifest_len_) return false;
+    for (size_t i = 0; i < wrap_manifest_len_; ++i)
+        if (!(own.wrap_manifest_[i].module == wrap_manifest_[i].module)
+            || !(own.wrap_manifest_[i].tag == wrap_manifest_[i].tag)) return false;
+    return true;
+}
 void ETCS::MirrorBuffer::resolveWrapChain(ETCS::Entity* handler)
 {
     wrap_chain_len_ = 0;
     unwrap_failed_  = false;
-    if (is_producer_)
+    // A remote half: the node's own stages, whichever way the frames go. The
+    // node gone means nobody to vouch for a frame, so nothing passes.
+    if (chain_rid_)
+    {
+        handler = ETCS::etcs_resolve_rid_anywhere(&ETCS::getLoader(), chain_rid_);
+        if (!handler) { unwrap_failed_ = true; return; }
+    }
+    if (is_producer_ || chain_rid_)
     {
         /*
  * Wrap side: the handler's own typed children, walked as buildWrapManifest
