@@ -1,5 +1,5 @@
 .etcs_history
-.db
+*.db-*
 Makefile
 # Loader build outputs -- mirrors loaders/Makefile's own `clean` target
 # (Run_*Loader, etcs, *.o) so the two can't drift apart. This is what
@@ -16,3 +16,6 @@ bin/etcs
 bin/*.so
 *_hashes.h
 *db
+*.db-wal
+*.db-shm
+.ace_exports_kernel.map
