@@ -1102,8 +1102,12 @@ int main()
             outside(secret, "SecretPrompt.Delete", "");
             check(o.places == 3, "nothing is kept of a call that names a Private, or of one to it");
             was = state(first);
+            one = {};   // the picture's bytes are Paint's, and Paint goes with its menu
+            const std::vector<ETCS::EnteredInput> read = etcs_entered_in_tree(first);
             first->call("PaintCanvasMenu.Delete", "", ctx);
             keep.join();
+            ETCS::PendingUnloadRegistry::getInstance().settle();
+            check(read.size() == 3 && read[1].loose.size() == 18 && read[1].loose.bytes->front() == 'n', "what was read of its order is the reader's own, with Paint gone");
         }
         std::remove("st_picture.bin");
         const auto back = [&]

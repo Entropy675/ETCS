@@ -514,7 +514,12 @@ inline ::std::vector<ETCS::EnteredInput> etcs_entered_in_tree(ETCS::Entity* e, u
     ::std::lock_guard<::std::recursive_mutex> lk(order.mu);
     ETCS::EnteredInput one;
     for (uint64_t place = from; place < order.places; ++place)
-        if (order.At(place, one)) all.push_back(one);
+        if (order.At(place, one))
+        {
+            // The reader's own: what frees the bytes At gives is code of the module the tree is in.
+            if (one.loose.bytes) one.loose.bytes = ::std::make_shared<const ::std::vector<char>>(*one.loose.bytes);
+            all.push_back(one);
+        }
     return all;
 }
 
