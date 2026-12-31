@@ -21,3 +21,5 @@ bin/*.so
 .ace_exports_kernel.map
 *.wasm
 WindowProvider/scripts/www/etcs.js
+*.wasm
+WindowProvider/scripts/www/etcs.js
