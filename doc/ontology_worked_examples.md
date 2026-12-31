@@ -107,3 +107,8 @@ The first part is the families that were folded into another one. It is the list
 - **Where:** `ontology/Lifecycle.h`
 - **The ontology now:** Release runs exactly once, whichever path gets there first.
 - **What was chased:** "until now only the first one ran any of the type's own letting-go. So a surface reclaimed by a closure kept a compose root bound, an input consumer kept a reference to an entity that no longer existed, and a frame edge kept walking a tree being torn down underneath it." And in the base: a double release "is exactly the failure this family was added to prevent".
+
+### Established was a bool beside the flags
+- **Where:** `Establish` and `Established` in `ontology/LifecycleBase.h`
+- **The ontology now:** Establish raises the flag "established", and Established reads it.
+- **What was chased:** the family's bit was "separate and not atomic", in no hash and seen by no observer. So 22 types raised a flag "active" by hand to say the same, while others only set the bit.

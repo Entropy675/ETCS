@@ -1,18 +1,23 @@
 #!/usr/bin/env etcs
 #IMPORT ACE_ROOT/modules
 
+# A forum whose board is kept. Started with --resume, it goes on with the last
+# run: every entry is handed over again and makes the same threads and posts.
+# Without it the board is new, and what was kept stays in the store.
+
 spawn ForumWebsiteProvider::ForumNode node
 node.Mount(forum)
+node.spawn(ForumWebsiteProvider::ForumBoard board)
+
+spawn ShellProvider::Shell sh
+sh.Create()
 
 spawn DatabaseProvider::LocalDatabase forumdb
-forumdb.Connect(./forum.db)
+forumdb.Connect(./forum_run.db)
 
-node.Db(@forumdb)
-node.InitDb()
-
-forumdb.RowProduce(SELECT * FROM forum_thread) -> node.LoadRows()
-forumdb.RowProduce(SELECT * FROM forum_post)   -> node.LoadRows()
-forumdb.RowProduce(SELECT * FROM forum_body)   -> node.LoadRows()
+# Before anything can enter the board, and from there on every entry is kept.
+forumdb.Kept(@board) -> sh.Resume()
+detach ShellProvider/scripts/keep_run.etcs sh=sh top=board store=forumdb
 
 node.Index()
 node.Verify()

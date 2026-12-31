@@ -1,0 +1,61 @@
+#!/usr/bin/env etcs
+#IMPORT ACE_ROOT/modules
+
+# The sheet on /swap/. Every runtime of the page runs this one script.
+#
+# Down to Follow it makes the sheet. Follow ends when this runtime stands where
+# the one before it stands, or at once when it is the first. The lines after it
+# are the ones that show the sheet and take the pointer and the keys.
+
+spawn RenderProvider::Instance gpu
+gpu.Create()
+
+spawn WindowProvider::Window main
+main.Create(640, 480, ETCS swap)
+
+main.spawn(RenderProvider::Surface view)
+view.Create(@gpu)
+
+spawn RenderProvider::CompositeDrawable2D sheet
+sheet.Create(640, 480)
+sheet.SetRetain(1)
+view.Compose(@sheet)
+
+main.spawn(PaintProvider::PaintDocument doc)
+doc.Create(640, 480, swap)
+doc.spawn(PaintProvider::PaintLayer paper)
+paper.Create(640, 480)
+paper.Clear(0.91, 0.89, 0.84, 1.0)
+paper.SetOrder(0)
+doc.spawn(PaintProvider::PaintLayer ink)
+ink.Create(640, 480)
+ink.Clear(0.0, 0.0, 0.0, 0.0)
+ink.SetOrder(1)
+doc.SetActiveLayer(@ink)
+
+main.spawn(PaintProvider::PaintTool brush)
+main.spawn(PaintProvider::PaintSurface canvas)
+canvas.Create(@sheet)
+canvas.AttachDocument(@doc)
+canvas.Render()
+main.spawn(PaintProvider::PaintInput input)
+input.Create(@doc, @brush, @canvas)
+input.SetBrush(4.0, 0.11, 0.11, 0.10, 1.0)
+
+spawn ShellProvider::Shell sh
+sh.Create()
+sh.Follow(@main) -> sh.Resume()
+
+# One picture, whole, on this runtime's own canvas, and then the page shows it.
+spawn PaintProvider::PaintFeed feed
+feed.ProducePixels(once) -> sheet.ConsumePixels()
+sheet.Draw(@view)
+view.Present()
+sh.Front()
+
+detach PaintProvider/scripts/paint_feed.etcs feed=feed into=sheet
+detach RenderProvider/scripts/render_frames.etcs view=view
+detach swap_lead.etcs sh=sh top=main input=input
+detach PaintProvider/scripts/paint_pointer.etcs window=main input=input
+
+main.ProduceEvents() -> input.ConsumeInput()

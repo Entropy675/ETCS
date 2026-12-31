@@ -97,9 +97,11 @@ aux_view.Compose(@aux_stage)
 # ── the frame edges, and the one pump ─────────────────────────────────────
 #
 # Two frame loops, because a frame belongs to a surface. ONE event pump,
-# because the event queue belongs to the library -- `main.ProduceEvents()`
-# below drains for both windows, and `aux` needs no loop of its own.
+# because the event queue belongs to the library -- `main.Run()`
+# below polls for both windows, and `aux` needs no loop of its own.
 
+# First, so the window is run by the thread that made it.
+detach WindowProvider/scripts/window_run.etcs window=main
 detach RenderProvider/scripts/render_frames.etcs view=view
 detach RenderProvider/scripts/render_frames.etcs view=aux_view
 

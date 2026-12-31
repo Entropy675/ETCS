@@ -217,6 +217,11 @@ Entries are grouped by header and follow the order of the code in it. They name 
 - **The code now:** The constructor touches MemoryArena::getInstance() first, so the arena is always destructed after the pool has stopped and joined its workers.
 - **What was chased:** "That's not a theoretical concern -- it's what a real, reproduced SIGSEGV traced back to: at process exit, if MemoryArena ever gets first-constructed AFTER ThreadPool ... MemoryArena is torn down FIRST at exit -- while ThreadPool's own worker threads are still alive ... The crash traced to exactly that: a worker thread's own do_recv/send callback still executing, concurrently, while ~MemoryArena()'s static destructor was already mid-walk through the same arena's dtor chain."
 
+### In a browser the runtime has one pool, and more workers than edges that stand open
+- **Where:** `ETCS_SHARED_THREAD_POOL` and `DEFAULT_THREAD_POOL_THREADS` in `core/ETCS_API.h`; `ThreadPool::adopt` and `leave` in `core/ThreadPool.h`
+- **The code now:** A module takes the loader's pool as it registers. The pool has 8 workers there and 4 per image elsewhere.
+- **What was chased:** The first frame of Paint's page, where every thread is a Worker that instantiates every module again. "one shared pool of 4 is 16 Workers and a first frame at 8.8s; a pool of 2 per image is 34 and 12.1s; a pool of 4 per image is 46 and 14.4s." The page had three edges open then, so 4 was enough. It has six now, and with 4 workers two of them never ran: the page drew nothing, or didn't hear the pointer, and nothing said so.
+
 ## core/SignalContext.h
 
 ### A closure has an outer edge, so ending it does not end the process

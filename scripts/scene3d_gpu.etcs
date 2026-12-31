@@ -1,8 +1,10 @@
 #!/usr/bin/env etcs
 #IMPORT ACE_ROOT/modules
 
-# The same 3D scene as scene3d.etcs, projected THROUGH the device instead of
-# into host pixels.
+# The same 3D scene as scene3d.etcs, with the camera asking for a device. The
+# device draws it where the surface takes a device scene (the browser's canvas,
+# SceneTaker.h). A window's surface does not yet, and there it is drawn on the
+# processor.
 #
 #     ./bin/etcs scripts/scene3d_gpu.etcs
 #
@@ -36,14 +38,11 @@
 # can never disagree (ontology/View.h). Nothing to reset, because the host is
 # what a camera falls back to rather than something it has to be told to use.
 #
-# WHAT ACTUALLY CHANGES DOWNSTREAM. Nothing above the sink: the view, the
-# flatten, the near clip, the perspective divide, the fan and the depth test
-# are arithmetic about a scene and a lens, identical either way. What differs
-# is where a surviving run of pixels goes -- written as bytes into the camera's
-# buffer, or emitted as one DrawRect through the destination. On a
-# VulkanSurface those are device rects, so the frame is produced by the GPU and
-# never exists as host pixels at all. That is the same thing
-# PolygonDrawable2D has always done one dimension down.
+# WHAT ACTUALLY CHANGES DOWNSTREAM. The arithmetic is the same: the view, the
+# near clip, the perspective divide and the depth test are about a scene and a
+# lens. What differs is where the result goes -- written as pixels into the
+# canvas, or recorded as a device scene that the surface draws itself
+# (SceneTaker.h). On a window the runs are DrawRects into the canvas.
 
 spawn RenderProvider::Instance gpu
 gpu.Create()
@@ -59,10 +58,8 @@ stage.Create(1024, 768)
 stage.SetPosition(0, 0)
 stage.SetBackground(0.04, 0.05, 0.08, 1.0)
 
-stage.spawn(RenderProvider::Camera3D eye)
+spawn RenderProvider::Camera3D eye
 eye.Create(1024, 768)
-eye.SetPosition(0, 0)
-eye.SetOrder(1)
 eye.SetBackground(0.07, 0.09, 0.15, 1.0)
 eye.LookAt(0.0, 3.0, -14.0, 0.0, 0.5, 2.0)
 eye.SetLens(60.0, 0.1, 400.0)
@@ -90,14 +87,21 @@ run RenderProvider/scripts/scene3d.etcs anchor=world
 
 eye.SetScene(@world)
 
-# ── 2D UI on the camera's frame ──────────────────────────────────────────
+# The eye's canvas, a node of the stage: what the eye sees, with the 2D nodes
+# over it.
+stage.spawn(RenderProvider::CompositeDrawable2D screen)
+screen.Create(1024, 768)
+screen.SetPosition(0, 0)
+screen.SetOrder(1)
+screen.SetSubject(@eye)
+
+# ── 2D UI over the eye's picture ─────────────────────────────────────────
 #
 # Unchanged from the host version, and that is the point worth watching: these
-# are children of the camera and know nothing about how their parent's frame is
-# produced. In device mode the camera owns no picture for them to be drawn
-# into, so they compose onto the destination exactly as the camera's own spans
-# do -- same tree, same order, same coordinates.
-eye.spawn(RenderProvider::TextLabel hud)
+# are children of the canvas and know nothing about how the picture under them
+# is produced. With a device they are drawn over the device's scene -- same
+# tree, same order, same coordinates.
+screen.spawn(RenderProvider::TextLabel hud)
 hud.Create(24)
 hud.SetText(%f fps -- device projection -- wasd move / mouse look / ctrl+tab)
 hud.SetPosition(16, 16)
@@ -107,7 +111,7 @@ hud.SetPadding(6)
 hud.SetOrder(11)
 hud.BindFps(@view)
 
-eye.spawn(RenderProvider::PolygonDrawable2D reticle)
+screen.spawn(RenderProvider::PolygonDrawable2D reticle)
 reticle.Create()
 reticle.AddPoint(506, 378)
 reticle.AddPoint(518, 378)
@@ -121,6 +125,7 @@ view.Compose(@stage)
 
 main.CaptureMouse(1)
 
+# First, so the window is run by the thread that made it.
+detach scene3d_profile.etcs main=main gpu=gpu view=view
 detach scene3d_input.etcs window=main scene=world
 detach RenderProvider/scripts/render_frames.etcs view=view gpu=gpu
-detach scene3d_profile.etcs main=main gpu=gpu view=view

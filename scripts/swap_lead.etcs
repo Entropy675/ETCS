@@ -1,0 +1,14 @@
+#!/usr/bin/env etcs
+
+# Be the runtime the next one in this page follows.
+#
+#   sh      the shell that says what entered
+#   top     the tree it is said of
+#   input   what takes the pointer and the keys: the next one comes when nothing
+#           in what entered there is still pressed
+
+requires sh [Shell]
+requires top [Environmental]
+requires input [Environmental]
+
+sh.Lead(@top, @input)

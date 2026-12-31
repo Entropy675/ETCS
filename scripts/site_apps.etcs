@@ -1,0 +1,70 @@
+#!/usr/bin/env etcs
+#IMPORT ACE_ROOT/modules
+
+# The pages that run ETCS in the browser, one list for both spellings of the
+# site (run_website.etcs, run_tls_website.etcs):
+#
+#     run site_apps.etcs tree=tree
+#
+# Each module lists the files its own page needs, as if the page were at the
+# root, and this says where the page lives. A page's urls are relative, so it
+# doesn't learn that, and its address takes the slash: the server sends /paint
+# to /paint/.
+
+requires tree [FileHtmlPage]
+
+# /shell/ and /wasm/, which every page here starts from.
+run ShellProvider/scripts/shell_mounts.etcs tree=tree
+
+tree.SetMountPrefix(paint)
+run PaintProvider/scripts/paint_mounts.etcs tree=tree
+
+tree.SetMountPrefix(chess)
+run ChessProvider/scripts/chess_mounts.etcs tree=tree
+
+tree.SetMountPrefix(golf)
+run GolfProvider/scripts/golf_mounts.etcs tree=tree
+
+tree.SetMountPrefix(kart)
+run KartProvider/scripts/kart_mounts.etcs tree=tree
+
+# A bare canvas, the Window module's own page.
+tree.SetMountPrefix(window)
+run WindowProvider/scripts/window_mounts.etcs tree=tree
+
+# Signing in. Its desk is run_website.etcs's (account_site.etcs).
+tree.SetMountPrefix(account)
+run AccountProvider/scripts/account_mounts.etcs tree=tree
+
+# The board on the front page. Its copy here is run by live_room.etcs.
+tree.SetMountPrefix(live)
+run LiveProvider/scripts/live_mounts.etcs tree=tree
+
+# A board of one's own, to share by a link.
+tree.SetMountPrefix(life)
+run LiveProvider/scripts/life_mounts.etcs tree=tree
+
+# The explainers are the site's own pages (www/replay/, www/ask/). What their
+# scripts run comes from the modules.
+tree.SetMountPrefix(replay)
+tree.MountFile(PaintProvider/scripts/paint_feed.etcs ACE_ROOT/modules/PaintProvider/scripts/paint_feed.etcs)
+tree.MountFile(PaintProvider/scripts/paint_pointer.etcs ACE_ROOT/modules/PaintProvider/scripts/paint_pointer.etcs)
+tree.MountFile(RenderProvider/scripts/render_frames.etcs ACE_ROOT/modules/RenderProvider/scripts/render_frames.etcs)
+tree.MountFile(ShellProvider/scripts/keep_run.etcs ACE_ROOT/modules/ShellProvider/scripts/keep_run.etcs)
+tree.MountFile(stage.css ACE_ROOT/modules/WindowProvider/scripts/www/stage.css)
+tree.MountFile(stage_fullscreen.js ACE_ROOT/modules/WindowProvider/scripts/www/stage_fullscreen.js)
+
+tree.SetMountPrefix(ask)
+tree.MountFile(scene3d_look.etcs ACE_ROOT/scripts/scene3d_look.etcs)
+tree.MountFile(stage.css ACE_ROOT/modules/WindowProvider/scripts/www/stage.css)
+tree.MountFile(stage_fullscreen.js ACE_ROOT/modules/WindowProvider/scripts/www/stage_fullscreen.js)
+
+tree.SetMountPrefix(swap)
+tree.MountFile(PaintProvider/scripts/paint_feed.etcs ACE_ROOT/modules/PaintProvider/scripts/paint_feed.etcs)
+tree.MountFile(PaintProvider/scripts/paint_pointer.etcs ACE_ROOT/modules/PaintProvider/scripts/paint_pointer.etcs)
+tree.MountFile(RenderProvider/scripts/render_frames.etcs ACE_ROOT/modules/RenderProvider/scripts/render_frames.etcs)
+tree.MountFile(swap_lead.etcs ACE_ROOT/scripts/swap_lead.etcs)
+tree.MountFile(stage.css ACE_ROOT/modules/WindowProvider/scripts/www/stage.css)
+tree.MountFile(stage_fullscreen.js ACE_ROOT/modules/WindowProvider/scripts/www/stage_fullscreen.js)
+
+tree.SetMountPrefix()

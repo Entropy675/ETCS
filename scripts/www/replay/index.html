@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon/favicon.svg">
+<link rel="apple-touch-icon" href="/favicon/apple-touch-icon.png">
+<link rel="manifest" href="/favicon/site.webmanifest">
+<title>What you did is enough to make it again</title>
+<link rel="stylesheet" href="stage.css">
+<link rel="stylesheet" href="/site.css">
+<link rel="stylesheet" href="/explain.css">
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="/"><img src="/favicon/logo-mark-tall.svg" alt="">ANTICURRENT ENTROPY</a>
+  <nav>
+    <a href="/#running">Running here</a>
+    <a href="/replay/">Replay</a>
+    <a href="/swap/">Swap</a>
+    <a href="/ask/">Ask</a>
+    <a href="/whitepaper.html">Whitepaper</a>
+    <a href="/philosophy.html">Philosophy</a>
+    <a href="/account/">Sign in</a>
+  </nav>
+</header>
+<main>
+<h1>What you did is enough to make it again</h1>
+<p>Press start and draw something.</p>
+<div id="stage">
+  <canvas id="canvas" width="640" height="480"></canvas>
+  <button data-start type="button">start</button>
+</div>
+<p class="under"><button id="fsbtn" type="button">expand</button> The sheet is ETCS running in this page, about 11 MB of it.</p>
+
+<h2>Now throw it away</h2>
+<p>The first of these ends the runtime. Its memory is gone, and the picture with it. Press start once more and a new one
+makes an empty sheet, then takes in everything you did, in the order you did it.</p>
+<p><a class="press" href="./">end it, and come back</a> <a class="press" href="?new">an empty sheet</a></p>
+<p>The picture was never saved. What was kept is each key and each move of the pointer, in one file in this browser. The
+terminal in the corner says how many went back in.</p>
+<p>After every 256 of them the first runtime also kept two hashes, one of what is there and one of the values it
+holds. The new one works them out again on the way and says if any came out different.</p>
+
+<h2>Why it comes out the same</h2>
+<p><b>One order.</b> Whichever thread brings it, what enters the sheet gets a place, and the next thing gets the next
+one. That count is all the time the sheet has.</p>
+<blockquote>there is no global clock to consult, only the specific pairs of events that actually touch.
+<a href="/philosophy.html">philosophy</a></blockquote>
+<p><b>One way in.</b> How long you waited between two moves isn't kept, because the sheet can't read it. Nothing it does
+depends on something that didn't come in this way.</p>
+<blockquote>the boundary of a types surface, it's the edge of the causal structure that it can read</blockquote>
+<p>So the kept inputs aren't a description of the drawing. Put in again, they draw it.</p>
+<p class="next"><a href="/ask/">Next: a call is a question</a></p>
+</main>
+<script src="stage_fullscreen.js"></script>
+<script>EtcsStageFullscreen({ stage: document.getElementById('stage'), button: document.getElementById('fsbtn') });</script>
+<script src="/shell/terminal.js" data-run="replay.etcs" data-holds="24" data-wait data-resume></script>
+</body>
+</html>

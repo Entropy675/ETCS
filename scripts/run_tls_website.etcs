@@ -1,16 +1,23 @@
 #!/usr/bin/env etcs
 #IMPORT ACE_ROOT/modules
 
+# run_website.etcs over TLS: the same pages, tar-pit and lobby.
+
 spawn NetworkProvider::HttpServer web
 web.SetPort(8443)
 web.EnableTLS(/tmp/etcs-cert.pem /tmp/etcs-key.pem)
 
-web.spawn(NetworkProvider::StaticHtmlPage landing)
-landing.SetHtmlFromFile(./www/index.html)
+# Cross-origin isolation. The browser gives shared memory, which the runtime's
+# threads need, only to a page sent with these two over TLS or from localhost.
+# They cover the whole server: every page here has the terminal, and nothing any
+# page loads comes from another origin.
+web.AddHeader(Cross-Origin-Opener-Policy same-origin)
+web.AddHeader(Cross-Origin-Embedder-Policy require-corp)
 
 web.spawn(NetworkProvider::FileHtmlPage tree)
 tree.LoadFromDisk(./www)
 tree.SetDefaultExtension(.html)
+run site_apps.etcs tree=tree
 tree.ListPaths()
 
 spawn NetworkProvider::TarpitNode tarpit
@@ -18,8 +25,31 @@ tarpit.LoadDefaultTarpitPatterns()
 
 web.AddHandler(@tarpit Request @tarpit Filter)
 web.AddHandler(@web Serve)
+# Where two runtimes meet: links at /link/, and the hall their names are in.
+# The hub is made here so that accounts can say who comes in by it.
+web.spawn(NetworkProvider::LinkHub links)
+run NetworkProvider/scripts/hall.etcs web=web
+
+# The front page's board, which a tab follows at /meet/board.
+run LiveProvider/scripts/live_room.etcs web=web
+
+# Accounts, at /account/. The name is the one in a visitor's address bar: change
+# it to reach this server by another. Letters are sent once you run
+# AccountProvider/scripts/account_mail.etcs accounts=accounts
+spawn AccountProvider::Accounts accounts
+run AccountProvider/scripts/account_site.etcs web=web accounts=accounts links=links
+accounts.Open(anticurrententropy.com)
+
 web.Start()
 web.IsStarted()
 
-detach ChessProvider/scripts/chess_lobby.etcs
 detach forum_lobby.etcs
+
+# http, on port 80, sent on to the https address. Say ToHttps(443) instead if
+# something in front forwards 443 here. Binding port 80 takes the right to
+# (setcap cap_net_bind_service on the loader, or a forward from a higher port):
+# without it these lines fail, the log says so, and the site runs as above.
+spawn NetworkProvider::HttpServer plain
+plain.SetPort(80)
+plain.ToHttps(8443)
+plain.Start()

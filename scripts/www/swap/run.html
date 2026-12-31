@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The sheet</title>
+<link rel="stylesheet" href="stage.css">
+<style>
+  /* One runtime of /swap/, in a frame that has the canvas's shape. */
+  html, body { overflow:hidden; }
+  #stage { height:100%; padding:0; }
+  canvas#canvas { border:0; border-radius:0; box-shadow:none; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="canvas" width="640" height="480"></canvas></div>
+<script src="/shell/terminal.js" data-run="run.etcs" data-holds="24"></script>
+</body>
+</html>

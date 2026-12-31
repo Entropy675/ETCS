@@ -1,6 +1,5 @@
 <!DOCTYPE html>
 <html lang="en"><head>
-<meta http-equiv="content-type" content="text/html; charset=UTF-8">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" type="image/svg+xml" href="/favicon/favicon.svg">
@@ -12,126 +11,205 @@
 <link rel="manifest" href="/favicon/site.webmanifest">
 <title>ACE</title>
 <style>
-  :root { --light:#e8e2d5; --sel:#c9b458; --ink:#1c1c1a;
-          --bg:#14150f; --panel:#1b1c14; --line:#3b3d31; --dim:#8d907c;
-          --ok:#8fbf7a; }
-  * { box-sizing:border-box; }
-  body { margin:0; min-height:100vh; background:var(--bg); color:var(--light);
-         font:14px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;
-         display:flex; flex-direction:column; }
-  header { padding:14px 20px; border-bottom:1px solid var(--line);
-           background:var(--panel); display:flex; align-items:baseline; gap:14px;
-           flex-wrap:wrap; }
-  .brand { color:var(--sel); letter-spacing:.16em; font-size:15px; }
-  .sub { color:var(--dim); font-size:11px; }
-  .hero { display:grid; grid-template-columns:66px 1fr; align-items:stretch;
-          gap:22px; margin-bottom:34px; }
+  .hero { display:grid; grid-template-columns:54px minmax(0, 1fr); gap:22px; align-items:stretch; margin-bottom:22px; }
   .hero-logo { width:100%; height:100%; object-fit:contain; display:block; }
-  .hero-text { display:flex; flex-direction:column; justify-content:center; }
-  .hero-name { display:block; font-size:24px; letter-spacing:.05em; color:var(--light);
-               margin-bottom:6px; }
-  .spacer { flex:1; }
-  #uptime { color:var(--dim); font-size:11px; }
-  main { flex:1; max-width:860px; margin:0 auto; padding:36px 20px 60px; width:100%; }
-  h1 { font-size:20px; font-weight:normal; margin:0 0 6px; letter-spacing:.02em; }
-  .lede { color:var(--dim); margin:0 0 12px; max-width:62ch; }
-  h2 { font-size:11px; font-weight:normal; color:var(--dim); letter-spacing:.12em;
-       text-transform:uppercase; margin:34px 0 12px;
-       border-bottom:1px solid var(--line); padding-bottom:6px; }
-  a.card { display:block; text-decoration:none; color:inherit;
-           border:1px solid var(--line); padding:14px 16px; margin-bottom:10px;
-           background:var(--panel); transition:border-color .12s,background .12s; }
-  a.card:hover { border-color:var(--sel); background:#1e1f16; }
-  a.card .name { color:var(--sel); letter-spacing:.04em; }
-  a.card .path { color:var(--dim); font-size:11px; float:right; }
-  a.card .what { color:var(--light); margin-top:6px; font-size:13px; }
-  a.card .why  { color:var(--dim); margin-top:5px; font-size:12px; max-width:70ch; }
-  footer { border-top:1px solid var(--line); padding:14px 20px;
-           color:var(--dim); font-size:11px; }
-  code { color:var(--sel); }
+  .hero h1 { margin-top:0; }
+  @media (max-width:720px) { .hero { grid-template-columns:32px minmax(0, 1fr); gap:14px; } }
+  .live { border:1px solid var(--line); border-radius:8px; background:var(--panel); padding:12px; }
+  #stage { position:relative; }
+  /* The canvas's pixels are the window's (live.etcs); this is how big it is shown. */
+  canvas#canvas { display:block; width:100% !important; height:auto !important; aspect-ratio:960 / 620; border-radius:4px;
+                  background:var(--bg) url(/shell/loading.gif) center / 10% auto no-repeat; cursor:crosshair; touch-action:none; }
+  .under { display:grid; grid-template-columns:minmax(0, 3fr) minmax(0, 2fr); gap:18px; margin:12px 4px 2px; font-size:13px; }
+  .under p { margin:0; color:var(--dim); }
+  .tools { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:10px 4px 0; font-size:12px; }
+  .tools button { padding:3px 10px; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:4px; font:inherit; font-size:12px; cursor:pointer; }
+  .tools button:hover { border-color:var(--accent); color:var(--accent); }
+  .tools a { margin-left:auto; }
+  .tools form { display:flex; gap:6px; }
+  .tools input { width:8em; padding:3px 8px; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:4px; font:inherit; font-size:12px; }
+  .under pre { margin:0; padding:8px 12px; overflow-x:auto; border-left:2px solid var(--accent); background:var(--bg); color:var(--fg); font:inherit; font-size:12px; }
+  @media (max-width:720px) { .under { grid-template-columns:1fr; } }
+  .modules { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); column-gap:28px; margin:0; font-size:13px; }
+  .modules div { display:grid; grid-template-columns:92px minmax(0, 1fr); gap:10px; padding:9px 0; border-bottom:1px solid var(--line); }
+  .modules dt { color:var(--accent); }
+  .modules dd { margin:0; color:var(--dim); }
+  @media (max-width:720px) { .modules { grid-template-columns:1fr; } }
 </style>
+<link rel="stylesheet" href="/site.css">
 </head>
 <body>
-<header>
-  <span class="brand">ACE</span>
-  <span class="sub">Anticurrent Entropy</span>
-  <span class="spacer"></span>
-  <span id="uptime" style="color: var(--ok);">ETCS runtime up</span>
+<header class="bar">
+  <a class="brand" href="/"><img src="/favicon/logo-mark-tall.svg" alt="">ANTICURRENT ENTROPY</a>
+  <nav>
+    <a href="#running">Running here</a>
+    <a href="#how">How it works</a>
+    <a href="#modules">Modules</a>
+    <a href="/whitepaper.html">Whitepaper</a>
+    <a href="/philosophy.html">Philosophy</a>
+    <a href="https://github.com/Entropy675/ETCS">Code</a>
+    <a href="/account/">Sign in</a>
+  </nav>
 </header>
 
 <main>
-  <div class="hero">
+  <section class="hero">
     <img class="hero-logo" src="/favicon/logo-mark-tall.svg" alt="">
-    <div class="hero-text">
-      <span class="hero-name">Anticurrent Entropy Inc.</span>
+    <div>
       <h1>Everything on this page is served by one runtime.</h1>
       <p class="lede">
         Not one process per service. One process, in which each of the things below
         is a set of entities that happen to be reachable over HTTP.
       </p>
-      <a href="https://github.com/Entropy675/ETCS">The code is available here (GitHub)</a>
-      <a href="https://github.com/Entropy675/ETCS-Commons">LGPL commons available here (GitHub)</a>
-      <a href="https://github.com/Entropy675/ACE-Build-Tools">Use these build tools to build (GitHub)</a>
     </div>
+  </section>
+
+  <section class="live" aria-label="One board, kept by the server and by this tab">
+    <div id="stage">
+      <canvas id="canvas" width="960" height="620">A board of life shared with the server. It needs JavaScript and WebAssembly.</canvas>
+    </div>
+    <div class="tools">
+      <button data-call="board.Tool draw">draw</button>
+      <button data-call="board.Tool glider">glider</button>
+      <button data-call="board.Tool spaceship">spaceship</button>
+      <button data-call="board.Tool gun">gun</button>
+      <button data-call="board.Tool seed">seed</button>
+      <button data-call="board.Tool soup">soup</button>
+      <button data-call="board.Tool erase">erase</button>
+      <a href="/life/">A board of your own, shared by a code &rarr;</a>
+      <form id="code" action="/life/"><input name="join" placeholder="code" maxlength="24" autocomplete="off" autocapitalize="none" aria-label="A board's code"><button>join</button></form>
+    </div>
+    <div class="under">
+      <p>Everyone on this page shares this board. This tab runs ETCS as WebAssembly, and the server runs the same
+        source built for its own machine. Only presses and a slow tick cross. Each side works the board out for
+        itself, and both say what they came to. Press or drag to draw. A cell's colour is how long it has lived:
+        red when new, violet when old.</p>
+<pre>far.Inputs() -&gt; board.Follow()
+board.Emit() -&gt; far.Take()</pre>
+    </div>
+  </section>
+
+  <h2 id="running">Running here</h2>
+  <div class="cards">
+    <a class="card" href="/chess/">
+      <span class="name">CHESS</span>
+      <span class="what">Two players, a board each.</span>
+      <span class="why">The board runs in your tab. Share the link to bring someone in.</span>
+      <span class="path">/chess/</span>
+    </a>
+    <a class="card" href="/forum.html">
+      <span class="name">FORUM</span>
+      <span class="what">Threads, basic bulletin board.</span>
+      <span class="why">Simple anon style forum implementation.</span>
+      <span class="path">/forum.html</span>
+    </a>
+    <a class="card" href="/paint/">
+      <span class="name">PAINT</span>
+      <span class="what">A drawing app: canvas, palette, and a live shell.</span>
+      <span class="why">The whole runtime running in your tab -- the server draws nothing.</span>
+      <span class="path">/paint/</span>
+    </a>
+    <a class="card" href="/golf/">
+      <span class="name">GOLF</span>
+      <span class="what">Six courses, with pads, springs and powers.</span>
+      <span class="why">Drag back from the ball and let go.</span>
+      <span class="path">/golf/</span>
+    </a>
+    <a class="card" href="/kart/">
+      <span class="name">KART</span>
+      <span class="what">A battle in eleven arenas, and eleven things to drive.</span>
+      <span class="why">W to go, A and D to steer, Space to fire.</span>
+      <span class="path">/kart/</span>
+    </a>
+    <a class="card" href="/life/">
+      <span class="name">LIFE</span>
+      <span class="what">A board of your own, to share.</span>
+      <span class="why">82,944 cells worked out in your tab. A link lets someone follow and press.</span>
+      <span class="path">/life/</span>
+    </a>
+    <a class="card" href="/window/">
+      <span class="name">WINDOW</span>
+      <span class="what">A bare canvas in your tab.</span>
+      <span class="why">Draw on it, and open the terminal beside it.</span>
+      <span class="path">/window/</span>
+    </a>
   </div>
-  <h2>Running here</h2>
 
-  <a class="card" href="https://anticurrententropy.com/chess.html">
-    <span class="path">/chess.html</span>
-    <span class="name">CHESS</span>
-    <div class="what">Two players, one board, no account.</div>
-    <div class="why">
-      Share the URL to bring someone in.
-    </div>
-  </a>
+  <h2 id="how">How it works, by running it</h2>
+  <div class="cards">
+    <a class="card" href="/replay/">
+      <span class="name">REPLAY</span>
+      <span class="what">What you did is enough to make it again.</span>
+      <span class="why">Draw something, throw the runtime away, and watch the next one draw it.</span>
+      <span class="path">/replay/</span>
+    </a>
+    <a class="card" href="/swap/">
+      <span class="name">SWAP</span>
+      <span class="what">Replace it while it runs.</span>
+      <span class="why">A second runtime takes in all you did and carries on from there.</span>
+      <span class="path">/swap/</span>
+    </a>
+    <a class="card" href="/ask/">
+      <span class="name">ASK</span>
+      <span class="what">A call is a question.</span>
+      <span class="why">Three things go into one. Change each and see what changes.</span>
+      <span class="path">/ask/</span>
+    </a>
+  </div>
 
-  <a class="card" href="https://anticurrententropy.com/forum.html">
-    <span class="path">/forum.html</span>
-    <span class="name">FORUM</span>
-    <div class="what">Threads, basic bulletin board.</div>
-    <div class="why">
-      Simple anon style forum implementation.
-    </div>
-  </a>
+  <h2 id="modules">The modules</h2>
+  <dl class="modules">
+    <div><dt>Account</dt><dd>Sign-in, ownership and account recovery. <a href="/account/">Your account</a></dd></div>
+    <div><dt>Chess</dt><dd>Rules and a board for two. <a href="/chess/">Chess</a></dd></div>
+    <div><dt>Database</dt><dd>SQLite, kept by the server. Behind accounts and the <a href="/forum.html">forum</a></dd></div>
+    <div><dt>DDNS</dt><dd>Keeps the server&rsquo;s domain name pointed at it. Server only, started by hand</dd></div>
+    <div><dt>Forum</dt><dd>Threads and replies. <a href="/forum.html">Forum</a></dd></div>
+    <div><dt>Geometry</dt><dd>Shapes as facets: pyramids, shells, heaps of grain. <a href="/kart/">Kart&rsquo;s arenas</a> are built from them</dd></div>
+    <div><dt>Golf</dt><dd>Courses, balls and the match. <a href="/golf/">Golf</a></dd></div>
+    <div><dt>Kart</dt><dd>Arenas, vehicles and the battle. <a href="/kart/">Kart</a></dd></div>
+    <div><dt>Layout</dt><dd>Boxes placed in a window. <a href="/golf/">Golf</a>, <a href="/kart/">kart</a> and <a href="/paint/">paint</a> use it</dd></div>
+    <div><dt>Live</dt><dd>The board at the top of this page, and <a href="/life/">your own</a></dd></div>
+    <div><dt>Network</dt><dd>HTTP, TLS and the links between runtimes. It serves this page</dd></div>
+    <div><dt>Paint</dt><dd>Layers, brushes and pages. <a href="/paint/">Paint</a></dd></div>
+    <div><dt>Probe</dt><dd>Reads pixels back for the testers. No page uses it</dd></div>
+    <div><dt>Render</dt><dd>Draws the canvases here. <a href="/window/">Window</a></dd></div>
+    <div><dt>Shell</dt><dd>The terminal in the corner. <a href="/shell/">On its own page</a></dd></div>
+    <div><dt>Window</dt><dd>The window and its input. <a href="/window/">Window</a></dd></div>
+  </dl>
 
   <h2>What it is</h2>
+  <div class="cards">
+    <a class="card" href="/whitepaper.html">
+      <span class="name">WHITEPAPER</span>
+      <span class="what">The runtime, and why it is shaped this way.</span>
+      <span class="why">Type identity, ABI contract, capability boundary and causal graph as one compile-time artifact.</span>
+      <span class="path">/whitepaper.html</span>
+    </a>
+    <a class="card" href="/philosophy.html">
+      <span class="name">PHILOSOPHY</span>
+      <span class="what">Why make something new?</span>
+      <span class="why">Question seeking answers.</span>
+      <span class="path">/philosophy.html</span>
+    </a>
+  </div>
 
-  <a class="card" href="https://anticurrententropy.com/whitepaper.html">
-    <span class="path">/whitepaper.html</span>
-    <span class="name">WHITEPAPER</span>
-    <div class="what">The runtime, and why it is shaped this way.</div>
-    <div class="why">
-      Type identity, ABI contract, capability boundary and causal graph as one
-      compile-time artifact.
-    </div>
-  </a>
-  <a class="card" href="https://anticurrententropy.com/philosophy.html">
-    <span class="path">/philosophy.html</span>
-    <span class="name">PHILOSOPHY</span>
-    <div class="what">Why make something new?</div>
-    <div class="why">
-      Question seeking answers.
-    </div>
-  </a>
+  <h2>The code</h2>
+  <p class="lede">
+    <a href="https://github.com/Entropy675/ETCS">The runtime</a> ·
+    <a href="https://github.com/Entropy675/ETCS-Commons">LGPL commons</a> ·
+    <a href="https://github.com/Entropy675/ACE-Build-Tools">Build tools</a>
+  </p>
 </main>
 
 <footer>
-  Anticurrent Entropy Inc. · the two demos above are the smallest
+  <a href="/contact.html">Contact us</a> · Anticurrent Entropy Inc. · the demos above are the smallest
   complete instances of the thing, not mockups of it.
 </footer>
 
 <script>
-// Uptime by asking the forum how long it has been idle -- the cheapest
-// liveness signal already on the wire, and it doubles as proof the runtime
-// behind this page is the one serving it.
-(async function () {
-  const el = document.getElementById('uptime');
-  try {
-    const r = await fetch('/');
-    el.textContent = r.ok ? 'ETCS runtime up' : 'ETCS runtime unreachable';
-    el.style.color = r.ok ? 'var(--ok)' : 'var(--dim)';
-  } catch (e) { el.textContent = 'ETCS runtime unreachable'; }
-})();
+  // The runtime's window hears keys for the whole page before a box does.
+  for (const what of ['keydown', 'keypress', 'keyup'])
+    window.addEventListener(what, function (ev) { if (document.getElementById('code').contains(ev.target)) ev.stopImmediatePropagation(); }, true);
 </script>
-
+<script src="/shell/terminal.js" data-run="live/live.etcs" data-holds="32" defer></script>
 </body></html>

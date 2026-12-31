@@ -19,7 +19,6 @@
 #     Root> jobs                          # the two detached edges, by id
 #     Root> scripts/scene_layer.etcs view=<RID> backdrop=<RID>
 #     Root> scripts/scene_reset.etcs view=<RID> backdrop=<RID>
-#     Root> scripts/scene_pump.etcs  main=<RID>
 #     Root> signal 2 interrupt            # stop the frame edge, keep the shell
 #
 # The RIDs come from the navigator, which prints them under "Root script names
@@ -37,28 +36,18 @@
 # authority now, and Ctrl+C at the prompt is what ends the closure the script
 # opened. `jobs` lists its members; `signal <id> interrupt` stops one.
 #
-# THE THREAD LEDGER, and the one caveat worth knowing before you start:
+# THE THREAD LEDGER:
 #
-#   1. this script's thread    -- runs the lines below, then becomes the
+#   1. the first thread        -- makes the window, then Window.Run: its
+#                                 poll loop (GLFW affinity)
+#   2. a new thread            -- the lines after the first detach, then the
 #                                 shell's prompt loop
-#   2. a ThreadPool worker     -- Window.ProduceEvents, held for the window's
+#   3. a ThreadPool worker     -- Window.ProduceEvents, held for the window's
 #                                 lifetime
-#   3. a detached thread       -- Window.ConsumeEvents, blocked on the input
+#   4. a detached thread       -- Window.ConsumeEvents, blocked on the input
 #                                 stream
-#   4. a ThreadPool worker     -- Surface.ProduceFrames, the frame clock
-#   5. a detached thread       -- Surface.ConsumeFrames, every Vulkan call
-#
-# THE CAVEAT: GLFW binds event polling to the thread that created the window,
-# which is thread 1 -- and thread 1 is at the prompt. So nothing is calling
-# glfwPollEvents while you are typing: FRAMES KEEP PRESENTING (that is thread
-# 5, and Vulkan is happy to present from a thread that did not create the
-# window), but keystrokes into the window and the close button do not arrive
-# until something polls. Run
-#
-#     Root> scripts/scene_pump.etcs main=<RID>
-#
-# to service the queue once, from the correct thread. Living with that is the
-# price of having a prompt; main.Run() is the trade in the other direction.
+#   5. a ThreadPool worker     -- Surface.ProduceFrames, the frame clock
+#   6. a detached thread       -- Surface.ConsumeFrames, every Vulkan call
 
 spawn RenderProvider::Instance gpu
 gpu.Create()
@@ -102,9 +91,8 @@ view.Blit(@backdrop, 80, 60, 864, 648, 1.0)
 
 # ── the edges ────────────────────────────────────────────────────────────
 #
-# Input first: ProduceEvents spins on IsActive() before registering an
-# observer, so detaching it before the window is live just burns thread 2
-# waiting.
+# First, so the window is run by the thread that made it.
+detach WindowProvider/scripts/window_run.etcs window=main
 detach WindowProvider/scripts/window_events.etcs window=main
 
 # And the frame pump. This is the last line that starts anything, and after

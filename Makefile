@@ -30,6 +30,14 @@ endif
 # is every suffix a module target may leave in modules/<name>/.
 MODULE_EXTS := $(LIB_EXT) wasm
 
+# Web artifacts have a directory of their own, because it is served: the native
+# runtime, the .so modules and the shaders are in bin/, and a server that mounts
+# bin/ publishes them all. It is also the one copy. A copy beside each page goes
+# on answering with the last build's modules after the loader has been rebuilt.
+# The loader's half of this is ARTIFACT_DIR in loaders/Makefile (from ace); a
+# module's artifact is moved here.
+WASM_DIR := $(TARGET_DIR)/wasm
+
 # Registration/Hash files
 ONTOLOGY_HASH_FILE := ./ontology_hashes.h
 LIBS_HASH_FILE     := ./libs_hashes.h
@@ -124,10 +132,12 @@ module_%: $(HASH_PREREQ)
 	$(MAKE) -C $(MODULES_DIR)/$*
 	@mkdir -p $(TARGET_DIR)
 	@for ext in $(MODULE_EXTS); do \
+		case "$$ext" in wasm) dest=$(WASM_DIR);; *) dest=$(TARGET_DIR);; esac; \
 		for f in $(MODULES_DIR)/$*/*.$$ext; do \
 			if [ -f "$$f" ]; then \
-				mv -f "$$f" $(TARGET_DIR)/; \
-				echo "✓ Moved: $$f -> $(TARGET_DIR)/"; \
+				mkdir -p "$$dest"; \
+				mv -f "$$f" "$$dest"/; \
+				echo "✓ Moved: $$f -> $$dest/"; \
 			fi; \
 		done; \
 	done
@@ -137,7 +147,7 @@ clean_module_%:
 		echo "[-] Error: Module '$*' not found in $(MODULES_DIR)/"; exit 1; \
 	fi
 	$(MAKE) -C $(MODULES_DIR)/$* clean
-	@rm -f $(TARGET_DIR)/$*.$(LIB_EXT) $(TARGET_DIR)/$*.wasm
+	@rm -f $(TARGET_DIR)/$*.$(LIB_EXT) $(WASM_DIR)/$*.wasm
 
 # ====================================================================
 # HASH GENERATION
@@ -203,10 +213,12 @@ copy_modules:
 	@echo "\n--- Moving Modules to $(TARGET_DIR)/ ---"
 	@for dir in $(MODULE_SUBDIRS); do \
 		for ext in $(MODULE_EXTS); do \
+			case "$$ext" in wasm) dest=$(WASM_DIR);; *) dest=$(TARGET_DIR);; esac; \
 			for f in $$dir/*.$$ext; do \
 				if [ -f "$$f" ]; then \
-					mv -f "$$f" $(TARGET_DIR)/; \
-					echo "✓ Moved module: $$f -> $(TARGET_DIR)/"; \
+					mkdir -p "$$dest"; \
+					mv -f "$$f" "$$dest"/; \
+					echo "✓ Moved module: $$f -> $$dest/"; \
 				fi; \
 			done; \
 		done; \
@@ -225,7 +237,7 @@ clean:
 	done
 	@rm -f $(ONTOLOGY_HASH_FILE) $(LIBS_HASH_FILE) $(CORE_HASH_FILE)
 	@rm -f $(TARGET_DIR)/Run_*
-	@rm -f $(TARGET_DIR)/*.$(LIB_EXT) $(TARGET_DIR)/*.wasm
+	@rm -f $(TARGET_DIR)/*.$(LIB_EXT) $(WASM_DIR)/*.wasm
 	@echo "--- Cleanup Complete ---\n"
 
 clean_loaders:
@@ -239,5 +251,5 @@ clean_modules:
 	@for dir in $(MODULE_SUBDIRS); do \
 		if [ -d "$$dir" ]; then $(MAKE) -C "$$dir" clean; fi; \
 	done
-	@rm -f $(TARGET_DIR)/*.$(LIB_EXT) $(TARGET_DIR)/*.wasm
+	@rm -f $(TARGET_DIR)/*.$(LIB_EXT) $(WASM_DIR)/*.wasm
 	@echo "--- Module Cleanup Complete ---\n"

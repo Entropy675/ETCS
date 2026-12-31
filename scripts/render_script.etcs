@@ -7,7 +7,7 @@
 #
 # THREE THREADS, and only one of them is negotiable:
 #
-#   1. THIS script's own thread -- the first OS thread. GLFW binds window
+#   1. THIS script's own thread -- from the detach below to the end. GLFW binds window
 #      creation and event polling to whichever thread called them, so
 #      whatever creates the window here has to be whatever polls it. That
 #      is main.Create() below, and then view.RunDemo() (which polls the
@@ -42,6 +42,10 @@ gpu.Create()
 # VkSurfaceKHR from the window's native handle and its swapchain extent
 # from the window's size. Ordering here is a real dependency, not style.
 spawn WindowProvider::Window main
+# Input, exactly as graphical_script.etcs does it, and before the window is made:
+# what is left of this script goes on on a thread of its own from here, which then
+# makes the window and polls it (RunDemo). The key edge waits for the window.
+detach WindowProvider/scripts/window_events.etcs window=main
 main.Create(800, 600, 'ETCS RenderProvider')
 
 # Child, not a root spawn: the parent link IS the binding between a surface
@@ -72,11 +76,6 @@ base.Blit(@overlay, 140, 130, 0, 0, 0.8)
 view.Clear(0.05, 0.05, 0.08, 1.0)
 view.Blit(@base, 80, 60, 640, 480, 1.0)
 view.Present()
-
-# Input, exactly as graphical_script.etcs does it. Detached AFTER the
-# window is live: ProduceEvents spins on IsActive() before registering an
-# observer, so detaching it earlier just burns thread 2 waiting.
-detach WindowProvider/scripts/window_events.etcs window=main
 
 # Owns thread 1 for the rest of the run: polls, clears, draws, presents,
 # and returns when the frame count runs out or the window is closed.

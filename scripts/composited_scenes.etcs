@@ -65,10 +65,11 @@ run RenderProvider/scripts/scene_bars.etcs anchor=stage
 view.Clear(0.02, 0.02, 0.03, 1.0)
 stage.Draw(@view)
 
-detach WindowProvider/scripts/window_events.etcs window=main
+# First, so the window is run by the thread that made it.
+detach WindowProvider/scripts/window_run.etcs window=main
 detach RenderProvider/scripts/render_frames.etcs view=view
 
-main.Run(1024, 768, 'ETCS composited scenes')
+run WindowProvider/scripts/window_events.etcs window=main
 
 view.Delete()
 gpu.Delete()

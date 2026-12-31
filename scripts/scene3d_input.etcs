@@ -15,11 +15,8 @@
 # the producer is handed in (core/CommandExecutor.h), which is exactly what
 # makes that possible.
 #
-# IT REPLACES window_events.etcs RATHER THAN JOINING IT. ProduceEvents is
-# where PollEvents gets called -- it is the OS message pump as well as the
-# event source -- so this edge is what keeps the window alive, and the cross
-# still ends the closure through it. Run both and you get two observers on the
-# ring, which works, and two pumps, which is a waste.
+# IT REPLACES window_events.etcs RATHER THAN JOINING IT. Run both and you get two
+# observers on the ring, which works, and every key logged beside being used.
 #
 # CONTROLS, and the direction is deliberate: the SCENE moves, not the camera.
 # What a projection can see is the relative position of the two, and moving the
@@ -64,9 +61,6 @@ requires scene [Drawable]
 # the pointer is -- so they travel separately and neither queues behind the
 # other's bursts (WindowProvider/OS/WindowTypes.h). An edge blocks the thread that
 # states it, so the pointer half is detached and this thread keeps the keys.
-#
-# The keys edge is also the window's event pump, which is why it is the one
-# that ends the closure when the window closes; the pointer edge only drains.
 detach scene3d_look.etcs window=window scene=scene
 
 window.ProduceEvents() -> scene.ConsumeInput()

@@ -2,36 +2,34 @@
 #IMPORT ACE_ROOT/modules
 
 # The whole site. Owns the transport and nothing else: each domain is detached
-# and brings its own routes, so this file never learns what a thread or a board
-# is.
+# and brings its own page and its own routes, so this file never learns what a
+# thread or a board is.
 #
-# Order matters twice over.
-#
-# The LANDING PAGE is added first. HttpServer::ResolvePath walks typed children
-# in the order they were added and takes the first match, and chess_web.etcs's
-# own board_page also answers "/" -- so whichever is attached first owns it.
-# Adding landing here, before either lobby is detached, is what makes that
-# deterministic rather than a function of which script ran first.
-#
-# The lobbies are detached AFTER Start. Each one spawns `web` by that same name,
-# and spawn_entity retargets a pending name already bound to a live entity of
-# the same module and tag -- PersistentNames is process-scope, not per-script --
-# so they find THIS server instead of minting a second one and failing to bind
-# 8080. Their own Start calls are no-ops: StartConcrete returns false when a
-# manager already exists. Their duplicate FileHtmlPage children are harmless
-# for the same first-match reason, just redundant.
+# The lobbies can come any time after `web` and `tree` exist: they ask for both
+# with `ensure`, which takes the ones here, and their own Start calls are no-ops
+# (StartConcrete returns false when a manager already exists).
 
 spawn NetworkProvider::HttpServer web
 web.SetPort(8080)
 
-web.spawn(NetworkProvider::StaticHtmlPage landing)
-landing.SetHtmlFromFile(./www/static/index.html)
+# Cross-origin isolation. The browser gives shared memory, which the runtime's
+# threads need, only to a page sent with these two over TLS or from localhost.
+# They cover the whole server: every page here has the terminal, and nothing any
+# page loads comes from another origin.
+web.AddHeader(Cross-Origin-Opener-Policy same-origin)
+web.AddHeader(Cross-Origin-Embedder-Policy require-corp)
 
-# Everything else is disk layout as url layout: /chess.html, /forum.html,
-# /whitepaper.html. One page type, no per-document entity, and adding a
-# document is copying a file rather than editing this script.
+# Disk layout as url layout: / is www/index.html, /whitepaper.html is
+# www/whitepaper.html. Adding a document is adding a file. A page that is a
+# module's front isn't here: forum.html is mounted from its module
+# by the script its lobby runs.
+#
+# One page tree and nothing beside it: HttpServer::ResolvePath takes the first
+# page that answers, and every StaticHtmlPage answers "/".
 web.spawn(NetworkProvider::FileHtmlPage tree)
 tree.LoadFromDisk(./www)
+tree.SetDefaultExtension(.html)
+run site_apps.etcs tree=tree
 tree.ListPaths()
 
 # The tar-pit: a self-registering, gate-level filter that catches
@@ -59,10 +57,24 @@ tarpit.LoadDefaultTarpitPatterns()
 web.AddHandler(@tarpit Request @tarpit Filter)
 web.AddHandler(@web Serve)
 
+# Where two runtimes meet: links at /link/, and the hall their names are in.
+# The hub is made here so that accounts can say who comes in by it.
+web.spawn(NetworkProvider::LinkHub links)
+run NetworkProvider/scripts/hall.etcs web=web
+
+# The front page's board, which a tab follows at /meet/board.
+run LiveProvider/scripts/live_room.etcs web=web
+
+# Accounts, at /account/. The name is the one in a visitor's address bar: change
+# it to reach this server by another. Letters are sent once you run
+# AccountProvider/scripts/account_mail.etcs accounts=accounts
+spawn AccountProvider::Accounts accounts
+run AccountProvider/scripts/account_site.etcs web=web accounts=accounts links=links
+accounts.Open(localhost)
+
 web.Start()
 web.IsStarted()
 
-detach ChessProvider/scripts/chess_lobby.etcs
 detach forum_lobby.etcs
 
 # http://localhost:8080/

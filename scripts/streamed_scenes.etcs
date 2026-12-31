@@ -9,15 +9,14 @@
 #
 # THE SHAPE, and how it differs from polygon_scene.etcs. That one ends on its
 # detaches and drops you into the shell -- good for poking at a live runtime,
-# but nothing is polling, so the window is inert. This one ends on main.Run(),
-# which owns thread 1 for the window's lifetime: real input, a close button
-# that closes, and the frame edge presenting the whole time. Closing the window
+# and the scene stays up beside it. This one ends on the key edge, which
+# holds this script for the window's lifetime. Closing the window
 # raises the closure, the drain winds up both edges, and the Deletes below run
 # against a runtime that has already stopped using what they delete.
 #
-#   1. this script's thread    main.Run()             poll loop (GLFW affinity)
+#   1. the first thread        main.Run()             poll loop (GLFW affinity)
 #   2. a ThreadPool worker     Window.ProduceEvents   input ring -> stream
-#   3. a detached thread       Window.ConsumeEvents   input stream drain
+#   3. this script's thread    Window.ConsumeEvents   input stream drain
 #   4. a ThreadPool worker     Surface.ProduceFrames  frame clock
 #   5. a detached thread       Surface.ConsumeFrames  acquire, record, present
 #
@@ -86,11 +85,12 @@ run RenderProvider/scripts/scene_bars.etcs anchor=stage
 view.Clear(0.02, 0.02, 0.03, 1.0)
 stage.Draw(@view)
 
-# Hand off. Input first, then frames, then the poll loop.
-detach WindowProvider/scripts/window_events.etcs window=main
+# Hand off: the window, then frames, then input on this thread until it closes.
+# First, so the window is run by the thread that made it.
+detach WindowProvider/scripts/window_run.etcs window=main
 detach RenderProvider/scripts/render_frames.etcs view=view
 
-main.Run(1024, 768, 'ETCS composed scenes')
+run WindowProvider/scripts/window_events.etcs window=main
 
 view.Delete()
 gpu.Delete()

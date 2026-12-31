@@ -261,21 +261,21 @@ decidable rather than dependent on how deep something happens to sit.
 # run_tls_website.etcs -- the root. Its names are the runtime's globals.
 spawn NetworkProvider::HttpServer web
 ...
-detach chess_lobby.etcs
+detach forum_lobby.etcs
 ```
 
 ```etcs
-# chess_lobby.etcs -- says nothing about web; does not need to.
-spawn ChessProvider::ChessNode node
-node.Mount(game)
-detach chess_web.etcs game=node
+# forum_lobby.etcs -- says nothing about web; does not need to.
+spawn ForumWebsiteProvider::ForumNode node
+node.Mount(forum)
+detach forum_web.etcs forum=node
 ```
 
 ```etcs
-# chess_web.etcs -- ensure finds the root's web two levels up, because it is
+# forum_web.etcs -- ensure finds the root's web two levels up, because it is
 # global rather than inherited. Run this file on its own and the same line
 # creates a server instead.
-requires game
+requires forum
 ensure NetworkProvider::HttpServer web
 web.SetPort(8080)
 ```
@@ -368,7 +368,7 @@ Some actions open a data stream: one entity produces, another consumes, and the 
 as one line with `->` between them.
 
 ```etcs
-forumdb.RowProduce(SELECT * FROM forum_thread) -> node.LoadRows()
+forumdb.Kept(@board) -> sh.Resume()
 ```
 
 The two ends may be different entities, different tags and different modules. Nothing else is
@@ -417,12 +417,15 @@ child or it is not, which `attach`/`ensure` on the receiver already say precisel
 `detach` and `run` launch another `.etcs` file with an optional set of bindings:
 
 ```etcs
-detach chess_lobby.etcs
-detach chess_web.etcs game=node
+detach forum_lobby.etcs
 run    forum_web.etcs forum=node
 ```
 
-`detach` starts the sub-script and continues; `run` starts it and waits. Either way the sub-script
+`detach` starts the sub-script and continues; `run` starts it and waits. The thread that reaches a
+`detach` goes on with the sub-script, and what is left of this one goes on on a new thread, so the
+thread the loader began on ends up on the first script detached. A window belongs to the thread that
+made it: detach the script that runs it first. Typed at a prompt, a `detach` gives the sub-script the
+new thread, because what is left there is the prompt. Either way the sub-script
 gets its own `Root`, its own signal context, and its own closure — the names on the right of `=`
 are looked up in *this* script's own closure (its own names, what it was passed, or a global) and
 handed to the sub-script under the name on the left.
@@ -484,7 +487,7 @@ and it is the one that runs.
 An action that fails on its own terms — a payload the work function rejects, a `SetPort` refused
 because the server is already listening — reports the failure and the script continues. That is
 deliberate. A trace records what was attempted and what came of it, and a refusal is a result,
-not a broken transcript. `run_tls_website.etcs` depends on exactly this: `chess_web.etcs` carries
+not a broken transcript. `run_tls_website.etcs` depends on exactly this: `forum_web.etcs` carries
 its own `web.SetPort(8080)`, and against an already-started server on 8443 that is *supposed* to
 be refused with a visible line rather than taken or fatal.
 

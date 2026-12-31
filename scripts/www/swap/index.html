@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon/favicon.svg">
+<link rel="apple-touch-icon" href="/favicon/apple-touch-icon.png">
+<link rel="manifest" href="/favicon/site.webmanifest">
+<title>Replace it while it runs</title>
+<link rel="stylesheet" href="stage.css">
+<link rel="stylesheet" href="/site.css">
+<link rel="stylesheet" href="/explain.css">
+<style>
+  #stage { width:100%; aspect-ratio:4 / 3; background:#0a0b08; border:1px solid var(--line); }
+  #stage iframe { position:absolute; inset:0; width:100%; height:100%; border:0; }
+  /* Laid out and not seen: a browser stops the drawing of a frame it doesn't lay out. */
+  #stage iframe[hidden] { display:block; opacity:0; pointer-events:none; }
+</style>
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="/"><img src="/favicon/logo-mark-tall.svg" alt="">ANTICURRENT ENTROPY</a>
+  <nav>
+    <a href="/#running">Running here</a>
+    <a href="/replay/">Replay</a>
+    <a href="/swap/">Swap</a>
+    <a href="/ask/">Ask</a>
+    <a href="/whitepaper.html">Whitepaper</a>
+    <a href="/philosophy.html">Philosophy</a>
+    <a href="/account/">Sign in</a>
+  </nav>
+</header>
+<main>
+<h1>Replace it while it runs</h1>
+<p>Press start and draw something. Then bring in the next runtime, and go on drawing.</p>
+<div id="stage"></div>
+<p class="under"><button id="start" type="button">start</button> <button id="next" type="button" disabled>bring in the next runtime</button>
+<button id="fsbtn" type="button">expand</button>
+About 11 MB is loaded once and used by both. <span id="said" role="status"></span></p>
+
+<h2>What happens</h2>
+<p>A second runtime starts out of sight, beside the one you are at. It runs the same script, so it makes the same empty
+sheet. Then it takes in everything you did, from the first input on, and follows along while you go on.</p>
+<p>When it stands where the first one stands, and no button or key is held, the page draws the second one on the next
+frame and lets the first one go. A stroke ends in the runtime it began in.
+The terminal in the corner of the sheet is the new one's, and says how many inputs it took in.</p>
+<p>A new version of the runtime can come in the same way, without a reload.</p>
+
+<h2>It takes over only from what it equals</h2>
+<p>The first says how many inputs it has had, and hashes of them and of what they came to. The second has to come to the
+same. If it doesn't, the page lets the second one go. The first never stopped.</p>
+
+<h2>What it costs</h2>
+<p>The memory of two runtimes, while there are two. Never more, however often it is replaced: the first one ends its own
+threads, and its memory goes with it.</p>
+<p>A browser with room for only one still gets the next. The page keeps what you did, the first one ends, and the next one
+makes the sheet again from it. That takes a moment. Safari and Firefox always do it this way, and so does every browser
+that uses Safari's engine, as on an iPhone or iPad: they keep the memory of an old runtime too long to have two at once.</p>
+<p class="next"><a href="/replay/">Before this: what you did is enough to make it again</a></p>
+</main>
+<script src="stage_fullscreen.js"></script>
+<script>
+(function () {
+  const stage = document.getElementById('stage'), start = document.getElementById('start'), next = document.getElementById('next'), said = document.getElementById('said');
+  const frames = function () { return stage.querySelectorAll('iframe'); };
+  const add = function (follows) {
+    const f = document.createElement('iframe');
+    f.src = 'run.html';
+    f.title = 'the sheet';
+    f.hidden = follows;
+    if (follows) f.dataset.next = '1';
+    f.addEventListener('etcsfull', function (ev) { if (f.hidden) { f.remove(); said.textContent = ev.detail || ''; one(); } });
+    f.addEventListener('etcsstopped', function () {
+      const run = window.etcsRun, asked = run && run.next === f.contentWindow;
+      if (!asked && !f.hidden) return;
+      f.remove();
+      if (asked) run.at.etcsHear(5);     // Other: it can't say it itself
+      stage.dispatchEvent(new Event('etcsgone'));
+    });
+    stage.append(f);
+  };
+  EtcsStageFullscreen({ stage: stage, button: document.getElementById('fsbtn') });
+  start.onclick = function () { said.textContent = ''; start.disabled = true; next.disabled = false; add(false); };
+  // Two at a time: one that is still on its way is the next one.
+  next.onclick = function () { if (frames().length === 1) add(true); };
+
+  /*
+   * ROOM FOR ONE. The page is the follower: it takes in the words of the run
+   * (ShellProvider/NextRuntime.h) and keeps them. When it has them all the
+   * runtime ends, and with its frame gone the next one starts and follows the
+   * page, which says to it what it was told.
+   */
+  let then = null;
+  function one() {
+    const Asks = 1, At = 3, Same = 4, Other = 5, Done = 6, Shown = 7;
+    const words = [], run = window.etcsRun, first = run && run.at;
+    if (!first) return;
+    next.disabled = true;
+    run.next = {
+      etcsHear: function (says, bytes) {
+        if (says === Asks) words.forEach(function (w) { run.next.etcsHear(w[0], w[1]); });
+        if (says === Other) {
+          window.etcsRun = null;
+          said.textContent = 'The next runtime could not put your sheet in, and there was room for one. Start makes an empty one.';
+        }
+        if (says === Same || says === Other || says === Asks || says === Shown) return;
+        words.push([says, bytes]);
+        if (says === At) first.etcsHear(Same);
+        if (says !== Done) return;
+        run.at = run.next;
+        then = function () { next.disabled = false; add(false); };
+        first.etcsLeave();
+      }
+    };
+    first.etcsHear(Asks);
+  }
+  stage.addEventListener('etcsgone', function () {
+    const go = then;
+    then = null;
+    if (go) go();
+    else if (!frames().length) { start.disabled = false; next.disabled = true; }
+  });
+})();
+</script>
+</body>
+</html>

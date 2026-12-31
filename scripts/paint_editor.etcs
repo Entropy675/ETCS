@@ -198,7 +198,7 @@ run PaintProvider/scripts/paint_toolbar.etcs bar=bar palette=palette
 # a selection. Without the root this is the unrouted edge and the canvas is
 # assumed to be the window, which is what paint_surface.etcs still wants.
 
-spawn PaintProvider::PaintInput input
+main.spawn(PaintProvider::PaintInput input)
 input.Create(@doc, @brush, @sheet)
 input.BindRoot(@stage)
 input.BindCanvas(@canvas)
@@ -212,6 +212,9 @@ input.SetBrush(8.0, 0.10, 0.10, 0.12, 1.0)
 # frame without anything here asking for a redraw.
 view.Compose(@stage)
 
+# First, so the window is run by the thread that made it.
+detach WindowProvider/scripts/window_run.etcs window=main
+
 # What Paint shows, to the tree.
 spawn PaintProvider::PaintFeed feed
 detach PaintProvider/scripts/paint_feed.etcs feed=feed into=stage
@@ -223,12 +226,12 @@ detach PaintProvider/scripts/paint_repeat.etcs view=view pump=pump
 
 detach RenderProvider/scripts/render_frames.etcs view=view
 # One pane, routed: paint_routed_pointer.etcs takes a router.
-spawn PaintProvider::PaintRouter router
+main.spawn(PaintProvider::PaintRouter router)
 router.Create(1)
 router.AddPane(@stage, @input)
 detach PaintProvider/scripts/paint_routed_pointer.etcs window=main router=router
 
-# The pump AND the press channel. Returns when the window closes.
+# The press channel. Returns when the window closes.
 main.ProduceEvents() -> router.ConsumeInput()
 
 main.Close()

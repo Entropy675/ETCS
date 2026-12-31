@@ -112,10 +112,11 @@ fps.BindFps(@view)
 view.Clear(0.02, 0.02, 0.03, 1.0)
 view.Compose(@stage)
 
-detach WindowProvider/scripts/window_events.etcs window=main
+# First, so the window is run by the thread that made it.
+detach WindowProvider/scripts/window_run.etcs window=main
 detach RenderProvider/scripts/render_frames.etcs view=view
 
-main.Run(900, 600, 'ETCS text')
+run WindowProvider/scripts/window_events.etcs window=main
 
 view.Delete()
 gpu.Delete()

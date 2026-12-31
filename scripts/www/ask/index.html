@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon/favicon.svg">
+<link rel="apple-touch-icon" href="/favicon/apple-touch-icon.png">
+<link rel="manifest" href="/favicon/site.webmanifest">
+<title>A call is a question</title>
+<link rel="stylesheet" href="stage.css">
+<link rel="stylesheet" href="/site.css">
+<link rel="stylesheet" href="/explain.css">
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="/"><img src="/favicon/logo-mark-tall.svg" alt="">ANTICURRENT ENTROPY</a>
+  <nav>
+    <a href="/#running">Running here</a>
+    <a href="/replay/">Replay</a>
+    <a href="/swap/">Swap</a>
+    <a href="/ask/">Ask</a>
+    <a href="/whitepaper.html">Whitepaper</a>
+    <a href="/philosophy.html">Philosophy</a>
+    <a href="/account/">Sign in</a>
+  </nav>
+</header>
+<main>
+<h1>A call is a question</h1>
+<blockquote>Every causal operation in ETCS is a work function invocation carrying exactly three things.
+<a href="/whitepaper.html#the-call-primitive-entity-data-and-context">whitepaper 2.3.1</a></blockquote>
+<p>Press start, then ask it something. Each button below is one call, written the way a script writes it.</p>
+<div id="stage">
+  <canvas id="canvas" width="1024" height="768"></canvas>
+  <button data-start type="button">start</button>
+</div>
+<p class="under"><button id="fsbtn" type="button">expand</button> ETCS running in this page, about 7 MB of it.</p>
+
+<h2>Who is asked</h2>
+<p>The tower and its cap are the same type. This is the same question, put to each:</p>
+<p><button data-call="tower.SetPosition -1.5, 1.0, 0.0">tower.SetPosition(-1.5, 1.0, 0.0)</button>
+<button data-call="cap.SetPosition -1.5, 1.0, 0.0">cap.SetPosition(-1.5, 1.0, 0.0)</button></p>
+<p>The tower rises off the floor. The cap goes to that place as counted from the tower, because the tower is what it
+stands on. Nothing in the question said so. The entity holds what the answer has to fit.</p>
+<p><button data-call="tower.SetPosition -1.5, 0.0, 0.0">tower.SetPosition(-1.5, 0.0, 0.0)</button>
+<button data-call="cap.SetPosition 0.0, 2.2, 0.0">cap.SetPosition(0.0, 2.2, 0.0)</button> puts them back.</p>
+
+<h2>What is asked</h2>
+<blockquote>The data is the only content channel.</blockquote>
+<p>What stands between the brackets goes along by reference, in one buffer of 256 bytes. There is no other way to tell it
+anything, so the same question to the same entity asks for the same thing, whoever asks and whenever.</p>
+<p><button data-call="tower.SetColor 0.40, 0.55, 0.90, 1.0">tower.SetColor(0.40, 0.55, 0.90, 1.0)</button>
+<button data-call="tower.SetColor 0.85, 0.35, 0.30, 1.0">tower.SetColor(0.85, 0.35, 0.30, 1.0)</button></p>
+
+<h2>How long to go on</h2>
+<p>The third thing is the context. It is how a call hears that it should stop. Move the pointer over the scene and the
+view turns: that is one long call, taking each move as it comes. This signals that one:</p>
+<p><button data-line="signal 1">signal 1</button></p>
+<p>The view stops following you. The scene goes on being drawn, because</p>
+<blockquote>a specific work function can be targeted without disturbing its siblings</blockquote>
+<p class="next"><a href="/replay/">Next: what you did is enough to make it again</a></p>
+</main>
+<script src="stage_fullscreen.js"></script>
+<script>EtcsStageFullscreen({ stage: document.getElementById('stage'), button: document.getElementById('fsbtn') });</script>
+<script src="/shell/terminal.js" data-run="ask.etcs" data-holds="20" data-wait></script>
+</body>
+</html>

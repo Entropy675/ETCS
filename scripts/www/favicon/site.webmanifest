@@ -1,6 +1,12 @@
 {
   "name": "Anticurrent Entropy",
   "short_name": "Anticurrent",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#14150f",
+  "theme_color": "#14150f",
   "icons": [
     {
       "src": "/favicon/icon-192.png",
@@ -12,8 +18,5 @@
       "sizes": "512x512",
       "type": "image/png"
     }
-  ],
-  "theme_color": "#241B5E",
-  "background_color": "#ffffff",
-  "display": "standalone"
+  ]
 }

@@ -1,0 +1,59 @@
+#!/usr/bin/env etcs
+#IMPORT ACE_ROOT/modules
+
+# The sheet on /replay/: paper, ink, a brush, and what entered.
+#
+# Everything an input changes is under `main`, so what is kept of `main` is
+# enough to make the picture again. Started with --resume, that is where the
+# picture comes from.
+
+spawn RenderProvider::Instance gpu
+gpu.Create()
+
+spawn WindowProvider::Window main
+main.Create(640, 480, ETCS replay)
+
+main.spawn(RenderProvider::Surface view)
+view.Create(@gpu)
+
+spawn RenderProvider::CompositeDrawable2D sheet
+sheet.Create(640, 480)
+sheet.SetRetain(1)
+view.Compose(@sheet)
+
+main.spawn(PaintProvider::PaintDocument doc)
+doc.Create(640, 480, replay)
+doc.spawn(PaintProvider::PaintLayer paper)
+paper.Create(640, 480)
+paper.Clear(0.91, 0.89, 0.84, 1.0)
+paper.SetOrder(0)
+doc.spawn(PaintProvider::PaintLayer ink)
+ink.Create(640, 480)
+ink.Clear(0.0, 0.0, 0.0, 0.0)
+ink.SetOrder(1)
+doc.SetActiveLayer(@ink)
+
+main.spawn(PaintProvider::PaintTool brush)
+main.spawn(PaintProvider::PaintSurface canvas)
+canvas.Create(@sheet)
+canvas.AttachDocument(@doc)
+canvas.Render()
+main.spawn(PaintProvider::PaintInput input)
+input.Create(@doc, @brush, @canvas)
+input.SetBrush(4.0, 0.11, 0.11, 0.10, 1.0)
+
+spawn PaintProvider::PaintFeed feed
+detach PaintProvider/scripts/paint_feed.etcs feed=feed into=sheet
+
+# What was kept goes in again here, before anything new can.
+spawn ShellProvider::Shell sh
+sh.Create()
+spawn DatabaseProvider::LocalDatabase store
+store.Connect(/persist/replay.db)
+store.Kept(@main) -> sh.Resume()
+detach ShellProvider/scripts/keep_run.etcs sh=sh top=main store=store
+
+detach RenderProvider/scripts/render_frames.etcs view=view
+detach PaintProvider/scripts/paint_pointer.etcs window=main input=input
+
+main.ProduceEvents() -> input.ConsumeInput()

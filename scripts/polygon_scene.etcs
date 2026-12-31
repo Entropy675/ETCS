@@ -78,6 +78,9 @@ pent.SetOrder(0)
 # One call, whole tree: fill the root, then its children in Order(), then
 # theirs. This is the downward half of the contract doing the work a render
 # list would otherwise have to.
+
+# First, so the window is run by the thread that made it.
+detach WindowProvider/scripts/window_run.etcs window=main
 detach WindowProvider/scripts/window_events.etcs window=main
 detach RenderProvider/scripts/render_frames.etcs view=view
 

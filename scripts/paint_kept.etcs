@@ -1,0 +1,92 @@
+#!/usr/bin/env etcs
+#IMPORT ACE_ROOT/modules
+
+# A canvas whose run is kept, and can be gone on with.
+#
+#     ./bin/etcs scripts/paint_kept.etcs              a new run
+#     ./bin/etcs --resume scripts/paint_kept.etcs     go on with the last one
+#
+# Everything an input changes is under the window: the document, the brush, the
+# canvas and the input itself. That is what makes a Record of the window whole
+# (ontology/Record.h). The sheet they draw on and the feed are made again from
+# them, so they stand outside.
+
+spawn ShellProvider::Shell sh
+sh.Create()
+
+spawn RenderProvider::Instance gpu
+gpu.Create()
+
+spawn WindowProvider::Window main
+main.Create(1280, 800, 'ETCS Paint')
+
+main.spawn(RenderProvider::Surface view)
+view.Create(@gpu)
+view.Clear(0.13, 0.13, 0.15, 1.0)
+
+spawn RenderProvider::CompositeDrawable2D sheet
+sheet.Create(1280, 800)
+sheet.SetRetain(1)
+view.Compose(@sheet)
+
+main.spawn(PaintProvider::PaintDocument doc)
+doc.Create(1280, 800, 'untitled')
+
+doc.spawn(PaintProvider::PaintLayer paper)
+paper.Create(1280, 800)
+paper.Clear(1.0, 1.0, 1.0, 1.0)
+paper.SetName(Paper)
+paper.SetOrder(0)
+
+doc.spawn(PaintProvider::PaintLayer ink)
+ink.Create(1280, 800)
+ink.Clear(0.0, 0.0, 0.0, 0.0)
+ink.SetName(Ink)
+ink.SetOrder(1)
+
+doc.SetActiveLayer(@ink)
+
+main.spawn(PaintProvider::PaintTool brush)
+brush.SetRadius(6.0)
+brush.SetColor(0.10, 0.10, 0.12, 1.0)
+
+main.spawn(PaintProvider::PaintSurface canvas)
+canvas.Create(@sheet)
+canvas.AttachDocument(@doc)
+canvas.Render()
+
+main.spawn(PaintProvider::PaintInput input)
+input.Create(@doc, @brush, @canvas)
+input.SetBrush(6.0, 0.10, 0.10, 0.12, 1.0)
+
+# ctrl+PageDown and ctrl+PageUp go from page to page, and past the last is a new
+# one. The keys are kept and the pages come of them.
+main.spawn(PaintProvider::PaintPages pages)
+pages.Create(@doc)
+pages.BindSurface(@canvas)
+input.BindPages(@pages)
+input.BindRoot(@sheet)
+input.BindCanvas(@sheet)
+
+main.spawn(PaintProvider::PaintRouter router)
+router.Create(1)
+router.AddPane(@sheet, @input)
+
+spawn PaintProvider::PaintFeed feed
+# First, so the window is run by the thread that made it.
+detach WindowProvider/scripts/window_run.etcs window=main
+detach PaintProvider/scripts/paint_feed.etcs feed=feed into=sheet
+
+# What was kept goes back before anything new can enter, and from there on every
+# input is kept.
+spawn DatabaseProvider::LocalDatabase store
+store.Connect(paint_kept.db)
+store.Kept(@main) -> sh.Resume()
+detach ShellProvider/scripts/keep_run.etcs sh=sh top=main store=store
+
+detach RenderProvider/scripts/render_frames.etcs view=view
+detach PaintProvider/scripts/paint_routed_pointer.etcs window=main router=router
+
+main.ProduceEvents() -> router.ConsumeInput()
+
+main.Close()

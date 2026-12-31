@@ -23,23 +23,23 @@
 # below). That is what "drop into the shell and modify the live scene" means
 # here, and it is the same shell the 2D scene scripts already hand you.
 #
-# THE STRUCTURE, four things, each doing one job:
+# THE STRUCTURE, five things, each doing one job:
 #
 #   world  a Scene3D  -- geometry, and the thing w/a/s/d translates
-#   eye    a Camera3D -- the image plane; a Drawable2D that a scene fills
-#   stage  a compositor -- where the 3D view and any 2D UI merge
+#   eye    a Camera3D -- a View of that scene, with no pixels of its own
+#   screen a compositor -- the eye's canvas, and the 2D nodes over it
+#   stage  a compositor -- the whole picture
 #   view   a Surface  -- the window's presentable surface
 #
-# and the seam between them is one call each way: the camera names the scene by
-# RID, the compositor holds the camera as an ordinary 2D child, and the surface
-# is handed the compositor as the root to walk. Nothing anywhere says "this one
-# is the 3D one" -- ontology/View.h on why that is the whole point.
+# Each names what it shows: the camera names the scene, the canvas names the
+# camera (both as their View subject), and the surface is handed the stage as
+# the root to walk (ontology/View.h).
 #
 # THREAD LEDGER -- five, the same five render_script_streamed.etcs has, with
 # the input consumer doing more than logging:
 #
-#   1. this script's thread   main.Run()               poll-free idle block
-#   2. pool worker            Window.ProduceEvents     poll loop + event source
+#   1. the first thread       main.Run()               poll loop (GLFW affinity)
+#   2. pool worker            Window.ProduceEvents     input ring -> stream
 #   3. detached thread        Scene3D.ConsumeInput     key bitset + motion tick
 #   4. pool worker            Surface.ProduceFrames    frame clock
 #   5. detached thread        Surface.ConsumeFrames    walk, record, present
@@ -63,15 +63,12 @@ stage.Create(1024, 768)
 stage.SetPosition(0, 0)
 stage.SetBackground(0.04, 0.05, 0.08, 1.0)
 
-# ── the camera: a Drawable2D that a scene fills ──────────────────────────
+# ── the camera: a View of the scene ──────────────────────────────────────
 #
-# Nested in the stage like any other 2D node, positioned in the stage's space
-# like any other 2D node, ordered against its siblings like any other 2D node.
-# It is a camera only in what fills it.
-stage.spawn(RenderProvider::Camera3D eye)
+# A node of its own, outside the 2D tree. It projects its scene onto whichever
+# canvas names it.
+spawn RenderProvider::Camera3D eye
 eye.Create(1024, 768)
-eye.SetPosition(0, 0)
-eye.SetOrder(1)
 eye.SetBackground(0.07, 0.09, 0.15, 1.0)
 eye.LookAt(0.0, 3.0, -14.0, 0.0, 0.5, 2.0)
 eye.SetLens(60.0, 0.1, 400.0)
@@ -132,15 +129,20 @@ run RenderProvider/scripts/scene3d.etcs anchor=world
 # it records the viewer so a later move can mark it (Scene3D.h).
 eye.SetScene(@world)
 
-# ── 2D UI, drawn ON the camera's frame ───────────────────────────────────
+# The eye's canvas, a node of the stage: what the eye sees, with the 2D nodes
+# over it.
+stage.spawn(RenderProvider::CompositeDrawable2D screen)
+screen.Create(1024, 768)
+screen.SetPosition(0, 0)
+screen.SetOrder(1)
+screen.SetSubject(@eye)
+
+# ── 2D UI, drawn over the eye's picture ──────────────────────────────────
 #
-# Children of the camera, in the camera's own space, drawn after the
-# projection and clipped to the frame. This is the composition the Camera
-# family exists for: the 3D view is the main surface and the 2D tree is what
-# sits on top of it, with no adapter between the two because there is no
-# difference between the two.
-# A live frame counter over the 3D view -- a Glyphs leaf nested in the camera
-# exactly like the reticle below, so it is drawn after the projection and
+# Children of the canvas, in its space, drawn after the projection and clipped
+# to the frame.
+# A live frame counter over the 3D view -- a Glyphs leaf on the canvas exactly
+# like the reticle below, so it is drawn after the projection and
 # clipped to the frame. "%f" is substituted at draw time from the surface named
 # by BindFps, because the rate is a property of the frame loop and a script
 # cannot run per frame (TextLabel::BindFps).
@@ -151,7 +153,7 @@ eye.SetScene(@world)
 # on runs at roughly two thirds of what it runs at with the counter off --
 # which is the honest price of watching the number, and the reason to take it
 # off once you have read it.
-eye.spawn(RenderProvider::TextLabel hud)
+screen.spawn(RenderProvider::TextLabel hud)
 hud.Create(24)
 hud.SetText(%f fps -- wasd move / mouse look / ctrl+tab)
 hud.SetPosition(16, 16)
@@ -161,7 +163,7 @@ hud.SetPadding(6)
 hud.SetOrder(11)
 hud.BindFps(@view)
 
-eye.spawn(RenderProvider::PolygonDrawable2D reticle)
+screen.spawn(RenderProvider::PolygonDrawable2D reticle)
 reticle.Create()
 reticle.AddPoint(506, 378)
 reticle.AddPoint(518, 378)
@@ -191,8 +193,8 @@ view.Compose(@stage)
 # still works if whatever is consuming the input does not.
 main.CaptureMouse(1)
 
+# Does nothing but final setup and run for the window + cleanup when Run exits.
+# First, so the window is run by the thread that made it.
+detach scene3d_profile.etcs main=main gpu=gpu view=view
 detach scene3d_input.etcs window=main scene=world
 detach RenderProvider/scripts/render_frames.etcs view=view gpu=gpu
-
-# does nothing but final setup and run for the window + cleanup when Run exits
-detach scene3d_profile.etcs main=main gpu=gpu view=view
