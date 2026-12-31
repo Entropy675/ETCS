@@ -19,3 +19,5 @@ bin/*.so
 *.db-wal
 *.db-shm
 .ace_exports_kernel.map
+*.wasm
+WindowProvider/scripts/www/etcs.js
