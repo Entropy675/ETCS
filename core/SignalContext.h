@@ -1,6 +1,7 @@
 #ifndef SIGNALCONTEXT_H__
 #define SIGNALCONTEXT_H__
 #include "Buffer.h"
+#include "ScopeTracker.h"
 #include <csignal>
 #include <atomic>
 
@@ -43,7 +44,7 @@ namespace ETCS
 {
 /*
  * THE CROSSING WORD. One process-wide counter: every raise bumps it, and so
- * does every event the loader's ordering thread handles. Anything that wants
+ * does every event the loader's ordering thread commits. Anything that wants
  * to sleep until the causal state may have moved waits on it -- the watchdog
  * first. Nothing here reads a clock; a wait ends only because the word moved.
  *
@@ -71,7 +72,9 @@ inline ::std::atomic<CrossingWord*>& CrossingWordSlot()
 
 inline CrossingWord& Crossings()
 {
-    return *CrossingWordSlot().load(::std::memory_order_acquire);
+    CrossingWord& w = *CrossingWordSlot().load(::std::memory_order_acquire);
+    ETCS_TRACK(ScopeTracker::looks(w.load(::std::memory_order_acquire));)
+    return w;
 }
 
 // Wake every waiter. Async-signal-safe on Linux (one syscall); Windows calls
@@ -91,9 +94,11 @@ inline void WakeCrossings(CrossingWord& w)
 // also sees what the bumping thread did before it (the raised flag above all).
 inline void Cross()
 {
-    CrossingWord& w = Crossings();
-    w.fetch_add(1, ::std::memory_order_release);
+    CrossingWord& w = *CrossingWordSlot().load(::std::memory_order_acquire);
+    ETCS_TRACK(ScopeTracker::lands();)
+    [[maybe_unused]] const uint32_t at = w.fetch_add(1, ::std::memory_order_release) + 1;
     WakeCrossings(w);
+    ETCS_TRACK(ScopeTracker::crosses(at);)
 }
 
 // A module's pool starts its watchdog before the loader hands the module its
@@ -128,7 +133,12 @@ inline void WaitWord(CrossingWord& w, uint32_t seen)
 #endif
     }
 }
-inline void WaitCrossing(uint32_t seen) { WaitWord(Crossings(), seen); }
+inline void WaitCrossing(uint32_t seen)
+{
+    CrossingWord& w = *CrossingWordSlot().load(::std::memory_order_acquire);
+    ETCS_TRACK(ScopeTracker::sleeps(seen, w.load(::std::memory_order_acquire));)
+    WaitWord(w, seen);
+}
 
 /*
  * A SIGNAL FLAG. An atomic, plus two rules: a store that RAISES (nonzero) is a

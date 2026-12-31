@@ -1,6 +1,7 @@
 #ifndef SHAREDPAGE_H__
 #define SHAREDPAGE_H__
 #include "MemoryArena.h"
+#include "ScopeTracker.h"
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -50,6 +51,7 @@ struct ProducerLiveness
     ::std::atomic<int>        producers_live{0};
     ::std::mutex              producers_mu;
     ::std::condition_variable producers_gone;
+    ETCS_TRACK(ScopeEdge      track;)
 
     // Raise needs no lock: it always happens before the frame waits (the
     // dispatch raise is taken before the consumer runs, and each body's

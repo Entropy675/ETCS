@@ -69,6 +69,7 @@
 #include "Buffer.h"
 #include "MemoryArena.h"
 #include "CoreOwned.h"
+#include "SharedPage.h"
 
 namespace ETCS
 {
@@ -707,27 +708,41 @@ private:
     template<typename Which> void cancel_ops(Which) {}   // accept has no backend here, so no server parks an op
     void end_waits() {}
 #elif defined(__EMSCRIPTEN__)
-    // No kernel async IO (io_uring / IOCP). The completion thread parks until
-    // shutdown so the start/stop lifecycle still works; submit() refuses.
-    ::std::mutex              io_park_mu_;
-    ::std::condition_variable io_park_cv_;
-    void io_completion_loop()
-    {
-        ::std::unique_lock<::std::mutex> lock(io_park_mu_);
-        io_park_cv_.wait(lock, [this] { return io_stop_.load(); });
-    }
-    void wake_io() { ::std::lock_guard<::std::mutex> lock(io_park_mu_); io_park_cv_.notify_all(); }
+    // No kernel async IO: submit() refuses, so nothing ever completes and no
+    // thread waits for it (start_workers).
+    void wake_io() {}
     template<typename Which> void cancel_ops(Which) {}   // nothing is ever submitted
     void end_waits() {}
 #endif
 
     void cancel_signalled_io() { cancel_ops(signalled); }
 
+#if ETCS_SHARED_THREAD_POOL
+    /*
+ * WHOSE BODIES ARE IN A SHARED POOL. A body is its module's code and may stand
+ * on its module's memory, so a module goes only once none of its own is left
+ * here (leave). Each image counts what it put in, on the count a stream pair
+ * keeps of its producers. The worker takes one off when the body is gone, with
+ * everything it held.
+ */
+    inline static ProducerLiveness bodies_;        // this image's
+    inline static bool             left_ = false;  // this image puts in no more; under the pool's queue_mutex_
+
+    struct BodyGone
+    {
+        ProducerLiveness* of = nullptr;
+        ~BodyGone() { if (of) of->producerLeft(); }
+    };
+#endif
+
     struct Task
     {
         int priority;
         ETCS::SignalContext ctx;
         ::std::function<void()> func;
+#if ETCS_SHARED_THREAD_POOL
+        ProducerLiveness* of = &bodies_;   // of the image that put it in
+#endif
 
         Task() : priority(0), ctx({}), func(nullptr) {}
         Task(int p, ETCS::SignalContext c, ::std::function<void()> f)
@@ -824,6 +839,9 @@ private:
     {
         while (true)
         {
+#if ETCS_SHARED_THREAD_POOL
+            BodyGone gone;   // above the task, so it is said once the task is gone
+#endif
             Task task;
             {
                 ::std::unique_lock<::std::mutex> lock(queue_mutex_);
@@ -832,6 +850,9 @@ private:
                 task = ::std::move(task_queue_.top());
                 task_queue_.pop();
             }
+#if ETCS_SHARED_THREAD_POOL
+            gone.of = task.of;
+#endif
 
             {
                 ::std::lock_guard<::std::mutex> lock(active_tasks_mutex_);
@@ -979,11 +1000,13 @@ public:
         catch (const ::std::exception& e)
         { ETCS_LOG("ThreadPool", "no watchdog thread: " << e.what()
                    << " -- a task that wedges will not be noticed."); }
+#if !defined(__EMSCRIPTEN__)
         try { io_thread_ = ::std::thread(&ThreadPool::io_completion_loop, this); }
         catch (const ::std::exception& e)
         { io_missing_ = true;
           ETCS_LOG("ThreadPool", "no io completion thread: " << e.what()
                    << " -- queued io will be submitted and never reaped."); }
+#endif
         s_alive.store(true, ::std::memory_order_release);
     }
 
@@ -1015,8 +1038,41 @@ public:
         ETCS_LOG("ThreadPool", "dtor called, trigger_shutdown_drain...");
         trigger_shutdown_drain();
     }
+#if ETCS_SHARED_THREAD_POOL
+    /*
+ * THE LOADER'S POOL IS THIS MODULE'S TOO. Called once, as the module registers
+ * and before anything in it has asked for a pool, so a module never makes one
+ * of its own. getInstance() answers with the loader's from then on, and nothing
+ * that says getThreadPool() knows the difference.
+ *
+ * Adopted and not owned: the loader starts it and ends it. alive() is about a
+ * pool of this image's own, so in a module it stays false.
+ */
+    static void adopt(ThreadPool* pool) { shared_slot() = pool; }
+    static bool is_shared()             { return shared_slot() != nullptr; }
+
+    // This module is about to go. It puts nothing more in, and what it put in
+    // runs to its end first, as when it ends a pool of its own. A pool that has
+    // ended has nobody's bodies in it.
+    static void leave()
+    {
+        ThreadPool* pool = shared_slot();
+        if (!pool) return;
+        { ::std::lock_guard<::std::mutex> lock(pool->queue_mutex_); left_ = true; }
+        if (!pool->isDrained()) bodies_.awaitProducers();
+    }
+private:
+    static ThreadPool*& shared_slot() { static ThreadPool* slot = nullptr; return slot; }
+public:
+#else
+    static bool is_shared() { return false; }
+    static void leave() {}
+#endif
     static ThreadPool& getInstance()
     {
+#if ETCS_SHARED_THREAD_POOL
+        if (ThreadPool* pool = shared_slot()) return *pool;
+#endif
         static ThreadPool instance;
         return instance;
     }
@@ -1303,7 +1359,13 @@ public:
             ::std::unique_lock<::std::mutex> lock(queue_mutex_);
             if (stop_.load(::std::memory_order_relaxed))
                 throw ::std::runtime_error("ThreadPool stopped");
+#if ETCS_SHARED_THREAD_POOL
+            if (left_) throw ::std::runtime_error("ThreadPool left");
+#endif
             task_queue_.emplace(priority, ::std::move(ctx), [packaged]() { (*packaged)(); });
+#if ETCS_SHARED_THREAD_POOL
+            bodies_.producers_live.fetch_add(1, ::std::memory_order_acq_rel);
+#endif
         }
         condition_.notify_one();
         return res;

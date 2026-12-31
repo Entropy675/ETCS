@@ -249,6 +249,40 @@ struct IWireRemote
                               const SignalContext& ctx) = 0;
 };
 
+// ---------------------------------------------------------------------------
+// IWireEnvironmental — the replay's slot. Fulfilled by the Environmental
+// family (ontology/Environmental.h).
+//
+// What comes in from outside the runtime is said again by no script, so the
+// entity that takes it keeps it. A replay hands it back the way it came:
+// through Enter, on an entity whose type it does not know.
+//
+//   Enter       -- one input, whole, or what is kept of one and the bytes that
+//                  lie beside it. Kept and handed to the type as one step, so
+//                  the order kept is the order the type took them in. False:
+//                  not taken, and nothing was kept.
+//   Called      -- a call of the outside's, on `who`, in the tree this is the
+//                  topmost of (Entity::callFromOutside): made here, and kept.
+//   Entered     -- input `seq` (0-based) as it came, and its place among all
+//                  that entered the tree this stands in. False past the head.
+//   EnteredHead, EnteredChain -- how many, and the chain over them in order:
+//                  two entities handed the same inputs hold the same two.
+//   Joined      -- `who` comes under this, the topmost of its tree, on the
+//                  thread that orders it: count it in the tree's own frame
+//                  (Entity::getLocalRID).
+// ---------------------------------------------------------------------------
+struct Content;
+struct IWireEnvironmental
+{
+    virtual ~IWireEnvironmental() = default;
+    virtual bool     Enter(const Buffer& input, const Content& beside) = 0;
+    virtual void     Called(Entity* who, const Buffer& action, Buffer& argument, const SignalContext& ctx) = 0;
+    virtual bool     Entered(uint64_t seq, uint64_t& place, Buffer& input) = 0;
+    virtual uint64_t EnteredHead() = 0;
+    virtual uint64_t EnteredChain() = 0;
+    virtual void     Joined(Entity* who) = 0;
+};
+
 } // namespace ETCS
 
 #endif

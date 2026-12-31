@@ -173,8 +173,53 @@ inline size_t etcs_flush_deferred_rid_registrars()
 #define ETCS_RID_SIZE                   uint64_t
 #define MAX_LMAX_BUFFER_SIZE   (ETCS_SLOT_SIZE - ETCS_BUFFER_METADATA_SIZE - ETCS_SEQUENTIAL_FRAME_SIZE)
 // you get 16 bytes, fit a ptr & action type
-#define DEFAULT_THREAD_POOL_THREADS  4
-// can maybe be ::std::thread::hardware_concurrency()
+/*
+ * ETCS_SHARED_THREAD_POOL -- one pool for the whole runtime, or one per image.
+ *
+ * ThreadPool::getInstance() is one object per image (-fvisibility=hidden), so
+ * five modules are six pools: six sets of workers, six watchdogs, six io
+ * threads. With this on, a module takes the loader's as it registers
+ * (ThreadPool::adopt), and every image's getInstance() answers with that one.
+ *
+ *   In a browser it is on. A thread there is a Worker, and a Worker
+ *   instantiates every open module again for itself, so a page costs its
+ *   threads times its modules before it draws anything.
+ *
+ *   Elsewhere it is off, for two reasons in the code. A module's static init
+ *   reaches getInstance() before the module registers (ETCS_SUPERTYPE_BASE),
+ *   and a native pool starts its threads as it is made. And a module's io is
+ *   submitted out of its own arena, and the pool that completes it would give
+ *   it back to the loader's.
+ *
+ * -DETCS_SHARED_THREAD_POOL=0 gives a browser build a pool per image.
+ */
+#ifndef ETCS_SHARED_THREAD_POOL
+#  if defined(__EMSCRIPTEN__)
+#    define ETCS_SHARED_THREAD_POOL 1
+#  else
+#    define ETCS_SHARED_THREAD_POOL 0
+#  endif
+#endif
+#if ETCS_SHARED_THREAD_POOL && !defined(__EMSCRIPTEN__)
+#  error "ETCS_SHARED_THREAD_POOL is for the browser build: see above for what stands in the way of a native one"
+#endif
+
+/*
+ * HOW MANY WORKERS A POOL HAS. The body of an open stream holds one for as long
+ * as its edge is open, and an edge that finds every worker held is accepted and
+ * waits, silently, until another one closes. So a pool has more workers than
+ * edges that stand open at once, and one at least for what comes and goes.
+ *
+ * Per image those are the image's own edges. Shared they are the whole
+ * runtime's: Paint's page keeps six open, and 8 leaves it two.
+ */
+#ifndef DEFAULT_THREAD_POOL_THREADS
+#  if ETCS_SHARED_THREAD_POOL
+#    define DEFAULT_THREAD_POOL_THREADS  8
+#  else
+#    define DEFAULT_THREAD_POOL_THREADS  4
+#  endif
+#endif
 // default hash size/type
 #define HASH_TYPE uint64_t
 #define BASE_SOURCE_STRING "ETCS_Kernel_v1.0"
@@ -659,6 +704,50 @@ public: \
 #define _PARAM(pair)          _PARAM_ pair
 #define _ARGNAME(pair)        _ARGNAME_ pair
 #define _ARGNAME_(T, name)    name
+/*
+ * WHAT AN ACTION STATES ABOUT ITSELF. The macro that defines an action also
+ * writes down what it takes, from its own arguments, and the tag's _List hands
+ * that over beside the action's name (ETCS_WRITE_WORK_TOKEN). The statement is the
+ * declaration, so it stands inside the region the action's hash covers.
+ *
+ *   DEFINE_WORK_FUNC_TYPED     its fields as declared:
+ *                              "(uint32_t, w), (uint32_t, h)"
+ *   DEFINE_WORK_FUNC           "Buffer": the body is handed the payload and
+ *                              reads it itself, so its fields are not known here
+ *   DEFINE_STREAM_FUNC_PRODUCE, _CONSUME
+ *                              which end it is, and the name of the frame that
+ *                              crosses. Its config is a payload, read like a
+ *                              Buffer action's.
+ *
+ * ONE WORD NAMES A FRAME, and two ends agree when they name the same one. The
+ * word is looked up as a type: where a plain struct of that name is in scope,
+ * its size is stated with it, so two providers that each declare the struct
+ * for themselves are told apart when their copies differ. A frame that is no
+ * struct (a line of text, a run of bytes) needs no declaration. A consumer
+ * that takes more than one kind names each, and one that names `Any` takes
+ * whatever comes.
+ */
+namespace ETCS
+{
+struct ActionTakes
+{
+    const char* end;      // "produce", "consume", or "work" for no stream
+    const char* takes;    // the fields, "Buffer", or the frame's name
+    size_t      bytes;    // the frame's size, 0 when no one plain struct has its name
+};
+template<typename Frame, typename = void>
+constexpr size_t etcs_plain_size = 0;
+template<typename Frame>
+constexpr size_t etcs_plain_size<Frame, ::std::enable_if_t<(sizeof(Frame) > 0)>> =
+    ::std::is_trivially_copyable<Frame>::value ? sizeof(Frame) : 0;
+template<typename... Frames>
+struct FrameBytes { static constexpr size_t value = sizeof...(Frames) == 1 ? (etcs_plain_size<Frames> + ...) : 0; };
+}
+#define _FRAME(Name) struct Name
+#define ETCS_TAKES(Type, Name, End, Takes, Bytes) \
+    static_assert(sizeof(Takes) <= ETCS::Buffer::bufsize, \
+                  #Type "::" #Name " states more than a Buffer holds (WorkBundle::takes)."); \
+    static constexpr ETCS::ActionTakes _takes_##Type##_##Name{ End, Takes, Bytes };
 // --- The Core Interface Macros ---
 // DEFINE_WORK_FUNC provides self&, SignalContext, and expanded list of types passed (Type, name)(Type, name) as ...
 //
@@ -687,6 +776,7 @@ public: \
     static_assert(ETCS_COUNT_ARGS(__VA_ARGS__) * 21 <= ETCS::Buffer::bufsize - 1, \
                   #Type "::" #Name " has too many typed fields for Buffer capacity " \
                   "(numeric/RID fields, 21B/field worst case)"); \
+    ETCS_TAKES(Type, Name, "work", #__VA_ARGS__, 0) \
  \
     void _implWork_##Type##_##Name(Type& self, ETCS::SignalContext ctx,  \
                                     FOR_EACH_COMMA(_PARAM_REF, __VA_ARGS__)); \
@@ -702,9 +792,13 @@ public: \
                      "data=" << data.buf); \
             return; \
         } \
+        ETCS_TRACK_WORK(Type, Name, handler->getRID(), nullptr) \
         ETCS_CAUSAL_SCOPE(Type, Name); \
-        _implWork_##Type##_##Name(*static_cast<Type*>(handler->getTrueType()), ctx, \
+        Type* self = static_cast<Type*>(handler->getTrueType()); \
+        ETCS::CallScope _call(self, #Name, &ctx); \
+        _implWork_##Type##_##Name(*self, ctx, \
                                     FOR_EACH_COMMA(_ARGNAME, __VA_ARGS__)); \
+        _call.Settle(data); \
     } \
  \
     void _implWork_##Type##_##Name(Type& self, ETCS::SignalContext ctx, \
@@ -768,7 +862,8 @@ public: \
 // CONSUME gets no such guard: the consumer is the READ side. On Pipe it
 // does hold a write_fd_ (the ack channel, see makePair), and closing that
 // would be wrong.
-#define DEFINE_STREAM_FUNC_PRODUCE(Type, Name) \
+#define DEFINE_STREAM_FUNC_PRODUCE(Type, Name, Frame) \
+    ETCS_TAKES(Type, Name, "produce", #Frame, ETCS::FrameBytes<struct Frame>::value) \
     void _implProduce_##Type##_##Name(Type& self, ETCS::MirrorBuffer& stream, ETCS::Buffer data, ETCS::SignalContext ctx); \
     ETCS_CAUSAL_EDGE_STORE(Type, Name) \
     \
@@ -809,6 +904,7 @@ public: \
              * the frame that waits for this body also waits for its scope. \
              * As a capture it would close after both. */ \
             ETCS::ScopeTag _body_scope(::std::move(_auto_scope)); \
+            ETCS_TRACK_STREAM(Type, Name, _body_scope.rid) \
             ETCS::PairScope _pair_scope(_pair_mod); \
             ETCS_CAUSAL_SCOPE(Type, Name); \
             ETCS::StreamWriteGuard _auto_close(stream); \
@@ -825,7 +921,9 @@ public: \
     } \
     void _implProduce_##Type##_##Name(Type& self, ETCS::MirrorBuffer& stream, ETCS::Buffer data, ETCS::SignalContext ctx)
 
-#define DEFINE_STREAM_FUNC_CONSUME(Type, Name) \
+#define DEFINE_STREAM_FUNC_CONSUME(Type, Name, ...) \
+    static_assert(sizeof(#__VA_ARGS__) > 1, #Type "::" #Name " names no frame."); \
+    ETCS_TAKES(Type, Name, "consume", #__VA_ARGS__, ETCS::FrameBytes<FOR_EACH_COMMA(_FRAME, __VA_ARGS__)>::value) \
     void _implConsume_##Type##_##Name(Type& self, ETCS::MirrorBuffer stream, ETCS::Buffer data, ETCS::SignalContext ctx); \
     ETCS_CAUSAL_EDGE_STORE(Type, Name) \
  \
@@ -847,12 +945,14 @@ public: \
         } \
         ETCS::Buffer config = stream.getConfig(); \
         Type* self = static_cast<Type*>(handler->getTrueType()); \
+        ETCS_TRACK_STREAM(Type, Name, handler->getRID()) \
         ETCS::ScopeTag _auto_scope(self, #Name, ctx, stream.pairTagMask()); \
         stream.bindContext(_auto_scope.ctx()); \
         /* Runs inline, so this thread IS the body's thread. Read before the \
          * move below; PairScope copies. */ \
         ETCS::PairScope _pair_scope(stream.pairModuleMask()); \
         ETCS_CAUSAL_SCOPE(Type, Name); \
+        ETCS::CallScope _no_call; \
         _implConsume_##Type##_##Name(*self, ::std::move(stream), config, _auto_scope.ctx()); \
     } \
  \
@@ -885,6 +985,7 @@ public: \
         _edge_w_##Type##_##Name, &_edge_set_##Type##_##Name)
 
 #define DEFINE_WORK_FUNC(Type, Name) \
+    ETCS_TAKES(Type, Name, "work", "Buffer", 0) \
     void _implWork_##Type##_##Name(Type& self, ETCS::Buffer& data, ETCS::SignalContext ctx); \
     ETCS_CAUSAL_EDGE_STORE(Type, Name) \
     \
@@ -895,8 +996,12 @@ public: \
                      "to dispatch."); \
             return; \
         } \
+        ETCS_TRACK_WORK(Type, Name, handler->getRID(), &data) \
         ETCS_CAUSAL_SCOPE(Type, Name); \
-        _implWork_##Type##_##Name(*static_cast<Type*>(handler->getTrueType()), data, ctx); \
+        Type* self = static_cast<Type*>(handler->getTrueType()); \
+        ETCS::CallScope _call(self, #Name, &ctx); \
+        _implWork_##Type##_##Name(*self, data, ctx); \
+        _call.Settle(data); \
     } \
     \
     void _implWork_##Type##_##Name(Type& self, ETCS::Buffer& data, ETCS::SignalContext ctx)
@@ -1001,6 +1106,25 @@ namespace ETCS
     }
 }
 /**
+ * ETCS_WEB_TAKES -- a page's memory is taken before any of this runs, so what a
+ * file needs of it stands in the file, in a section of its own (`etcs.takes`)
+ * that can be read before the file is loaded.
+ *
+ *     ETCS_WEB_TAKES("kb=3600")
+ *
+ * once in the .cc of a module: what it has taken when a page that uses it is
+ * up, in kilobytes, its data and arenas. Thread stacks are not in it: every
+ * module starts the same threads, and the loader states how many and how large
+ * a stack is (loaders/etcs.cc). Nothing outside a browser.
+ */
+#if defined(__EMSCRIPTEN__)
+#define ETCS_WEB_TAKES(Text) \
+    __asm__(".section .custom_section.etcs.takes,\"\",@\n.ascii \"" Text " \"\n");
+#else
+#define ETCS_WEB_TAKES(Text)
+#endif
+
+/**
  * ETCS_MODULE_EXPORT_MAIN
  */
 #define ETCS_MODULE_EXPORT_MAIN(Name, Tags) \
@@ -1104,8 +1228,8 @@ namespace ETCS
              * \
              * THE SECURITY HALF IS ALREADY ANSWERED IN THE BROWSER, and \
              * by something outside this check: the page cannot dlopen an \
-             * arbitrary file. The set of modules is modules.json, fetched \
-             * from the origin, so the question "may these bytes run here" \
+             * arbitrary file. The set of modules is what the start script \
+             * names, fetched from the origin, so the question "may these bytes run here" \
              * is the TLS certificate's and the runtime's dynamic \
              * expansion is bounded by that list. What is left for this \
              * check under wasm is the determinism half -- were these \
@@ -1172,6 +1296,9 @@ namespace ETCS
          * __cxa_atexit registrations, so on the process-exit path any \
          * subset of them may already be gone. */ \
         if (ETCS::EventNode::alive())  ETCS::EventNode::getInstance().stream.stop(); \
+        /* A shared pool goes on without this module, once none of its \
+         * bodies is left in it. An own one ends here. */ \
+        ETCS::ThreadPool::leave(); \
         if (ETCS::ThreadPool::alive()) ETCS::ThreadPool::getInstance().trigger_shutdown_drain(); \
         /* ridMap is an ArenaMap -- its bucket array and nodes physically \
          * live inside this module's own arena. EventNode::~EventNode() is \
@@ -1348,7 +1475,7 @@ namespace ETCS
  */
 #define ETCS_TAG_BLOCK_BASIC(TagName, ...) \
     ETCS_TAG_DECLARE(TagName) \
-    static_assert(sizeof(#__VA_ARGS__) <= MAX_BOUNDARY_BUFFER_SIZE, "Action list for " #TagName " exceeds MAX_BOUNDARY_BUFFER_SIZE!"); \
+    static_assert((0 FOR_EACH_FIXED(ETCS_ACTION_LINE, TagName, __VA_ARGS__)) < MAX_BOUNDARY_BUFFER_SIZE, "Action list for " #TagName " exceeds MAX_BOUNDARY_BUFFER_SIZE!"); \
     extern "C" ETCS_API ETCS::MakeFunc TagName##_Make() { return &_make_##TagName; } \
     extern "C" ETCS_API ETCS::MakeChildFunc TagName##_MakeChild() { return &_make_child_##TagName; } \
     /* AN INTERIOR NODE: this tag's name, then every action it declares and \
@@ -1378,9 +1505,13 @@ namespace ETCS
 /**
  * ETCS_WRITE_WORK_TOKEN / ETCS_WRITE_STREAM_TOKEN
  *
+ * One line per action: its token, then what it states (ActionTakes).
+ *
+ *     Create_Work work 0 (uint32_t, w), (uint32_t, h)
+ *     ProduceEvents_Stream produce 8 InputEvent
+ *
  * Tokens written into the manifest are deliberately UNQUALIFIED (just
- * "<Action>_Work" / "<Action>_Stream", not "TagName_<Action>_Work") —
- * TagName is accepted (via FOR_EACH_FIXED) but intentionally unused here.
+ * "<Action>_Work" / "<Action>_Stream", not "TagName_<Action>_Work").
  * Repeating the tag name once per action inside the token was what
  * overflowed the fixed MAX_TAG_BUFFER_SIZE (256-byte) manifest buffer for
  * any tag with more than a handful of actions. discoverActions
@@ -1389,8 +1520,23 @@ namespace ETCS
  * needs to live in the EXPORTED SYMBOL name (see ETCS_MODULE_EXPORT_WORK
  * above), not in this token.
  */
-#define ETCS_WRITE_WORK_TOKEN(TagName, Name)   buff.write(#Name "_Work ");
-#define ETCS_WRITE_STREAM_TOKEN(TagName, Name) buff.write(#Name "_Stream ");
+#define ETCS_WRITE_WORK_TOKEN(TagName, Name)   ETCS::etcs_write_action(buff, #Name "_Work",   _takes_##TagName##_##Name);
+#define ETCS_WRITE_STREAM_TOKEN(TagName, Name) ETCS::etcs_write_action(buff, #Name "_Stream", _takes_##TagName##_##Name);
+// The same lines' length at compile time, for the size check in the tag blocks.
+#define ETCS_ACTION_LINE(TagName, Name) + ETCS::etcs_action_line(#Name "_Stream", _takes_##TagName##_##Name)
+namespace ETCS
+{
+constexpr size_t etcs_action_line(const char* token, const ActionTakes& a)
+{
+    size_t n = 24;   // three spaces, the end of the line, and twenty digits
+    for (const char* s : { token, a.end, a.takes }) while (*s) { ++n; ++s; }
+    return n;
+}
+inline void etcs_write_action(BBuffer& out, const char* token, const ActionTakes& a)
+{
+    out.write((::std::string(token) + " " + a.end + " " + ::std::to_string(a.bytes) + " " + a.takes + "\n").c_str());
+}
+}
 /* One child of a tag node: the action's name and the digest of its region.
  * The same FOR_EACH the token writers use, so the tag hashes over exactly the
  * actions it declares, in the order it declares them. */
@@ -1406,7 +1552,9 @@ namespace ETCS
      * against, not the 256-byte per-item one. Both go through \
      * TagName##_List into the same BBuffer, so the boundary size is the \
      * one that actually governs. */ \
-    static_assert(sizeof(#WorkActions #StreamActions) <= MAX_BOUNDARY_BUFFER_SIZE, "Module actions list too large!"); \
+    static_assert((0 FOR_EACH_FIXED(ETCS_ACTION_LINE, TagName, BRACKET_UNWRAP WorkActions) \
+                     FOR_EACH_FIXED(ETCS_ACTION_LINE, TagName, BRACKET_UNWRAP StreamActions)) < MAX_BOUNDARY_BUFFER_SIZE, \
+                  "Action list for " #TagName " exceeds MAX_BOUNDARY_BUFFER_SIZE!"); \
     \
     extern "C" ETCS_API ETCS::MakeFunc TagName##_Make() { return &_make_##TagName; } \
     extern "C" ETCS_API ETCS::MakeChildFunc TagName##_MakeChild() { return &_make_child_##TagName; } \

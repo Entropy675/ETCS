@@ -18,6 +18,9 @@
 #include "../core_defs.h"
 #include "EventNode.h"
 #include "SignalContext.h"
+#ifdef ETCS_LOADER
+#include "Trust.h"
+#endif
 /*
  * SECURITY CONSIDERED: compiler flags stub out these functions on the module
  * side to prevent the static-init lambda trick from side-loading DLLs before
@@ -50,35 +53,33 @@ namespace ETCS {
      * it is servicing this waiter's event too, and taking the CPU off it is the
      * one way to make the wait longer.
      *
-     * A SHORT SLEEP, NOT yield(). sched_yield is a no-op in wasm, so a yield
-     * spin never leaves the thread -- and leaving it is what makes the thread
-     * cooperative. emscripten runs a thread's share of the runtime's own
+     * THEN IT SLEEPS ON THE CROSSING WORD (SignalContext.h), with no timeout.
+     * on_emit stores the completion and then crosses (EventNode.h), and a driver
+     * crosses as it gives the loop up. The word is read before the look, so a
+     * crossing between the two ends the sleep before it starts.
+     *
+     * NOT yield(): sched_yield is a no-op in wasm, and a thread that never sleeps
+     * holds up the others. emscripten runs a thread's share of the runtime's own
      * proxied work on the way out of a futex wait (_emscripten_yield), which is
-     * the only place a thread replays a dlopen or a new dlsym table entry; a
-     * thread that only ever yields is invisible to that and can hold up any
-     * other thread waiting for it. The sleep is short enough not to add latency
-     * worth measuring and is the whole difference between a thread that
-     * participates and one that merely burns.
+     * the only place a thread replays a dlopen or a new dlsym table entry.
      */
     template <typename Pred>
     inline void etcs_emscripten_spin(EventNode& node, Pred&& pred)
     {
-        // A wait this long is not slow, it is stuck: every event this function
-        // waits on is serviced by the loop it is driving, so a second of it
-        // means the window will not clear on its own. The reorder snapshot names
-        // which of the three ways it went wrong -- and without it the browser
-        // path has no stall diagnostics at all, so a blocked admission there
-        // reads as "the script simply stopped".
-        constexpr unsigned STUCK = 5000;   // x200us
-        unsigned spins = 0;
-        while (!pred())
+        // Every event this waits on is serviced by the loop it looks at, so one
+        // that this many crossings have gone past is not slow, it is stuck. The
+        // reorder snapshot names which of the three ways it went wrong.
+        constexpr unsigned STUCK = 5000;
+        unsigned looks = 0;
+        for (;;)
         {
+            const uint32_t seen = Crossings().load(::std::memory_order_acquire);
+            if (pred()) return;
             // Through the node's own trampoline, NEVER node.stream.emscripten_poll()
             // -- see EventNode::drive_ordering for what a module's copy of that
             // template does to the loader's events.
-            if (!node.drive_ordering || !node.drive_ordering())
-                ::std::this_thread::sleep_for(::std::chrono::microseconds(200));
-            if (++spins % STUCK == 0 && !node.stream.stallReportsExhausted())
+            if (!node.drive_ordering || !node.drive_ordering()) WaitCrossing(seen);
+            if (++looks % STUCK == 0 && !node.stream.stallReportsExhausted())
                 node.stream.reportReorderState("REORDER STALL (web waiter)");
         }
     }
@@ -711,8 +712,9 @@ ETCS::Module::~Module()
  * sets them; only a signal or shutdown_detached_executors does).
  * unmapLibrary raises this module's own either way, which is what makes
  * the entities it spawned observe the stop in the return-normally case.
+ * No EventNode: the arena this lives in outlasts it, mirror rows and all.
  */
-        unmapLibrary(&ETCS::EventNode::getInstance());
+        unmapLibrary(nullptr);
     }
     else if (parent && hosting_entity.kind == LifetimeOwner::Kind::Root)
     {
@@ -796,6 +798,31 @@ void ETCS::MirrorBuffer::buildWrapManifest(ETCS::Entity* owner)
         wrap_scratch_pool_ = wideFrames() ? lmax_page_->makeFrames<MBuffer>()
                                           : lmax_page_->makeFrames<Buffer>();
     }
+}
+size_t ETCS::MirrorBuffer::chainOf(ETCS::Entity* owner, WireScope scope, IWireWrapper** out, size_t max)
+{
+    size_t n = 0;
+    if (!owner) return 0;
+    ::std::vector<::std::pair<ETCS::Buffer, RID>> children;
+    owner->getTypedChildren(children);
+    for (auto& [tag, rid] : children)
+    {
+        if (n >= max) break;
+        Entity* child = owner->getTypedChild(tag, rid);
+        if (!child || !child->hasTag(ETCS::Buffer("Wrapper"))) continue;
+        void* raw = child->getInterfacePointer(ETCS::Buffer("Wrapper"));
+        if (!raw) continue;
+        IWireWrapper* w = static_cast<IWireWrapper*>(raw);
+        if (!scopeApplies(w->Scope(), scope)) continue;
+        out[n++] = w;
+    }
+    return n;
+}
+inline bool ETCS::MirrorBuffer::localFrame(ETCS::Entity* e)
+{
+    if (!e) return false;
+    const ETCS::Module& m = e->module_.parent ? *e->module_.parent : e->module_;
+    return m.local_only || e->hasTag(ETCS::Buffer("Private"));
 }
 /*
  * resolveWrapChain - populates wrap_chain_ (the LIVE, resolved
@@ -1170,11 +1197,56 @@ inline void etcs_report_unreached_action(const ETCS::Buffer& tag,
     if (provided.empty())
         provided = "nothing -- its catalog is empty, so no tag block reached discoverActions";
 
-    ETCS_LOG("ModuleBundle::operator()", "Tag: " << tag << " does not provide requested "
+    // A refusal, so it goes where exec_warn's do and `log all file` leaves it on screen.
+    (ETCS::log_sink ? *ETCS::log_sink : ::std::cerr)
+             << "[ModuleBundle::operator()] Tag: " << tag << " does not provide requested "
              << (stream ? "stream action" : "action") << ": " << work << "  (RID:" << rid << ")"
              << "\n    " << tag << " provides: " << provided
              << "\n    If " << tag << "::" << work << " has a DEFINE_WORK_FUNC, it is missing "
-                "from that tag's ETCS_TAG_BLOCK -- which compiles, links, and fails only here.");
+                "from that tag's ETCS_TAG_BLOCK -- which compiles, links, and fails only here.\n";
+}
+/*
+ * WHETHER TWO ACTIONS MAY STAND AT THE ENDS OF ONE STREAM, by what each states
+ * about itself (ActionTakes, ETCS_API.h): one produces and the other consumes,
+ * the consumer names the producer's frame, and where both state its size the
+ * sizes are one. Empty when they may, otherwise why not.
+ *
+ * The one place this is decided. A script file asks for all its pairs before
+ * its first line (check_pairs, CommandExecutor.h), and every stream asks at the
+ * wiring, before either end starts (Entity::call).
+ */
+inline ::std::string etcs_pair_refusal(const ETCS::WorkBundle& from, const ETCS::WorkBundle& to)
+{
+    auto states = [](const ETCS::WorkBundle& w)
+    {
+        ::std::string s = w.module_tag.toString() + "." + w.work_tag.toString();
+        if (!w.isStream) return s + " is no stream";
+        s += (w.produces ? " produces " : " consumes ") + w.takes.toString();
+        return w.frameBytes ? s + " of " + ::std::to_string(w.frameBytes) + " bytes" : s;
+    };
+    const ::std::string both = states(from) + ", " + states(to);
+    if (!from.isStream || !from.produces || !to.isStream || to.produces)
+        return both + ": the arrow goes from a producing end to a consuming one";
+    if (from.frameBytes && to.frameBytes && from.frameBytes != to.frameBytes) return both;
+    ::std::string names = to.takes.toString();
+    ::std::replace(names.begin(), names.end(), ',', ' ');
+    ::std::istringstream each(names);
+    for (::std::string name; each >> name; )
+        if (name == "Any" || name == from.takes.toString()) return "";
+    return both;
+}
+// The same for two actions by name: one that its type does not publish is at
+// the end of nothing. A type whose module is not loaded is nobody's to judge
+// yet.
+inline ::std::string etcs_pair_refusal(const ETCS::ModuleBundle* from, const ETCS::Buffer& produce,
+                                       const ETCS::ModuleBundle* to,   const ETCS::Buffer& consume)
+{
+    if (!from || !to) return "";
+    const auto a = from->actions.find(produce);
+    const auto b = to->actions.find(consume);
+    if (a == from->actions.end()) return from->tag.toString() + " publishes no " + produce.toString();
+    if (b == to->actions.end())   return to->tag.toString() + " publishes no " + consume.toString();
+    return etcs_pair_refusal(a->second, b->second);
 }
 /*
  * bool, not void: false means the action was not found in this tag's table, or
@@ -1362,14 +1434,6 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
         ~OrderingThreadGuard() { EventNode::on_ordering_thread = false; }
     } _ordering_thread_guard;
     /*
- * EVERY EVENT THE LOADER ORDERS IS A CROSSING. This is the one ordering
- * thread every loader-worthy event reaches (a module's own ordering thread
- * only forwards those here), so counting here counts each exactly once, in
- * the one order the runtime has. Whoever sleeps on the crossing word wakes
- * and looks again (SignalContext.h).
- */
-    ETCS::Cross();
-    /*
  * NO HANDLER BELOW RELEASES ITS CALLER. Every completion store is in
  * on_emit (EventNode.h), called when this event's slot commits -- because
  * releasing a blocked caller IS the commit, and ordering it is the job.
@@ -1533,6 +1597,17 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
                 m = GetModuleBit(it_a->second) | GetModuleBit(it_b->second);
             }
             if (evt.pairmask_out) *evt.pairmask_out = m;
+            return {ETCS::DispatchKind::Inline, &evt};
+        }
+        case DLInEvent::Kind::Trust:
+        {
+            /*
+ * The loader's key and store are touched here and in no module's code.
+ * Writes no module memory; all() because a Replace writes a file the next
+ * load reads. No sendAckIfNeeded, as PairMask.
+ */
+            if (ETCS::TrustEvent* t = evt.trust)
+                t->ok = ETCS::trust::answer(static_cast<uint8_t>(t->op), t->name, t->a, t->b, t->out);
             return {ETCS::DispatchKind::Inline, &evt};
         }
         case DLInEvent::Kind::RequestUnload:
@@ -1729,6 +1804,44 @@ void ETCS::EventNode::LoaderStream::claimLifetime(ETCS::Module* global_mod, ETCS
     }
 }
 
+#if defined(__EMSCRIPTEN__)
+#ifdef ETCS_LOADER
+EM_JS_DEPS(web_names_missing, "$getDylinkMetadata,$isInternalSym,$resolveGlobalSymbol,$stringToNewUTF8,$PATH");
+#endif
+/*
+ * The names a module imports that this page can't give it, or "".
+ *
+ * The browser's linker does not refuse such a module: it puts in a stub that
+ * throws "resolved is not a function" when the name is first called. The names
+ * are known before anything of the module runs, so they are asked for here. A
+ * module can do without its weak imports and brings its own exports.
+ *
+ * The compiled module is left where dlopen looks first, so asking compiles
+ * nothing twice.
+ */
+inline ::std::string web_names_missing(const ::std::string& path)
+{
+    ::std::vector<uint8_t> b;
+    if (!ETCS::trust::read_file(path, b)) return "";   // dlopen says why
+    char* names = static_cast<char*>(EM_ASM_PTR({
+        const module = new WebAssembly.Module(HEAPU8.slice($0, $0 + $1));
+        const weak = getDylinkMetadata(module).weakImports;
+        const own = new Set(WebAssembly.Module.exports(module).map(e => e.name));
+        const lost = new Set(WebAssembly.Module.imports(module).map(i => i.name).filter(n =>
+            !isInternalSym(n) && !n.startsWith('invoke_') && !own.has(n) && !weak.has(n) && !resolveGlobalSymbol(n).sym));
+        sharedModules[PATH.normalize(UTF8ToString($2))] = module;
+        return stringToNewUTF8([...lost].sort().join(' '));
+    }, b.data(), b.size(), path.c_str()));
+    ::std::istringstream in(names);
+    ::std::free(names);
+    ::std::string out, n;
+    size_t count = 0;
+    for (; in >> n; ++count)
+        if (count < 4) out += (count ? ", " : "") + ETCS::demangle(n.c_str());
+    if (count > 4) out += " and " + ::std::to_string(count - 4) + " more";
+    return out;
+}
+#endif
 /*
  * attachModule - THE single entry point for giving any entity or Root a
  * Module reference for module_name. Current design:
@@ -1829,17 +1942,48 @@ bool ETCS::EventNode::LoaderStream::attachModule(
         library_handle_t handle = nullptr;
         try
         {
+            /*
+             * Signature first: nothing of a module runs before its bytes are
+             * known, and dlopen runs its static initializers. A refusal is an
+             * ordinary failed attach -- these bytes are not loaded, nothing
+             * already running is in doubt (core/Trust.h).
+             */
+            ETCS::trust::Opened sealed;
+            ::std::string why;
+            bool local = false;
+            if (!ETCS::trust::open_verified(module_name, global_mod->getFilename(), sealed, why,
+                                            ETCS::trust::gate(), ETCS::trust::loader_epoch(), &local))
+            {
+                const ::std::string msg = "refused module '" + module_name + "': " + why;
+                ::std::cerr << "etcs: " << msg << ::std::endl;
+                ETCS_WEB_CONSOLE_ERROR(msg.c_str());
+                throw ::std::runtime_error(msg);
+            }
+#if defined(__EMSCRIPTEN__)
+            if (const ::std::string lost = web_names_missing(sealed.path); !lost.empty())
+            {
+                const ::std::string msg = "refused module '" + module_name + "': this etcs.js doesn't have "
+                    + lost + ". Link the loader again with this module in bin/wasm (ace wasm make loader etcs).";
+                ::std::cerr << "etcs: " << msg << ::std::endl;
+                ETCS_WEB_CONSOLE_ERROR(msg.c_str());
+                throw ::std::runtime_error(msg);
+            }
+#endif
 #ifdef _WIN32
-            handle = LoadLibraryA(global_mod->getFilename().c_str());
+            handle = LoadLibraryA(sealed.path.c_str());
             if (!handle)
                 throw ::std::runtime_error("Failed to load DLL (error "
                     + ::std::to_string(GetLastError()) + ") for " + module_name);
 #else
-            handle = dlopen(global_mod->getFilename().c_str(), RTLD_LAZY | RTLD_LOCAL);
+            handle = dlopen(sealed.path.c_str(), RTLD_LAZY | RTLD_LOCAL);
             if (!handle)
                 throw ::std::runtime_error(::std::string("Failed to load SO: ") + dlerror());
 #endif
+            sealed.kept();
             global_mod->adoptLibrary(handle);
+            global_mod->local_only = local;
+            if (local)
+                ETCS_LOG("DynamicLoader:Module", module_name << " is this loader's own: local, it crosses no link.");
             if (!global_mod->registerLoader(*owner)) return false;
             auto arena_it = module_arena_registry.find(module_name);
             if (arena_it != module_arena_registry.end())
@@ -2572,6 +2716,7 @@ ETCS::RID ETCS::EventNode::LoaderStream::addTagImpl(
  * walk a tree the child is not in yet. It also holds parent->m_tagMutex for
  * its whole body, and MarkObserved takes its own lock and walks parents.
  */
+    ETCS::Entity::joinTree(parent, child);
     const ETCS::RID rid = trampoline(parent, child, tag);
     ETCS::Entity::markStateChange(parent, rid);
     return rid;
@@ -2705,8 +2850,8 @@ inline void etcs_boot_runtime_threads()
 
     /*
  * Each module's node, through its own trampoline (EventNode::arm_runtime):
- * this starts the module's ordering thread AND its ThreadPool workers, both
- * of which are that image's own objects. ETCS::emscripten_deferred_module_nodes
+ * this starts the module's ordering thread, AND its ThreadPool workers where the
+ * pool is its own (ETCS_SHARED_THREAD_POOL). ETCS::emscripten_deferred_module_nodes
  * is the list registerLoader filled -- the ETCS:: one, spelled out so that a
  * global-scope definition of the same name cannot shadow it here.
  */
@@ -2844,6 +2989,7 @@ extern "C" ETCS_API ETCS::EventNode* RegisterDynamicLoader(void* ptr)
         // Module receives the loader's root EventNode and wires its ModuleProxy to it
         ETCS_LOG("DynamicLoader", "Parsing input EventNode pointer... " << ptr);
         dynamicLoader.node = static_cast<ETCS::EventNode*>(ptr);
+        ETCS_TRACK(ETCS::ScopeTracker::slot().store(dynamicLoader.node->scope_tracker, ::std::memory_order_release);)
         ETCS_LOG("DynamicLoader", "Passed EventNode! " << ptr);
         /*
  * No signal wiring here. Re-registering ::std::signal() per module would
@@ -2854,6 +3000,10 @@ extern "C" ETCS_API ETCS::EventNode* RegisterDynamicLoader(void* ptr)
  */
         ETCS::MemoryArena::getInstance(); // this may actaully be the real cleanup order
         ETCS_LOG("DynamicLoader", "Passed MemoryArena! ");
+#if ETCS_SHARED_THREAD_POOL
+        // Before anything here asks for a pool: the first to ask makes one.
+        ETCS::ThreadPool::adopt(dynamicLoader.node->get_pool());
+#endif
         ETCS::ThreadPool::getInstance();
         ETCS_LOG("DynamicLoader", "Passed ThreadPool! ");
 #if defined(__EMSCRIPTEN__)
@@ -2928,7 +3078,7 @@ extern "C" ETCS_API void RegisterRootSignalContext(ETCS::SignalContext* loader_r
 }
 #endif
  
-bool ETCS::drainEntityScopes(ETCS::Entity* target, const char* who)
+bool ETCS::drainEntityScopes(ETCS::Entity* target, const char* who, bool children)
 {
     if (!target) return true;
     if (target->isDestructed()) return true;
@@ -2948,10 +3098,22 @@ bool ETCS::drainEntityScopes(ETCS::Entity* target, const char* who)
                         "cannot drain without deadlocking.");
         return true;
     }
+    ETCS_TRACK(ETCS::ScopeTracker::deletes(target->getRID());)
+    ::std::vector<::std::pair<ETCS::Entity*, bool>> tree{{target, false}};   // and whether it is under another module's
+    for (size_t i = 0; children && i < tree.size(); ++i)
+    {
+        const auto [at, under] = tree[i];
+        ::std::vector<::std::pair<ETCS::Buffer, ETCS::RID>> next;
+        at->getTypedChildren(next);
+        for (const auto& [tag, rid] : next)
+            if (ETCS::Entity* child = at->getTypedChild(tag, rid)) tree.emplace_back(child, under || child->isModuleRoot());
+    }
     target->closeForDelete();
+    for (const auto& [e, under] : tree) if (under) e->closeForDelete();
     // Woken by the last ~ScopeTag. No deadline: a scope that ignores its own
     // SignalContext is the watchdog's to see, and causal exhaustion's to fail.
     target->awaitScopesDrained();
+    for (const auto& [e, under] : tree) if (under) e->awaitScopesDrained();
     /*
  * Deliberately no ctx.isInterrupted() escape in that loop: an interrupt
  * arriving mid-teardown is not a reason to return early and free memory
@@ -3046,7 +3208,7 @@ inline bool ETCS::DestroyEvent::operator()()
  * THE expected drain point. `target` is optional; when supplied, no caller has
  * to remember to signal-and-wait by hand, which is the whole point.
  */
-    if (!ETCS::drainEntityScopes(target, "DestroyEvent")) return false;
+    if (!ETCS::drainEntityScopes(target, "DestroyEvent", delete_children)) return false;
     DLInEvent evt{};
     evt.kind = DLInEvent::Kind::Destroy;
     evt.conjugate_key = conjugate_key;
@@ -3147,7 +3309,7 @@ inline void ETCS::EntityUnloadEvent::operator()()
  */
     if (target && !target->isDestructed())
     {
-        if (!ETCS::drainEntityScopes(target, "EntityUnloadEvent")) return;
+        if (!ETCS::drainEntityScopes(target, "EntityUnloadEvent", delete_children)) return;
     }
     DLInEvent evt{};
     evt.kind                    = DLInEvent::Kind::EntityUnload;
@@ -3270,6 +3432,27 @@ inline bool ETCS::TagModifyEvent::operator()()
     return changed.load(::std::memory_order_acquire);
 }
  
+// TrustEvent - blocking, straight onto getLoader().stream, as PairMaskEvent below.
+inline bool ETCS::TrustEvent::operator()()
+{
+    ETCS_ASSERT_NOT_ORDERING_THREAD("TrustEvent");
+    ETCS_ASSERT_NO_LIFETIME_HOLD("TrustEvent");
+    DLInEvent evt{};
+    evt.kind  = DLInEvent::Kind::Trust;
+    evt.trust = this;
+#if !defined(ETCS_LOADER)
+    evt.reply_to = &ETCS::EventNode::getInstance();
+    evt.origin_extra_mask = ETCS::ActivePairModuleMask();
+#endif
+    if (!getLoader().stream.enqueue(DLInEventPtr{&evt})) { out = "the loader is shutting down"; return false; }
+#if defined(__EMSCRIPTEN__)
+    etcs_emscripten_spin([&]{ return done.load(::std::memory_order_acquire); });
+#else
+    done.await();
+#endif
+    return ok;
+}
+
 /*
  * PairMaskEvent - blocking, same wait as everything here. Straight onto
  * getLoader().stream for the same reason the five memory-altering kinds go

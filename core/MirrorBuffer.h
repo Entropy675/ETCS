@@ -581,6 +581,17 @@ public:
     static void teardownPair(MirrorBuffer& producer,
                              MirrorBuffer& consumer,
                              PageType*     page);
+    // An entity's live Wrapper children whose Scope() includes `scope`, in
+    // attach order: what the loader's gate runs (core/Trust.h). Defined in
+    // DynamicLoader.h.
+    static size_t chainOf(Entity* owner, WireScope scope, IWireWrapper** out, size_t max);
+    /*
+     * THE LOCAL FRAME, which nothing bridges to another runtime: what a module
+     * this loader alone vouches for made (Module::local_only), and anything
+     * Private (ontology/Private.h). A transport refuses to open a pair onto one,
+     * on either side. Defined in DynamicLoader.h.
+     */
+    static bool localFrame(Entity* e);
     // -----------------------------------------------------------------------
     // The remote half — StrategySocket.
     //
@@ -702,6 +713,7 @@ public:
     // -----------------------------------------------------------------------
     bool writeRaw(const Buffer& slot)
     {
+        ETCS_TRACK(if (ProducerLiveness* p = livePage()) ScopeTracker::writes(p->track, CrossingWordSlot().load()->load());)
         switch (active_)
         {
             case ActiveStrategy::LMAX:
@@ -788,6 +800,7 @@ public:
     // -----------------------------------------------------------------------
     bool readRaw(Buffer& slot)
     {
+        ETCS_TRACK(if (ProducerLiveness* p = livePage()) ScopeTracker::asks(p->track);)
         switch (active_)
         {
             case ActiveStrategy::LMAX:
@@ -1885,6 +1898,7 @@ inline void MirrorBuffer::teardownPair<StrategyLMAX, LMAXSequentialSharedPage>(
         ETCS_LOG("MirrorBuffer", "LMAX teardown."
                  << " slots=" << (page ? page->slot_count_ : 0));
  
+    ETCS_TRACK(if (page) ScopeTracker::gone(page->track, producer.producerBusy());)
     producer.lmax_page_     = nullptr;
     consumer.lmax_page_     = nullptr;
     producer.next_read_seq_ = 0;
@@ -1907,6 +1921,7 @@ inline void MirrorBuffer::teardownPair<StrategyPipe, SharedPage>(
     if (producer.debug_ || consumer.debug_)
         ETCS_LOG("MirrorBuffer", "Pipe teardown.");
  
+    ETCS_TRACK(if (page) ScopeTracker::gone(page->track, producer.producerBusy());)
     producer.closeFd(producer.read_fd_);
     producer.closeFd(producer.write_fd_);
     consumer.closeFd(consumer.read_fd_);

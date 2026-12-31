@@ -13,6 +13,7 @@
 #include "Bundles.h"
 namespace ETCS {
 // Forward declarations
+struct TrustEvent;
 struct Module;
 class  EventNode;
 class  Entity;
@@ -28,7 +29,7 @@ class  Root;   // defined at the bottom of Entity.h, after this header --
 struct DLInEvent
 {
     enum class Kind : uint8_t { Load, Resolve, Destroy, AddTag, EntityUnload, TagModify,
-                                 RequestUnload, Ack, ChangeModule, PairMask };
+                                 RequestUnload, Ack, ChangeModule, PairMask, Trust };
     Kind                        kind;
     ETCS::Buffer                conjugate_key;   // Load/Resolve: module:tag key.
                                                    // AddTag: the child's tag name (reused —
@@ -89,6 +90,8 @@ struct DLInEvent
     ETCS::Buffer       pairmask_tag_b;
     ETCS::TagMask*     pairmask_out  = nullptr;
     Answer<bool>* pairmask_done = nullptr;
+    // Trust only: the question, which carries its own answer (TrustEvent).
+    ETCS::TrustEvent*  trust = nullptr;
     // MODULE-SCOPE bits the ORIGIN wants added, on top of the origin module's
     // own bit. Today that is exactly one thing: the module pair of a stream
     // call whose body this event was fired from inside
@@ -405,6 +408,35 @@ struct PairMaskEvent : Event
         : Event(tag_a), tag_b(b) {}
     void operator()();
 };
+// TrustEvent -- what a module asks of the loader's trust layer (core/Trust.h,
+// trust::answer). The loader's key and store are the loader's: a module that
+// needs one of them used asks here, and the asking is ordered on the loader's
+// thread like PairMask's. Blocking; `out` and `ok` are the handler's, published
+// by on_emit.
+//
+//   Request  a = the registrar's key, hex      out = "<this loader's key> <signature>"
+//   Install  a = a chain, binary or hex        out = what it registered as
+//   Survey   a = the site's list               out = the report, "fetch <name> <file>" lines
+//   Replace  a = the site's list, b = bytes    out = the path written
+//            name = which entry b is
+//   Resync   (nothing)                         out = what happens: the session ends,
+//            and the successor a Replace placed starts in its place
+//   Vouch    a = a link's transcript, hex      out = "<key> <chain|-> <signature>": this
+//            name = 'd' (dialled) or 'a'         loader's word on that link, and only
+//                                                on one (sig::link_statement)
+//   Recognize a = "<key> <chain|-> <signature>"   out = "<identity> <registered> <guild>":
+//            b = the transcript, hex             the far side's word, checked here
+//            name = the far side's 'd' or 'a'
+struct TrustEvent : Event
+{
+    enum class Op : uint8_t { Request, Install, Survey, Replace, Resync, Vouch, Recognize };
+    Op                  op;
+    ::std::string       name, a, b, out;
+    bool                ok = false;
+    Answer<bool>        done{false};
+    explicit TrustEvent(Op o) : Event(""), op(o) {}
+    bool operator()();
+};
 // EntityUnloadEvent — the sole entry point into module-scope election and
 // arena reclamation, fired from exactly two places:
 //
@@ -504,7 +536,9 @@ struct AckEvent : Event
 // Returns false if the drain timed out. A false return means DO NOT DESTROY:
 // proceeding anyway is the use-after-free this exists to prevent, and a
 // visible leak is the better failure.
-bool drainEntityScopes(ETCS::Entity* target, const char* who);
+// `children`: they go with it. Those of another module, and what is under them,
+// are drained too: a body that runs there reads them until it ends.
+bool drainEntityScopes(ETCS::Entity* target, const char* who, bool children = false);
 #ifndef ETCS_LOADER
 // Module-scope superset — entity-level events, proxied upward through
 // ModuleProxy into the loader's LoaderStream.
@@ -564,6 +598,13 @@ public:
     void (*set_log_to_file)(bool) = nullptr;
     bool (*get_log_to_file)()     = nullptr;
     /*
+ * THE WORK FUNCTION CALL THAT RUNS ON THIS THREAD (CallScope, Bundles.h), as
+ * the DSO that owns this node keeps it: one per thread, in that DSO's storage.
+ * Everybody asks the loader's node, so the modules a call goes through see the
+ * same one, and none that unloads takes it along.
+ */
+    CallScope*& (*running_call)() = nullptr;
+    /*
  * RUN ONE PASS OF THIS NODE'S ORDERING LOOP, IN THE DSO THAT OWNS IT.
  *
  * A trampoline for a sharper version of set_log_to_file's reason. The browser
@@ -593,9 +634,10 @@ public:
  * START THIS NODE'S DEFERRED THREADS, IN THE DSO THAT OWNS IT.
  *
  * The browser cannot spawn a Worker while the main module is inside a dlopen,
- * so a module's ordering thread and its ThreadPool workers wait until every
- * module is loaded (etcs_boot_runtime_threads). The loader does the arming,
- * and it must not touch either object directly: `stream` sits below the
+ * so a module's ordering thread, and the workers of its ThreadPool where it has
+ * one of its own, wait until every module is loaded (etcs_boot_runtime_threads).
+ * The loader does the arming, and it must not touch either object directly:
+ * `stream` sits below the
  * #ifdef ETCS_LOADER fork, so the loader's view of a module's node has the
  * wrong Derived (see drive_ordering); and ThreadPool::getInstance() in loader
  * code is the loader's pool, never the module's. Both are reached only
@@ -604,6 +646,28 @@ public:
  * ABOVE the fork, for the same layout reason as the three above it.
  */
     void (*arm_runtime)()         = nullptr;
+    /*
+ * THE POOL OF THE IMAGE THIS NODE IS IN, for a module that is to use it too
+ * (ThreadPool::adopt). getInstance() in a module's code is the module's own, so
+ * the loader's is reached through the loader's node like everything above.
+ *
+ * ABOVE the fork, for the same layout reason.
+ */
+    ETCS::ThreadPool* (*get_pool)() = nullptr;
+
+    /*
+ * WHAT THIS PROCESS WAS STARTED WITH: the start script and every script it runs
+ * or detaches, in the order they are reached, and whether the command line said
+ * --resume. Filled by the loader before the first line runs, and not after.
+ * A path is as seen from the start script's own directory, so the same scripts
+ * started from elsewhere are the same.
+ *
+ * ABOVE the fork: a module reads the loader's (ETCS::getLoader()).
+ */
+    struct StartScript { ::std::string path, body; };
+    ETCS_TRACK(ScopeTracker*   scope_tracker = nullptr;)   // the loader's, null in a module's node
+    ::std::vector<StartScript> start_scripts;
+    bool                       resume = false;
 
     ::std::unordered_map<ETCS::Buffer, RIDListHandle> ridMap;
 
@@ -981,8 +1045,7 @@ public:
         void on_emit(DLState&, ETCS::GapSlot& slot)
         {
             DLInEvent* e = static_cast<DLInEvent*>(slot.result);
-            if (!e) return;   // Ack, and anything with nobody waiting
-            switch (e->kind)
+            if (e) switch (e->kind)   // null: an Ack, and anything with nobody waiting
             {
                 case DLInEvent::Kind::Load:
                     if (e->entity_out)
@@ -1031,9 +1094,19 @@ public:
                 case DLInEvent::Kind::PairMask:
                     if (e->pairmask_done) e->pairmask_done->store(true, ::std::memory_order_release);
                     break;
+                case DLInEvent::Kind::Trust:
+                    if (e->trust) e->trust->done.store(true, ::std::memory_order_release);
+                    break;
                 case DLInEvent::Kind::Ack:
                     break;
             }
+            // EVERY EVENT THE LOADER ORDERS IS A CROSSING, at its commit: what it
+            // did stands, and its caller has its answer. This is the one ordering
+            // thread every loader-worthy event reaches (a module's own only
+            // forwards those here), so each is counted once, in the one order the
+            // runtime has. Whoever sleeps on the crossing word wakes and looks
+            // again (SignalContext.h). `e` is gone by here.
+            ETCS::Cross();
         }
         // Impl methods — only called from on_event (single-threaded consumer).
         // Access owner->ridMap directly; no getInstance() calls inside consumer.
@@ -1144,6 +1217,9 @@ public:
                 e->tagmodify_changed->store(e->release_value != 0, ::std::memory_order_relaxed);
             if (e->tagmodify_done)
                 e->tagmodify_done->store(true, ::std::memory_order_release);
+#if defined(__EMSCRIPTEN__)
+            ETCS::Cross();   // the caller is asleep on it (etcs_emscripten_spin)
+#endif
         }
         // Module scope. TagModify is handled locally and its mask is genuine
         // TAG bits, stamped from the emitting type's own closure -- meaningful
@@ -1190,6 +1266,7 @@ public:
         // owning DSO, and these must be that DSO's own functions.
         set_log_to_file = &ETCS::set_log_to_file;
         get_log_to_file = &ETCS::get_log_to_file;
+        running_call    = []() -> CallScope*& { thread_local CallScope* c = nullptr; return c; };
 #if defined(__EMSCRIPTEN__)
         // Bound to THIS object rather than to getInstance(): the trampolines
         // exist to be called from another image, where getInstance() names
@@ -1198,8 +1275,15 @@ public:
         drive_ordering = []() { return s_self->stream.emscripten_poll(); };
         arm_runtime    = []() {
             s_self->stream.arm_emscripten_ordering_thread();
-            ETCS::ThreadPool::getInstance().arm_emscripten_workers();
+            // A shared pool is the loader's to start: its threads run the code
+            // of the image that starts them.
+            if (!ETCS::ThreadPool::is_shared())
+                ETCS::ThreadPool::getInstance().arm_emscripten_workers();
         };
+#endif
+        get_pool = []() { return &ETCS::ThreadPool::getInstance(); };
+#ifdef ETCS_LOADER
+        ETCS_TRACK(scope_tracker = ScopeTracker::make();)
 #endif
         stream.owner = this; // wire back-pointer now that EventNode is complete --
                               // both LoaderStream and ModuleProxy have this member.

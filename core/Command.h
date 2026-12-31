@@ -155,6 +155,11 @@ struct ExecutionContext
     SignalContext*      sig = nullptr;
     ETCS::LifetimeOwner root_entity;
 
+    // What this script spawns at top level is a child of this entity, and so is
+    // what the scripts it runs and detaches spawn there: the script's Shell. By
+    // RID, since it can be deleted while they go on. 0: a child of nothing.
+    ETCS::RID parent = 0;
+
     // The entity or Root serving as "root" for this execution — any
     // entity/Root works (see Entity::getRootAncestor()); being specifically
     // tagged Root::TAG only matters to attachModule's own claim-and-hand-off

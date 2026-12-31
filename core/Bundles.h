@@ -7,6 +7,7 @@
 #include <charconv>
 #include <string_view>
 #include <functional>
+#include <optional>
 #include <cstring>
 #include <typeinfo>
 #include <climits>
@@ -232,24 +233,26 @@ struct ManifestMismatchException : ::std::runtime_error
     using ::std::runtime_error::runtime_error;
 };
 
-// Logs `theirs` against `ours` row by row and returns true iff a
-// HEADER:/ONTOLOGY: (contract) key disagrees -- a plain [DIFF] on any other
-// key is informational only. Symmetric by construction: pass your own
-// manifest as `ours` regardless of which side you're on. Both the loader
-// (Module::validateManifest) and a module's own RegisterDynamicLoader
-// handshake (DynamicLoader.h) call this independently against the other
-// side's manifest, so a bad build can't slip through by only one side
-// checking.
+// Compares `theirs` against `ours` and returns true iff a CORE:/HEADER:/
+// ONTOLOGY: (contract) key disagrees -- a plain [DIFF] on any other key is
+// informational only. Logs the rows that differ and nothing when none does:
+// the loader's half says once that a module matched (validateManifest).
+// Symmetric by construction: pass your own manifest as `ours` regardless of
+// which side you're on. Both the loader (Module::validateManifest) and a
+// module's own RegisterDynamicLoader handshake (DynamicLoader.h) call this
+// independently against the other side's manifest, so a bad build can't slip
+// through by only one side checking.
 inline bool compareManifests(Manifest& ours, Manifest* theirs, const ::std::string& label)
 {
     bool mismatch_found = false;
-    ETCS_LOG("ManifestCheck", "--- Manifest comparison: " << label << " ---");
-    ETCS_LOG("ManifestCheck", ::std::left << ::std::setw(40) << "Key"
-        << ::std::setw(12) << "Ours(8)" << ::std::setw(12) << "Theirs(8)" << "Status");
     for (auto const& [key_c, their_hash_c] : *theirs)
     {
-        ::std::string key(key_c);
-        ::std::string their_hash(their_hash_c);
+        // A key only the other side has is its own, not a disagreement.
+        if (!ours.count(key_c)) continue;
+        const ::std::string our_hash(ours[key_c]);
+        const ::std::string their_hash(their_hash_c);
+        if (our_hash == their_hash) continue;
+        const ::std::string key(key_c);
         /*
      * CORE COUNTS AS A CONTRACT, and leaving it out is a hole.
      *
@@ -266,31 +269,16 @@ inline bool compareManifests(Manifest& ours, Manifest* theirs, const ::std::stri
      */
         bool is_contract = (key.rfind("ONTOLOGY:", 0) == 0 || key.rfind("HEADER:", 0) == 0
                          || key.rfind("CORE:", 0) == 0);
-        ::std::stringstream row;
-        row << ::std::left << ::std::setw(40) << key;
-        if (ours.count(key_c))
+        if (is_contract)
         {
-            ::std::string o_short = ::std::string(ours[key_c]).substr(0, 8);
-            ::std::string t_short = their_hash.substr(0, 8);
-            row << ::std::setw(12) << o_short << ::std::setw(12) << t_short;
-            if      (o_short == t_short) row << "[ OK ]";
-            else if (is_contract)      { row << "[ FAIL ]"; mismatch_found = true; }
-            else                         row << "[ DIFF ]";
+            mismatch_found = true;
+            ETCS_LOG("FATAL", "Interface mismatch (" << label << ") -- Key: " << key
+                << "  Ours: " << our_hash << "  Theirs: " << their_hash);
         }
         else
-            row << ::std::setw(12) << "N/A" << ::std::setw(12) << their_hash.substr(0, 8) << "[INFO]";
-        ETCS_LOG("ManifestCheck", row.str());
+            ETCS_LOG("ManifestCheck", "[ DIFF ] (" << label << ") -- Key: " << key
+                << "  Ours: " << our_hash << "  Theirs: " << their_hash);
     }
-    if (mismatch_found)
-        for (auto const& [key_c, their_hash_c] : *theirs)
-        {
-            ::std::string key(key_c);
-        bool is_contract = (key.rfind("ONTOLOGY:", 0) == 0 || key.rfind("HEADER:", 0) == 0
-                         || key.rfind("CORE:", 0) == 0);
-            if (is_contract && ours.count(key_c) && ours[key_c] != their_hash_c)
-                ETCS_LOG("FATAL", "Interface mismatch (" << label << ") -- Key: " << key
-                    << "  Ours: " << ours[key_c] << "  Theirs: " << their_hash_c);
-        }
     return mismatch_found;
 }
 using MakeFunc = ETCS::Entity*(*)(ETCS::Buffer&); // constructs child through referent entity*
@@ -394,6 +382,7 @@ struct Scope
         r.ctx.scope     = entry.record;
         r.ctx.interrupt = &entry.record->flag;
         r.ctx.setParent(&entry.record->called_with);
+        r.ctx.closure_root = false;   // in the caller's closure, and no edge of one
         r.id = entry.id;
         entries.push_back(::std::move(entry));
         return r;
@@ -508,8 +497,14 @@ struct PairScope
 {
     ETCS::TagMask saved;
     explicit PairScope(const ETCS::TagMask& m) : saved(ActivePairModuleMaskRef())
-    { ActivePairModuleMaskRef() = m; }
-    ~PairScope() { ActivePairModuleMaskRef() = saved; }
+    { ActivePairModuleMaskRef() = m; ETCS_TRACK(mine = m;) }
+    ~PairScope()
+    {
+        ETCS_TRACK(if (::std::memcmp(&ActivePairModuleMaskRef(), &mine, sizeof mine) != 0)
+                       ScopeTracker::wrong("PairScope", "", "closed after another was opened in it and left open");)
+        ActivePairModuleMaskRef() = saved;
+    }
+    ETCS_TRACK(ETCS::TagMask mine;)
     PairScope(const PairScope&)            = delete;
     PairScope& operator=(const PairScope&) = delete;
 };
@@ -646,6 +641,8 @@ struct CausalScope
         }
         // Restore WITHOUT folding into the parent: the parent's edge to this
         // callee is recorded at the acquisition site, not by inheriting here.
+        ETCS_TRACK(if (ActiveCausalEdgeRef() != &frame)
+                       ScopeTracker::wrong("CausalScope", "", "closed after another was opened in it and left open");)
         ActiveCausalEdgeRef() = saved;
     }
 
@@ -730,6 +727,7 @@ struct ScopeTag
     // held so the destructor's removeTag matches the constructor's addTag. Tag
     // scope is correct here: TagModifyEvent never leaves its module.
     ETCS::TagMask extra_mask;
+    ETCS_TRACK(uint64_t opened_in = 0;)   // the call it was opened in
     ScopeTag(ETCS::Entity* entity, const char* label, const ETCS::SignalContext& ctx,
              const ETCS::TagMask& extra = ETCS::TagMask{});
     ~ScopeTag();
@@ -740,11 +738,81 @@ struct ScopeTag
           tag(other.tag), scope_ctx(other.scope_ctx),
           scope_id(other.scope_id), extra_mask(other.extra_mask)
     {
+        ETCS_TRACK(opened_in = other.opened_in;)
         other.e = nullptr;
     }
     const ETCS::SignalContext& ctx() const { return scope_ctx; }
     static bool anyActive(ETCS::Entity* entity);
 };
+/*
+ * A CALL OF A WORK FUNCTION, BODY AND TRAMPOLINE. A body can return while what
+ * it set off is still in somebody else's hands: it took in an input, and a store
+ * is still writing it. What the body answered is not true yet, so whoever has
+ * such a thing in hand holds the call (HoldCall), and the trampoline, which is
+ * the outer closure, returns when the last hold is gone.
+ *
+ * A CALL NOBODY HOLDS OPENS NO SCOPE, and costs what it costs without this. A
+ * Delete is a work function too, and one that stood on the entity it deletes
+ * would wait for itself.
+ *
+ * A HELD ONE OPENS ITS SCOPE AFTER ITS BODY, on the entity the call is on, for
+ * as long as it waits. So a Delete of that entity ends the wait, and stays until
+ * it has ended. A body that deleted its own entity waits without one.
+ *
+ * A HOLD ENDS IN ONE OF TWO WAYS: what the call waits for is done, and the hold
+ * is dropped; or it will not be done, and it is dropped by GiveUp. The one who
+ * drops it crosses. There is no clock in this and no polling.
+ *
+ * THE CALL IS KNOWN BY ITS THREAD, to every module, through the loader's node
+ * (EventNode::running_call). So an entity of another module that is gone into
+ * directly finds the call too, whoever's it is: the innermost one that runs.
+ *
+ * WHAT IT DOES NOT SEE. What a stream's body takes in, or a task the call left
+ * behind, holds nothing. And a call that nothing holds is not waited for by a
+ * Delete.
+ */
+struct CallScope
+{
+    CallScope(ETCS::Entity* on, const char* label, const ETCS::SignalContext* called_with);
+    // A stream's body, which is not the work function it may be run from.
+    CallScope() : CallScope(nullptr, "", nullptr) {}
+    ~CallScope() { running = outer; }
+    CallScope(const CallScope&)            = delete;
+    CallScope& operator=(const CallScope&) = delete;
+
+    // After the body: returns once nothing holds the call. When something it
+    // waited for will not be done, or it was told to stop first, `data` says
+    // that and not what the body answered.
+    void Settle(ETCS::Buffer& data) { if (held && !settled()) data.writeString(held->otherwise.buf); }
+
+    static CallScope*& OnThisThread();
+
+    ETCS::Entity*              e;      // null: nobody can hold it
+    const char*                name;
+    const ETCS::SignalContext* ctx;
+    CallScope*&                running;   // this thread's slot, and what was in it
+    CallScope*                 outer;
+
+    struct Held
+    {
+        // Its count is how many hold the call, this one included; its flag is
+        // raised when one of them gave up.
+        ScopeHold     hold;
+        // A copy: whoever said it may be of a module that goes first.
+        ETCS::Buffer  otherwise;
+        ETCS_RID_SIZE rid = 0;
+        ETCS::Buffer  conjugate_key;
+    };
+    ::std::optional<Held> held;
+private:
+    bool settled();
+};
+// Hold the call that runs on this thread. Empty when none does, and on an
+// ordering thread, which the scope would wait for. `otherwise` is what the call
+// answers when this will not be done.
+ScopeHold HoldCall(const char* otherwise);
+inline void GiveUp(ScopeHold& call) { call->flag.tell(); call = ScopeHold(); }
+
 using HashFunc = HASH_TYPE(*)();
 using ModuleFunc = Manifest* (*) (ETCS::BBuffer&);
 using ThreadpoolCleanFunc = void(*)();
@@ -755,9 +823,15 @@ struct WorkBundle
     const void* workFunc = nullptr;  // type-erased; WorkFunc/StreamFunc differ
     const HASH_TYPE hash = 0;
     const bool isStream = false;
+    // What the action states about itself (ActionTakes, ETCS_API.h).
+    const bool     produces = false;   // of a stream: the producing end
+    ETCS::Buffer   takes = "";         // the fields as declared, "Buffer", or the frame's name
+    const uint32_t frameBytes = 0;     // the frame's size, 0 when it is not stated
     
-    WorkBundle(ETCS::Buffer m = "", ETCS::Buffer w = "", const void* f = nullptr, HASH_TYPE h = 0, bool stream = false)
-        : module_tag(::std::move(m)), work_tag(::std::move(w)), workFunc(f), hash(h), isStream(stream) {}
+    WorkBundle(ETCS::Buffer m = "", ETCS::Buffer w = "", const void* f = nullptr, HASH_TYPE h = 0, bool stream = false,
+               bool produce = false, ETCS::Buffer t = "", uint32_t frame = 0)
+        : module_tag(::std::move(m)), work_tag(::std::move(w)), workFunc(f), hash(h), isStream(stream),
+          produces(produce), takes(::std::move(t)), frameBytes(frame) {}
     
     /*
  * By RID, not by pointer, which follows from what this struct is: bookkeeping
@@ -964,6 +1038,10 @@ public:
     // token's destruction triggers an election at all -- a token that was only
     // ever a proxy has nothing to do.
     bool is_lifetime_owner = false;
+    // GLOBAL-INSTANCE-ONLY: its chain met this loader's below ACE's root -- this
+    // loader's own build, or its builder's (core/Trust.h). Its entities are of
+    // the local frame: no transport bridges them (MirrorBuffer::localFrame).
+    bool local_only = false;
     SignalFlag interrupt{0}; // SIGINT
     SignalFlag terminate{0}; // SIGTERM
     SignalFlag hangup   {0}; // SIGHUP
@@ -1135,9 +1213,10 @@ public:
             throw ::std::runtime_error(
                 "Discover actions on " + name + "." + tag + " failed to provide a valid Manifest.");
         ::std::stringstream ss(buff.toString());
-        ::std::string workToken;
-        ETCS_LOG("DynamicLoader:Module", "Got actions: ");
-        while (ss >> workToken)
+        ::std::string workToken, end, takes;
+        uint32_t frameBytes = 0;
+        // A line each: the token, then what the action states (ETCS_WRITE_WORK_TOKEN).
+        while (ss >> workToken >> end >> frameBytes >> ::std::ws && ::std::getline(ss, takes))
         {
             ::std::string baseName;
             bool isStream;
@@ -1179,12 +1258,9 @@ public:
                 : reinterpret_cast<const void*>(reinterpret_cast<WorkFuncResolver>(foundWorkAddr)());
             HASH_TYPE actualWorkHash = reinterpret_cast<HashFunc>(foundHashAddr)();
             actions.insert(&ETCS::MemoryArena::getInstance(), ETCS::Buffer(baseName),
-                {ETCS::Buffer(tag), ETCS::Buffer(baseName), actualWork, actualWorkHash, isStream});
-            ETCS_LOG("DynamicLoader:Module", baseName << " [Stream:" << isStream << "]"
-                << " WorkAddr: " << foundWorkAddr
-                << " Hash: " << ::std::hex << ::std::showbase << actualWorkHash << ::std::dec);
+                {ETCS::Buffer(tag), ETCS::Buffer(baseName), actualWork, actualWorkHash, isStream,
+                 end == "produce", ETCS::Buffer(takes), frameBytes});
         }
-        ::std::cout << " --- " << "\n";
         return actionsHashes;
 #endif
         (void) tag; (void) actions;

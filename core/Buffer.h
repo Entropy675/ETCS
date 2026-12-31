@@ -28,6 +28,9 @@
 #else
     #include <dlfcn.h>
 #endif
+#if defined(__EMSCRIPTEN__)
+    #include <emscripten/console.h>
+#endif
 
 
 inline ::std::string getCurrentModulePath() {
@@ -42,6 +45,12 @@ inline ::std::string getCurrentModulePath() {
      * which would then prefix every log line in the page.
      */
     return "WASM";
+#elif defined(ETCS_MODULE_NAME) && !defined(ETCS_LOADER)
+    /*
+     * A module is loaded from a sealed copy (/proc/self/fd/N, core/Trust.h), so
+     * the dynamic linker's path for it names a descriptor, not the module.
+     */
+    return ETCS_MODULE_NAME DL_EXTENSION;
 #elif defined(_WIN32)
     char path[MAX_PATH];
     HMODULE hm = NULL;
@@ -110,6 +119,35 @@ struct AppendLog : ::std::ostream
 inline void WINAPI dropModuleLog(void* log) { delete static_cast<AppendLog*>(log); }
 #endif
 
+#if defined(__EMSCRIPTEN__)
+// A page has no directory anyone could read a file from. Its file is the
+// browser's own log, one entry a line, written from the thread that logs.
+class ConsoleLineBuf : public ::std::streambuf
+{
+    ::std::string pending_;
+protected:
+    int_type overflow(int_type c) override
+    {
+        if (!traits_type::eq_int_type(c, traits_type::eof())) pending_.push_back(traits_type::to_char_type(c));
+        return traits_type::not_eof(c);
+    }
+    ::std::streamsize xsputn(const char* s, ::std::streamsize n) override { pending_.append(s, size_t(n)); return n; }
+    int sync() override
+    {
+        while (!pending_.empty() && pending_.back() == '\n') pending_.pop_back();
+        if (!pending_.empty()) emscripten_console_log(pending_.c_str());
+        pending_.clear();
+        return 0;
+    }
+};
+
+inline ::std::ostream& getModuleLog()
+{
+    static thread_local ConsoleLineBuf buf;
+    static thread_local ::std::ostream log(&buf);
+    return log;
+}
+#else
 #ifdef _WIN32
 inline ::std::ostream& getModuleLog()
 #else
@@ -161,6 +199,7 @@ inline ::std::ofstream& getModuleLog()
     return s_log;
 #endif
 }
+#endif
 
 namespace ETCS
 { 

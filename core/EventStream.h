@@ -9,6 +9,7 @@
 #include <type_traits>
 #include "ETCS_API.h"
 #include "LMAXSequentialSharedPage.h"
+#include "SignalContext.h"
 namespace ETCS {
 // GAP_DEPTH is the SLOT count -- events in flight, and the width of
 // blocked_by_, which is indexed by slot. Not TAG_BITS (Bundles.h), the TYPE
@@ -523,8 +524,7 @@ public:
      * is the same argument the ThreadPool's own deferred arming makes. So the
      * stream takes the ordering thread it would have had on any other platform,
      * sync_emscripten_ goes off, and emscripten_poll stops admitting drivers --
-     * leaving etcs_emscripten_spin as a plain sleeping wait, exactly like the
-     * desktop's.
+     * leaving etcs_emscripten_spin as a plain sleeping wait.
      */
     void arm_emscripten_ordering_thread()
     {
@@ -576,7 +576,7 @@ public:
      * completion of, and that waiter never finishes.
      *
      * So the loop is claimed, not locked: a thread that does not get it
-     * returns false at once and its spin yields (etcs_emscripten_spin) rather
+     * returns false at once and sleeps (etcs_emscripten_spin) rather
      * than fighting for the claim. The driver services every waiter's events,
      * which is the whole point -- nobody needs to drive their own.
      *
@@ -611,8 +611,9 @@ public:
             int*                              depth;
             ~Release()
             {
-                if (--*depth == 0)
-                    owner->store(::std::thread::id{}, ::std::memory_order_release);
+                if (--*depth != 0) return;
+                owner->store(::std::thread::id{}, ::std::memory_order_release);
+                Cross();   // whoever stood down may drive now
             }
         } release{ &poll_owner_, &poll_depth_ };
 

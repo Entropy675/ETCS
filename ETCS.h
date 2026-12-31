@@ -25,4 +25,10 @@
 #include "ontology_hashes.h"
 #include "libs_hashes.h"
 
+// An image that tracks its scopes has other layouts (core/ScopeTracker.h), so
+// its row differs from that of one that doesn't and neither loads the other.
+#ifdef ETCS_TRACK_SCOPES
+inline const bool _reg_core_tracked = []() { ETCS::Entity::getManifest()["CORE:ScopeTracker.h"] = "tracked"; return true; }();
+#endif
+
 #endif

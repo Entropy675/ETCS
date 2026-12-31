@@ -51,10 +51,10 @@
 // default: at real churn rates it is far too verbose for anything but an
 // active investigation. The pool's own
 // always-on diagnostics (the "no owning slab found" warning, the
-// hugepage-fallback notice, and memoryTeardown()'s own per-arena
-// teardown/release lines) are NOT gated by this flag -- those signal a
-// real, meaningful condition on their own and are cheap enough (one line
-// per arena teardown, not one per page) to stay on unconditionally.
+// hugepage-fallback notice, and a root arena's own one line in
+// releasePages()) are NOT gated by this flag -- those signal a real,
+// meaningful condition on their own. An entity's own arena goes with every
+// entity that dies, so its line IS gated.
 #ifdef ETCS_MEMORY_ARENA_DEBUG
     #define ETCS_ARENA_DEBUG_LOG(scope, msg) ETCS_LOG(scope, msg)
 #else
@@ -77,6 +77,10 @@ class Entity;
 // then -- for every entity -- its departure from its parent's child list.
 // Returns whether THIS call did the release. See retireEntity below.
 bool etcs_retire_entity(Entity* e);
+// Defined there too: the first child of `of` whose record is in its own module's
+// arena (Entity::module_root_), and that arena in `home`. Null when none is left.
+class MemoryArena;
+Entity* etcs_child_elsewhere(Entity* of, MemoryArena*& home);
 
 // Non-zero on a thread that is inside a cascade delete or an arena teardown
 // (MemoryArena::cascade, memoryTeardown): every entity retired under it is in
@@ -550,7 +554,7 @@ private:
     MemoryArena* global_arena_ = nullptr;
 
     // Purely diagnostic -- never read by any allocation-path logic, only
-    // by memoryTeardown()'s own log output. "root" default matches
+    // by releasePages()'s own log line. "root" default matches
     // Root's own established lowercase-tag convention (the ONE thing
     // that can never collide with a real dispatch tag, which are always
     // TitleCase) -- an arena that never gets explicitly tagged (the true
@@ -1596,25 +1600,17 @@ public:
         etcs_destructing_entity = outer;
     }
 
-    void destroyChildEntitiesFirst() { cascade(nullptr, nullptr, nullptr, this); }
+    void destroyChildEntitiesFirst() { cascade(nullptr, nullptr, nullptr, nullptr, this); }
 
     void deleteEntity(Entity* target, bool delete_children = true)
     {
         DeleteFn callback = nullptr;
         void*    rawPtr   = nullptr;
-        {
-            ::std::lock_guard<::std::mutex> lock(allocationMutex_);
-            for (DestructorRecord* rec = dtorHead_; rec; rec = rec->prev)
-                if (rec->as_entity && rec->as_entity(rec->ptr) == target)
-                {
-                    callback = rec->run_entity_delete;
-                    rawPtr   = rec->ptr;
-                    break;
-                }
-        }
-        if (!callback) return;
+        if (!recordOf(target, rawPtr, callback)) return;
         MemoryArena* own = callback(rawPtr, *this, delete_children ? DeleteStep::Enter : DeleteStep::Reparent, nullptr);
-        if (own) cascade(rawPtr, callback, this, own);     // a reparent answers null: it is done
+        // A reparent answers null: it is done. One of a module root is a delete, and lets the
+        // children of other modules go (~Entity) where the flag says so.
+        if (own) cascade(rawPtr, delete_children ? target : nullptr, callback, this, own);
     }
 
     // Whether any entity's lifetime is still in this arena's chain.
@@ -1627,6 +1623,19 @@ public:
 
 private:
     using DeleteFn = MemoryArena* (*)(void*, MemoryArena&, DeleteStep, MemoryArena*);
+
+    bool recordOf(Entity* target, void*& rawPtr, DeleteFn& callback)
+    {
+        ::std::lock_guard<::std::mutex> lock(allocationMutex_);
+        for (DestructorRecord* rec = dtorHead_; rec; rec = rec->prev)
+            if (rec->as_entity && rec->as_entity(rec->ptr) == target)
+            {
+                callback = rec->run_entity_delete;
+                rawPtr   = rec->ptr;
+                break;
+            }
+        return callback != nullptr;
+    }
 
     // The oldest entity record of this arena: the tail of the LIFO chain.
     bool oldestEntity(void*& rawPtr, DeleteFn& callback, Entity* (*&to_entity)(void*))
@@ -1646,7 +1655,8 @@ private:
 
     /*
      * The cascade: drain `own` (every entity it holds, oldest first, each
-     * one's own arena drained before it), then Leave `owner` -- or nothing,
+     * one's own arena drained before it), then the children of `owner` that
+     * are in another module's arena, the same way, then Leave `owner` -- or nothing,
      * when there is no owner (destroyChildEntitiesFirst on an arena whose
      * owner somebody else finishes).
      *
@@ -1663,11 +1673,11 @@ private:
      * follows cannot return it again. No lock is held across the steps: a
      * step re-enters the arena.
      */
-    static void cascade(void* owner, DeleteFn ownerFn, MemoryArena* ownerParent, MemoryArena* own)
+    static void cascade(void* owner, Entity* ownerEntity, DeleteFn ownerFn, MemoryArena* ownerParent, MemoryArena* own)
     {
-        struct Frame { void* ptr; DeleteFn fn; MemoryArena* parent; MemoryArena* own; };
+        struct Frame { void* ptr; Entity* entity; DeleteFn fn; MemoryArena* parent; MemoryArena* own; };
         ::std::vector<Frame> stack;
-        stack.push_back(Frame{ owner, ownerFn, ownerParent, own });
+        stack.push_back(Frame{ owner, ownerEntity, ownerFn, ownerParent, own });
         {
             // The subtree under the owner dies here, and its retires tell no
             // ancestor (etcs_cascade_depth); the owner's own Leave, below,
@@ -1680,16 +1690,26 @@ private:
                 void*       rawPtr;
                 DeleteFn    fn;
                 Entity*   (*to_entity)(void*);
-                if (arena->oldestEntity(rawPtr, fn, to_entity))
+                Entity*      e = nullptr;
+                if (arena->oldestEntity(rawPtr, fn, to_entity)) e = to_entity(rawPtr);
+                else
+                {
+                    // Its retire takes it off its parent's list, so the search does not return it again.
+                    MemoryArena* home = nullptr;
+                    e = stack.back().entity ? etcs_child_elsewhere(stack.back().entity, home) : nullptr;
+                    if (e && home->recordOf(e, rawPtr, fn)) arena = home;
+                    else                                    e = nullptr;
+                }
+                if (e)
                 {
                     // The release goes BEFORE the destroy, while the entity is
                     // still whole and everything around it still resolves --
                     // which is the only moment a release can do what a release
                     // is for. See retireEntity. Outside the lock, deliberately:
                     // the steps below re-enter this arena, and a release may too.
-                    if (to_entity) retireEntity(to_entity(rawPtr));
+                    retireEntity(e);
                     MemoryArena* childOwn = fn(rawPtr, *arena, DeleteStep::Enter, nullptr);
-                    stack.push_back(Frame{ rawPtr, fn, arena, childOwn });
+                    stack.push_back(Frame{ rawPtr, e, fn, arena, childOwn });
                     continue;
                 }
                 if (stack.size() == 1) break;          // the owner's arena is empty
@@ -1876,7 +1896,6 @@ public:
      */
     void memoryTeardown()
     {
-        ETCS_LOG("MemoryArena", "[" << scope_tag_ << "] teardown attempt, already clean: " << isTeardown_);
         if (DestructorRecord* rec = takeChain())
         {
             // Everything in here dies: a retire under this walk tells no
@@ -1922,13 +1941,9 @@ public:
         return rec;
     }
 
+    // One line for a root arena, and ETCS_ARENA_DEBUG_LOG's for an entity's own.
     void releasePages()
     {
-        const int columns = 5;
- 
-        const ::std::string RED_START = "\033[1;31m";
-        const ::std::string RESET     = "\033[0m";
-
         ::std::lock_guard<::std::mutex> lock(allocationMutex_);
         if (pagesReleased_) return;
         pagesReleased_ = true;
@@ -1936,118 +1951,27 @@ public:
                                // to be freed below regardless -- cleared here
                                // for explicitness, matching this method's own
                                // global-sweep discipline further down.
- 
-        long long total       = 0;
-        long long actualBytes = 0;
-        for (Chunk* c = head_; c; c = c->next) { total++; actualBytes += c->size; }
-        ETCS_LOG("MemoryArena", "[" << scope_tag_ << "] ── releasing " << total << " pages (" << formatBytesToString(actualBytes) << ") ──");
- 
-        // Dedicated (direct mmap, this arena's exclusive) vs pooled
-        // (carved from a shared 2MB slab) totals, and per-slab occupancy
-        // for every DISTINCT slab this arena's own chunks draw from --
-        // answers "how full is the shared pool region this arena is
-        // using" at a glance, rather than needing to cross-reference the
-        // raw address grid below by hand. Queried via each pooled
-        // chunk's own cached release_target (see that field's own
-        // comment for why it's the correct, cross-DSO-safe target to
-        // ask, not necessarily `this`) -- one lock round-trip per
-        // DISTINCT slab touched, not per page, so this stays cheap even
-        // for an arena holding many chunks from the same slab.
+
+        long long pages = 0, bytes = 0;
+        for (Chunk* chunk = head_; chunk; )
         {
-            long long dedicated_count = 0, dedicated_bytes = 0;
-            long long pooled_count    = 0, pooled_bytes    = 0;
-            ::std::unordered_map<char*, long long> slab_live_pages; // slab base -> live_pages, deduped
- 
-            for (Chunk* c = head_; c; c = c->next)
-            {
-                if (c->from_pool)
-                {
-                    pooled_count++;
-                    pooled_bytes += c->size;
-                    if (c->release_target)
-                    {
-                        PageUsageInfo info = c->release_target->queryPageUsage(c->buffer);
-                        if (info.found)
-                            slab_live_pages[info.slab_base] = info.live_pages;
-                    }
-                }
-                else
-                {
-                    dedicated_count++;
-                    dedicated_bytes += c->size;
-                }
-            }
- 
-            ETCS_LOG("MemoryArena", "[" << scope_tag_ << "] usage: "
-                     << dedicated_count << " dedicated (" << formatBytesToString(static_cast<uint64_t>(dedicated_bytes))
-                     << ", direct mmap), " << pooled_count << " carved ("
-                     << formatBytesToString(static_cast<uint64_t>(pooled_bytes)) << ")");
- 
-            for (auto& [base, live] : slab_live_pages)
-            {
-                ETCS_LOG("MemoryArena", "[" << scope_tag_ << "]   slab " << static_cast<void*>(base)
-                         << ": " << live << "/" << Slab::kMaxPages << " pages live ("
-                         << formatBytesToString(static_cast<uint64_t>(live * kStandardPageSize())) << "/2.0MB)");
-            }
-        }
- 
-        auto flushRow = [&](::std::ostringstream& row, long long rowStart, long long rowEnd)
-        {
-            row << "  ["
-                << ::std::setw(3) << ::std::setfill('0') << rowStart
-                << "-"
-                << ::std::setw(3) << ::std::setfill('0') << rowEnd
-                << "]" << ::std::setfill(' ');
-            ETCS_LOG("MemoryArena", row.str());
-            row.str("");
-            row.clear();
-        };
- 
-        Chunk*            chunk = head_;
-        long long         idx   = 0;
-        ::std::ostringstream row;
- 
-        while (chunk)
-        {
-            if (idx % columns != 0) row << " ";
- 
-            bool      isLarge = (chunk->size > chunkSize_);
-            uintptr_t addr    = reinterpret_cast<uintptr_t>(chunk->buffer);
- 
-            if (isLarge) { row << RED_START; addr |= 1; }
- 
-            row << ::std::hex << ::std::setw(12) << ::std::setfill('0')
-                << addr
-                << ::std::dec << ::std::setfill(' ');
- 
-            if (isLarge) row << RESET;
- 
+            ++pages;
+            bytes += chunk->size;
             Chunk* next = chunk->next;
             delete chunk; // ~Chunk() routes to releaseChildPage or freePage as appropriate
             chunk = next;
-            ++idx;
- 
-            if (idx % columns == 0)
-            {
-                long long rowEnd = idx - 1;
-                flushRow(row, rowEnd - (columns - 1), rowEnd);
-            }
         }
- 
-        if (idx % columns != 0)
-        {
-            long long filled  = idx % columns;
-            long long missing = columns - filled;
-            for (long long i = 0; i < missing; ++i)
-                row << " " << ::std::setw(12) << ::std::setfill(' ') << "";
-            flushRow(row, idx - filled, idx - 1);
-        }
- 
-        ETCS_LOG("MemoryArena", "── " << total << " pages freed ──");
         head_    = nullptr;
         current_ = nullptr;
         tail_    = nullptr;
- 
+
+        if (!parent_)
+            ETCS_LOG("MemoryArena", "[" << scope_tag_ << "] freed " << pages << " pages ("
+                     << formatBytesToString(static_cast<uint64_t>(bytes)) << ")");
+        else
+            ETCS_ARENA_DEBUG_LOG("MemoryArena", "[" << scope_tag_ << "] freed " << pages << " pages ("
+                     << formatBytesToString(static_cast<uint64_t>(bytes)) << ")");
+
         // Global-only: force-free any child-pool slabs still outstanding
         // at process-exit time -- a child arena that never explicitly
         // tore down before the whole process went away (e.g. a detached
@@ -2101,31 +2025,6 @@ public:
         long long count = 0;
         for (DestructorRecord* r = dtorHead_; r; r = r->prev) count++;
         return count;
-    }
- 
-    // PageUsageInfo / queryPageUsage — diagnostic-only lookup of a
-    // carved page's own owning slab occupancy, used by memoryTeardown()'s
-    // own usage-summary line (below). Deliberately takes poolMutex_
-    // itself, independently: this is meant to be called ON WHICHEVER
-    // arena a given Chunk's own release_target points at, which is
-    // frequently a DIFFERENT MemoryArena instance than the one whose
-    // memoryTeardown() is actually running (see Chunk::release_target's
-    // own comment) -- allocationMutex_ (held by the CALLING arena's own
-    // memoryTeardown()) says nothing about THIS instance's own pool
-    // state, so this needs its own, separate lock.
-    struct PageUsageInfo
-    {
-        bool      found      = false;
-        long long live_pages = 0;
-        long long max_pages  = 0;
-        char*     slab_base  = nullptr;
-    };
-    PageUsageInfo queryPageUsage(char* page_addr)
-    {
-        ::std::lock_guard<::std::mutex> lock(poolMutex_);
-        Slab* owner = resolveSlabLocked(page_addr);
-        if (!owner) return PageUsageInfo{};
-        return PageUsageInfo{true, owner->live_pages, Slab::kMaxPages, owner->base};
     }
  
     // --- Diagnostics ---

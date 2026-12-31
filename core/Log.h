@@ -41,7 +41,9 @@
  * at that terminal reading it, so the lines go there and `log file` moves them
  * away when they get in the way. Built WITHOUT it nobody is watching stdout,
  * so the files are where the lines are of any use. ETCS_LOG_TO_FILE forces the
- * file default either way, which is what a production build wants.
+ * file default either way, which is what a production build wants. In a browser
+ * the terminal is a visitor's and the file is the browser's log
+ * (getModuleLog), so the lines start there, the modules' included.
  *
  * ONLY THE LOADER CAN ANSWER THIS, which is why the shell half of the test is
  * gated on ETCS_LOADER. A module is never compiled with ETCS_REPL_SHELL --
@@ -54,7 +56,7 @@
  * whether anyone is there, and lines nobody asked to hide are worth more on
  * screen than lines nobody can find are worth in a file.
  */
-#if defined(ETCS_LOG_TO_FILE) || (defined(ETCS_LOADER) && !defined(ETCS_REPL_SHELL))
+#if defined(ETCS_LOG_TO_FILE) || defined(__EMSCRIPTEN__) || (defined(ETCS_LOADER) && !defined(ETCS_REPL_SHELL))
     #define ETCS_LOG_TO_FILE_DEFAULT true
 #else
     #define ETCS_LOG_TO_FILE_DEFAULT false
@@ -70,7 +72,6 @@
 #endif
 
 namespace ETCS {
-    ETCS_PER_BINARY inline ::std::atomic<bool> log_enabled{true};
     ETCS_PER_BINARY inline ::std::atomic<bool> log_to_file{ ETCS_LOG_TO_FILE_DEFAULT };
 
     /*

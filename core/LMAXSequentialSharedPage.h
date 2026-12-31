@@ -381,7 +381,10 @@ public:
             seq      = sequence_.load(::std::memory_order_relaxed);
             consumer = consumer_cursor_.load(::std::memory_order_acquire);
 
-            if (seq - consumer >= static_cast<uint64_t>(slot_count_))
+            // As a sum: the reader may have passed the seq loaded above, and a
+            // difference would wrap and read as full. The seq is only stale
+            // then: the CAS below fails and the loop loads both again.
+            if (seq >= consumer + static_cast<uint64_t>(slot_count_))
                 return UINT64_MAX;
 
             if (sequence_.compare_exchange_weak(
@@ -495,7 +498,7 @@ public:
         uint64_t seq      = sequence_.load(::std::memory_order_relaxed);
         uint64_t consumer = consumer_cursor_.load(::std::memory_order_acquire);
 
-        return (seq - consumer) >= static_cast<uint64_t>(slot_count_);
+        return seq >= consumer + static_cast<uint64_t>(slot_count_);   // a sum, as in claim()
     }
 
     uint64_t frameCount() const

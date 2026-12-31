@@ -22,6 +22,7 @@
 #include "EventNode.h"
 #include <iostream>
 #include <vector>
+#include <optional>
 #include <mutex>   // resolvePairModuleMask's cache
 #include <condition_variable>   // awaitQuiesced: woken by the last releaseHold
 #include <shared_mutex>   // the remote wire: calls through it vs. clearing it
@@ -36,6 +37,15 @@ inline ETCS::Buffer source()
     return ETCS::Buffer(BASE_SOURCE_STRING);
 }
 inline HASH_TYPE GenerateEnvironmentSignature(const ETCS::Buffer& uniqueName);
+// The RID of instance `count` of a type, counted from the zero of some frame:
+// the runtime's (generateRID, below) or a tree's own (Entity::getLocalRID).
+inline uint64_t ridSeed(const char* module, const char* tag)
+{
+    char composed[256];
+    ::std::snprintf(composed, sizeof(composed), "%s.%s", module, tag);
+    return XXH64(composed, ::std::strlen(composed), 0);
+}
+inline uint64_t ridAt(uint64_t seed, uint64_t count) { return XXH64(&count, sizeof(count), seed); }
 /*
  * -----------------------------------------------------------------------
  * generateRID<Derived>() - process-wide, per-(module,tag)-type unique RID
@@ -75,15 +85,9 @@ inline HASH_TYPE GenerateEnvironmentSignature(const ETCS::Buffer& uniqueName);
 template<typename Derived>
 inline uint64_t generateRID()
 {
-    static const uint64_t rid_seed = [](){
-        char composed[256];
-        ::std::snprintf(composed, sizeof(composed), "%s.%s",
-            ETCS_MODULE_NAME, Derived::TAG); // module name is defined in module decl
-        return XXH64(composed, ::std::strlen(composed), 0);
-    }();
+    static const uint64_t rid_seed = ridSeed(ETCS_MODULE_NAME, Derived::TAG); // module name is defined in module decl
     static ::std::atomic<uint64_t> counter{0};
-    uint64_t idx = counter.fetch_add(1, ::std::memory_order_relaxed);
-    return XXH64(&idx, sizeof(idx), rid_seed);
+    return ridAt(rid_seed, counter.fetch_add(1, ::std::memory_order_relaxed));
 }
 /*
  * streamPairMask<P,C> - TAG-scope ordering bits for a stream pair: the two
@@ -108,6 +112,9 @@ inline ETCS::TagMask streamPairMask()
     if (!a.any() || !b.any()) return ETCS::TagMask::all();
     return P::readTagClosure() | C::readTagClosure();
 }
+// Why two actions may not be wired, or empty. Defined in DynamicLoader.h.
+inline ::std::string etcs_pair_refusal(const ETCS::ModuleBundle* from, const ETCS::Buffer& produce,
+                                       const ETCS::ModuleBundle* to,   const ETCS::Buffer& consume);
 /*
  * resolvePairModuleMask - MODULE-scope ordering bits for a stream pair, keyed
  * by contract tag rather than type: the same tags safeBundleFor resolves with,
@@ -390,6 +397,7 @@ private:
  */
     ETCS::Buffer source_module_;
     ETCS::Buffer source_tag;
+    RID          local_rid_ = 0;   // see getLocalRID
     // See setRemoteWire. A call through the wire holds remote_mu_ shared;
     // clearing the wire takes it exclusive, so it returns only once every
     // call already through has finished. Mutable: a const read may call through.
@@ -608,8 +616,8 @@ public:
  * A CHILD THAT OUTLIVES ITS PARENT LETS GO OF IT HERE. A cascade has
  * already destroyed this entity's children, and a reparent has already
  * moved the ones it could, so whatever is still listed outlives this
- * entity: a module root made under it from another module (its record
- * is in its own module's arena), or a child reparentChildrenTo could not
+ * entity: a child of another module under a delete that detaches the
+ * children or a whole arena's teardown, or one reparentChildrenTo could not
  * migrate (no make_in). Both kept parent_ and their provider pointing
  * into this shell, which reclaimEntity is about to zero and hand to the
  * next allocation of this type -- and their own ~Entity would call
@@ -1803,7 +1811,9 @@ public:
 #ifdef ETCS_LOG_FUNCTION_EVOCATION_PATH
             ETCS_LOG("Entity::call", "mySelf() returned, bundle tag=" << self_bundle.tag);
 #endif
-            forward.setParent(&self_bundle.ctx);
+            // Who called stays above the call, and with it the closure it is in.
+            // An entity's own context has no caller: there the module is above.
+            if (!forward.up) forward.setParent(&self_bundle.ctx);
             forward.parent = self_bundle.tag;
             forward.tag = getSourceTag();
 #ifdef ETCS_LOG_FUNCTION_EVOCATION_PATH
@@ -2203,6 +2213,12 @@ private:
                      << hasTag(tag_type_r));
             return;
         }
+        // What the two ends state about their stream, before either starts
+        // (DynamicLoader.h). A pair on a far node is asked about too: its type
+        // is loaded here, and the far side refuses any other build of it.
+        const ::std::string refused = etcs_pair_refusal(producer_entity->safeBundleFor(tag_type, "producer"), action,
+                                                        safeBundleFor(tag_type_r, "consumer"), action_r);
+        if (!refused.empty()) throw ::std::runtime_error(refused);
         // One end stands for a node in another runtime: that half runs there.
         if (callRemote(producer_entity, conjugateAction, conjugateActionRcv,
                        config, ctx, ETCS::TagMask{}))
@@ -2270,7 +2286,7 @@ private:
  *
  * NOT the enqueue's future: the task enqueued above runs the module's
  * produce TRAMPOLINE, and that trampoline enqueues the actual body onto
- * the MODULE's own pool and returns. Its future is ready almost
+ * the module's pool and returns. Its future is ready almost
  * immediately and says nothing about the body. The flag on the shared
  * page is what the body itself raises and clears
  * (SharedPage::producers_live).
@@ -2741,6 +2757,42 @@ private:
  * Callers hold no lock here. MarkObserved takes its own and walks parents.
  */
 public:
+    /*
+ * THE SAME COORDINATE IN TWO FRAMES. getRID counts the instances of a type
+ * from the start of the runtime. An Environmental's tree has a zero of its own,
+ * and getLocalRID counts from there: the topmost Environmental gives it to each
+ * entity as it comes under it (IWireEnvironmental::Joined). So what the outside
+ * of the tree makes does not move it, and the same tree made in another runtime
+ * gives the same one. In no such tree there is one frame, and the two are one.
+ */
+    RID  getLocalRID() const { return local_rid_ ? local_rid_ : static_cast<RID>(getRID()); }
+    void setLocalRID(RID rid) { local_rid_ = rid; }
+
+    // `child` is coming under `parent`: what tree that is in, if any, counts it.
+    static void joinTree(Entity* parent, Entity* child)
+    {
+        static const ETCS::Buffer key("Environmental");
+        ETCS::IWireEnvironmental* top = nullptr;
+        for (Entity* n = parent; n; n = n->getParent())
+        {
+            if (n->isDestructed()) return;
+            if (void* p = n->getInterfacePointer(key)) top = static_cast<ETCS::IWireEnvironmental*>(p);
+        }
+        if (top) top->Joined(child);
+    }
+
+    /*
+ * Call `action` on `who` for the outside: a guest, or somebody at a terminal. In
+ * a tree that keeps what enters, the call is an input of it
+ * (IWireEnvironmental::Called), and in no such tree a call and nothing more.
+ *
+ * One for a Private, or under one, or that names one in its argument, is made
+ * and not kept: its material reaches no record. A secret is named in an argument
+ * and never written there, so there is no other to look for. Nor is the Delete
+ * of the tree itself: what would keep it is what goes.
+ */
+    static void callFromOutside(Entity* who, const Buffer& action, Buffer& argument, const SignalContext& ctx);
+
     static void markStateChange(Entity* from, RID origin)
     {
         for (Entity* n = from; n; n = n->getParent())
@@ -3105,6 +3157,7 @@ inline ETCS::ScopeTag::ScopeTag(ETCS::Entity* entity, const char* label,
  * REMOVAL, and this addTag is an insert.
  */
     if (reg.first_of_label) e->addTag(tag, extra_mask);
+    ETCS_TRACK(opened_in = ScopeTracker::tag_opens(conjugate_key.toString() + "." + label);)
 }
  
 /*
@@ -3401,7 +3454,10 @@ inline ETCS::ScopeTag::~ScopeTag()
  * retired. Null here means there is nothing left to unregister and no tag
  * left to remove.
  */
+    ETCS_TRACK(ScopeTracker::tag_closes(opened_in);)
     ETCS::Entity* live = etcs_resolve_by_key(conjugate_key, rid);
+    ETCS_TRACK(if (!live) ScopeTracker::wrong("ScopeTag", conjugate_key.toString() + " RID:" + ::std::to_string(rid) + " " + tag.toString(),
+                                              "closed after its entity was gone");)
     if (!live) return;
     Scope::Removal rem = live->unregisterScope(scope_id);
     // Unregister first, THEN the flag: scopeLeftImpl reads the registry, and
@@ -4123,7 +4179,7 @@ inline bool etcs_retire_entity(Entity* e)
  * delta: what its parent would compose is no longer what it composed last
  * time. Nothing else covers it -- reparentChildrenTo, detachFromParent and
  * removeTypedChild are all pure bookkeeping, and none of the drawable leaf
- * types drop their own "active" tag on the way out -- so without this a
+ * types drop their own "established" flag on the way out -- so without this a
  * compositor's TakeObserved answers false and it re-blits a raster still
  * containing the deleted node until something unrelated (a moving scene, an
  * FPS label) wakes it for its own reasons.
@@ -4150,6 +4206,19 @@ inline bool etcs_retire_entity(Entity* e)
     // admitted. This is what turns "the RID resolved" into "it is alive".
     etcs_supertype_fanin(e);
     return released;
+}
+
+inline Entity* etcs_child_elsewhere(Entity* of, MemoryArena*& home)
+{
+    ::std::vector<::std::pair<ETCS::Buffer, RID>> children;
+    of->getTypedChildren(children);
+    for (const auto& [tag, rid] : children)
+        if (Entity* child = of->getTypedChild(tag, rid); child && child->isModuleRoot())
+        {
+            home = &child->getOwningArena();
+            return child;
+        }
+    return nullptr;
 }
 
 inline void etcs_supertype_fanout(Entity* e)
@@ -4243,6 +4312,8 @@ public:
     void release()
     {
         if (!held_) return;
+        ETCS_TRACK(if (lifetime_hold_depth <= 0)
+                       ScopeTracker::wrong("LifetimeHold", "on RID:" + ::std::to_string(held_->getRID()), "closed on a thread that did not take it");)
         held_->releaseHold();
         held_ = nullptr;
         --lifetime_hold_depth;
@@ -4282,6 +4353,59 @@ inline LifetimeHold etcs_hold_by_key(const ETCS::Buffer& conjugate_key, RID rid)
     return LifetimeHold::adopt(h ? h->invoke_hold(rid) : nullptr);
 }
 
+} // namespace ETCS
+// Of the loader's node; of this image's own where no loader registered it.
+inline ETCS::CallScope*& ETCS::CallScope::OnThisThread()
+{
+    EventNode* const loader = etcs_loader_event_node();
+    return (loader ? loader : &EventNode::getInstance())->running_call();
+}
+inline ETCS::CallScope::CallScope(Entity* on, const char* label, const SignalContext* called_with)
+    : e(EventNode::on_ordering_thread ? nullptr : on), name(label), ctx(called_with),
+      running(OnThisThread()), outer(running)
+{
+    running = this;
+}
+inline ETCS::ScopeHold ETCS::HoldCall(const char* otherwise)
+{
+    CallScope* const c = CallScope::OnThisThread();
+    if (!c || !c->e || EventNode::on_ordering_thread) return {};
+    if (!c->held)
+    {
+        c->held.emplace();
+        c->held->hold          = ScopeHold(new ScopeRecord);
+        c->held->rid           = c->e->getRID();
+        c->held->conjugate_key = c->e->myConjugateKey();
+    }
+    c->held->otherwise.writeString(otherwise);
+    return c->held->hold;
+}
+inline bool ETCS::CallScope::settled()
+{
+    const ScopeRecord&        call = *held->hold.of;
+    ::std::optional<ScopeTag> scope;
+    if (call.holds.load(::std::memory_order_acquire) > 1)
+    {
+        // Opening the scope takes the ordering thread, so it can't be done under
+        // the hold on the entity's lifetime; the frame keeps it there meanwhile.
+        ::std::optional<Entity::EdgeFrame> here;
+        if (const LifetimeHold live = etcs_hold_by_key(held->conjugate_key, held->rid)) here.emplace(live.get());
+        if (here && *here) scope.emplace(e, name, *ctx);
+        else if (here)     return false;   // it is being deleted
+    }
+    const SignalContext& told = scope ? scope->ctx() : *ctx;
+    while (true)
+    {
+        const uint32_t seen = Crossings().load(::std::memory_order_acquire);
+        const bool     last = call.holds.load(::std::memory_order_acquire) == 1;
+        if (call.flag.load()) return false;
+        if (last) return true;
+        if (told.isInterrupted() || told.isTerminated()) return false;
+        WaitCrossing(seen);
+    }
+}
+namespace ETCS
+{
 inline Entity::EdgeFrame::EdgeFrame(Entity* on)
     : rid_(on->getRID()), key_(on->myConjugateKey())
 {
@@ -4297,6 +4421,7 @@ inline void Entity::EdgeFrame::leave()
     if (!on_) return;
     on_ = false;
     const LifetimeHold live = etcs_hold_by_key(key_, rid_);
+    ETCS_TRACK(if (!live) ScopeTracker::wrong("EdgeFrame", key_.toString() + " RID:" + ::std::to_string(rid_), "closed after its entity was gone");)
     if (!live) return;
     Entity* e = live.get();
     ::std::lock_guard<::std::mutex> gate(e->gate_mu_);
@@ -4695,5 +4820,29 @@ inline size_t search_in_family(const char* qualified, const Leaf& exemplar,
 }
 
 } // namespace ETCS
+inline void ETCS::Entity::callFromOutside(Entity* who, const Buffer& action, Buffer& argument, const SignalContext& ctx)
+{
+    static const Buffer keeps("Environmental"), secret("Private");
+    IWireEnvironmental* top = nullptr;
+    Entity*             root = nullptr;
+    for (Entity* n = who; n; n = n->getParent())
+    {
+        if (n->getInterfacePointer(secret)) { who->call(action, argument, ctx); return; }
+        if (void* p = n->getInterfacePointer(keeps)) { top = static_cast<IWireEnvironmental*>(p); root = n; }
+    }
+    if (who == root && ::std::string_view(action.buf, action.written) == who->getSourceTag().toString() + ".Delete") top = nullptr;
+    EventNode* const    loader = etcs_loader_event_node();
+    const ::std::string said(argument.buf, argument.written);
+    for (size_t at = 0; top && at < said.size(); )
+    {
+        const size_t end = ::std::min(said.find_first_not_of("0123456789", at), said.size());
+        const RID    rid = end > at ? ::std::strtoull(said.substr(at, end - at).c_str(), nullptr, 10) : 0;
+        Entity*      e   = rid && loader ? etcs_resolve_rid_anywhere(loader, rid) : nullptr;
+        if (e && e->getInterfacePointer(secret)) top = nullptr;
+        at = end + 1;
+    }
+    if (top) top->Called(who, action, argument, ctx);
+    else     who->call(action, argument, ctx);
+}
 
 #endif
