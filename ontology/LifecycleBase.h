@@ -20,12 +20,13 @@
 // exchange is the arbitration: whichever thread gets `false` back does the work
 // and the other returns immediately, with no lock and nothing to order.
 //
-// ESTABLISHED IS SEPARATE AND NOT ATOMIC. It is written once, by the type's own
-// Create, on the thread that constructed the object, before anything else can
-// reach it -- so there is no race to protect against, and making it atomic
-// would suggest one exists. Release is expected to check it: a type whose
-// Create failed halfway has nothing to let go of, and touching half-built state
-// is how a cleanup path becomes a second crash.
+// ESTABLISHED IS STATE, SO IT IS A FLAG: "established", raised by the type's own
+// Create, once it worked. That puts it on the state surface, in the state hash
+// and in front of every observer, and a Create that runs again moves nothing.
+// It stays up from then on. A type that comes up and goes down again has a flag
+// of its own for that. A Release may ask it: a type whose Create failed halfway
+// has nothing to let go of, and touching half-built state is how a cleanup path
+// becomes a second crash.
 ETCS_SUPERTYPE_BASE(Lifecycle)
 {
     ETCS_MAKE_INSTANCE(Lifecycle)
@@ -84,10 +85,14 @@ ETCS_SUPERTYPE_BASE(Lifecycle)
         return m_released.load(::std::memory_order_acquire);
     }
 
-    // Marked by the type's own Create, on success and nowhere else. Release
-    // reads it to know whether there is anything to undo.
-    void Establish()          { m_established = true; }
-    bool Established() const override { return m_established; }
+    // Raised by the type's own Create, on success and nowhere else. A flag, so
+    // it waits for the module's ordering thread: not from that thread, and not
+    // under a lifetime hold (Entity::addTag).
+    void Establish()                  { static_cast<Derived*>(this)->addTag(establishedKey()); }
+    bool Established() const override { return static_cast<const Derived*>(this)->hasTag(establishedKey()); }
+
+    // Made once: a Buffer is zeroed on construction.
+    static const ETCS::Buffer& establishedKey() { static const ETCS::Buffer k("established"); return k; }
 
     // A body that holds nothing outside its own memory has nothing to let go
     // of; a leaf that does writes its own ReleaseConcrete.
@@ -122,7 +127,6 @@ ETCS_SUPERTYPE_BASE(Lifecycle)
 private:
     ::std::atomic<bool> m_released{false};
     ::std::atomic<bool> m_deleted{false};
-    bool              m_established = false;
 };
 
 #endif

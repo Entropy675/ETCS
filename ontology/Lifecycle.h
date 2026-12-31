@@ -54,9 +54,9 @@
 // STATE: whether the thing ever came up. A release running against a Create
 // that failed halfway is a real hazard -- half-null device handles, a buffer
 // never allocated -- and it is a question with one answer for every type. So
-// the family carries Established() and a Establish() to set it, and the type's
-// own Create calls that on success. One bit, no signature, and it is the bit
-// Release actually needs.
+// the family carries Established() and an Establish() to raise it, and the
+// type's own Create calls that on success. One flag, no signature: state like
+// every other flag, so no type raises one of its own to say the same.
 // ---------------------------------------------------------------------------
 //
 // IT IS A UNIQUENESS TRAIT, mechanically, exactly as Orderable is

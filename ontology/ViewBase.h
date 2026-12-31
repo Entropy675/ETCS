@@ -56,6 +56,13 @@ public:
     void SetLens(const ViewLens& lens) { m_lens = lens; changed(); }
     void SetDeviceProjection(bool on) { m_device = on; changed(); }
 
+    // As a Record holds them (Record.h); the pose is in the rows.
+    void ViewValues(ETCS::Values& v)
+    {
+        v("subject", m_subject)("fov_y", m_lens.fov_y.raw)("near", m_lens.near_plane.raw)("far", m_lens.far_plane.raw)
+         ("lens_w", m_lens.width)("lens_h", m_lens.height)("device", m_device);
+    }
+
 private:
     // Subject, pose, lens and projection are this view's values (Causal.h:
     // values, not state), so a change marks this view's own edges and climbs

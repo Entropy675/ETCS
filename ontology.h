@@ -52,6 +52,11 @@
 // body: see ontology/Causal.h.
 #include "ontology/EnvironmentalBase.h"
 
+// The values of a tree, copied out and put back: what a replay can start from
+// instead of the beginning. Requires Observable. See ontology/Record.h.
+#include "ontology/RecordBase.h"
+#include "ontology/RecordStream.h"
+
 // Edges: out of the runtime (Remote), material kept and wiped (Private), and
 // the relations between entities (Relational, Symmetric, Foreign). Relational
 // is the root of three lines: Symmetric, Kinship, and Observable above.

@@ -33,8 +33,12 @@
  * is no boundary, so nothing is adjacent; a closed Gate refuses the crossing
  * before anything leaves.
  *
+ * An Agent has a third way, and no other Causal thing has it: it is adjacent
+ * to itself, one tick of its own clock apart (ontology/Agent.h).
+ *
  * THE ARROW IS AT THE GATE. Rows alone move both ways (Impulse). Passing a
- * gate is what makes history: the tick, the frames, the witness. A
+ * gate is what makes history: the tick, the frames, the witness. Between an
+ * Agent and itself there is no gate, and the tick is the boundary. A
  * Private thing is a gate that stays closed, with Reveal its one opening.
  *
  * Nothing crosses between entities that are not adjacent: Cross refuses it.
@@ -51,9 +55,17 @@
  * witness of the pair. An account is a HEAD, how many crossings, and a CHAIN
  * over their lines in order, and it only grows. A frame is a projection; the
  * witness is what the environment saw. They may
- * differ, and the difference is a question. Nothing crosses from an entity to
- * itself, so a Causal thing has no frame of itself; the one that does is an
- * Agent (ontology/Agent.h).
+ * differ, and the difference is a question. Only an Agent crosses with itself,
+ * so only an Agent has a frame of itself (ontology/Agent.h).
+ *
+ * AN ACCOUNT IS PAID FOR BY WHOEVER KEEPS IT, in motion, for the bits a line
+ * writes over (OrderVector::Keep). The emitter pays for its tick and its frame
+ * before anything leaves, the receiver for its own once the crossing has
+ * landed, the environment for its witness, an Agent's thoughts among them. None
+ * of the energy is lost: each has a little less motion and as much more heat.
+ * If one of the three has not the motion, the crossing is refused before
+ * anything leaves, so the three never disagree for want of it, and in an
+ * environment at rest no two members cross.
  *
  * THE LINE IS NOT KEPT. It passes the skins, which judge it, and the chains,
  * which fold it, and this family does nothing else with it: a run's lines are
@@ -100,11 +112,16 @@ public:
     // make the crossing, so it cannot carry more than left), `to` absorbs
     // exactly what left, this clock ticks once, and `line` is folded into both
     // frames and the shared environment's witness. False when `to` is not
-    // adjacent, when a gate between them is closed, or when nothing left. An empty line records the crossing with
-    // no words.
+    // adjacent, when a gate between them is closed, when one of the three has
+    // not the motion its account costs, or when nothing left. An empty line
+    // records the crossing with no words. `to` being this entity is refused by
+    // every Causal thing but an Agent, for which it is a thought: the line
+    // crosses, and its length sets the price and not the joules
+    // (ontology/Agent.h).
     virtual bool Cross(Causal_* to, Fixed heat, Fixed ordered, const ETCS::Buffer& line) = 0;
 
-    // This entity's own clock: crossings emitted.
+    // This entity's own clock: crossings emitted, an Agent's with itself
+    // among them.
     virtual uint64_t CausalTicks() const = 0;
 
     // This body's VALUES as one number: its rows, its clock and the digest of
@@ -125,12 +142,12 @@ public:
     virtual Causal_* Environment() = 0;
 
     // Is `other` adjacent to this one now (standing or discovered, with a
-    // Gate on every skin between them)?
+    // Gate on every skin between them)? Itself: only for an Agent.
     virtual bool AdjacentTo(Causal_* other) = 0;
 
     // ── the accounts ────────────────────────────────────────────────────
-    // Frame of `peer` (one's own RID: one's notes): how many lines have
-    // passed into it.
+    // Frame of `peer` (one's own RID: an Agent's thoughts): how many lines
+    // have passed into it.
     virtual uint64_t FrameHead(uint64_t peer) = 0;
     // The chain over every line of the frame of `peer`, in order: two copies
     // with the same FrameHead and FrameChain hold the same history; a copy that
@@ -144,7 +161,8 @@ public:
 
     // ── the protocol (see above) ────────────────────────────────────────
     virtual ::std::recursive_mutex& TreeMutex() = 0;
-    // The halves of a crossing, for a caller holding the tree's lock.
+    // The halves of a crossing, for a caller holding the tree's lock. A line
+    // is paid for as it is added; without the motion for it, none is.
     virtual void AbsorbUnder(const OrderVector& crossing) = 0;
     virtual void FrameUnder(uint64_t peer, const ETCS::Buffer& line) = 0;
     virtual void WitnessUnder(uint64_t a, uint64_t b, const ETCS::Buffer& line) = 0;

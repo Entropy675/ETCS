@@ -582,20 +582,21 @@ private:
         return h;
     }
 
-    // Everyone under `e`, in RID order: an Observable member answers from its
-    // own cache; any other is walked now.
+    // Everyone under `e`, by their local RIDs and in that order: an Observable
+    // member answers from its own cache; any other is walked now.
     static uint64_t membersState(ETCS::Entity* e)
     {
         ::std::vector<::std::pair<ETCS::Buffer, ETCS::RID>> typed;
         e->getTypedChildren(typed);
-        ::std::sort(typed.begin(), typed.end(),
-                    [](const auto& a, const auto& b) { return a.second < b.second; });
-        uint64_t h = 0x4d454d42ull;      // "MEMB"
+        ::std::vector<::std::pair<ETCS::RID, ETCS::Entity*>> members;
         for (const auto& [tag, rid] : typed)
+            if (ETCS::Entity* c = e->getTypedChild(tag, rid)) members.emplace_back(c->getLocalRID(), c);
+        ::std::sort(members.begin(), members.end(),
+                    [](const auto& a, const auto& b) { return a.first < b.first; });
+        uint64_t h = 0x4d454d42ull;      // "MEMB"
+        for (const auto& [local, c] : members)
         {
-            ETCS::Entity* c = e->getTypedChild(tag, rid);
-            if (!c) continue;
-            h = stateMix(h, static_cast<uint64_t>(rid));
+            h = stateMix(h, static_cast<uint64_t>(local));
             if (void* p = c->getInterfacePointer(observableKey()))
                 h = stateMix(h, static_cast<Observable_*>(p)->getHash());
             else

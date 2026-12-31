@@ -2,6 +2,7 @@
 #define BASE_CAUSAL_H__
 #include "Causal.h"
 #include "Gate.h"
+#include "Record.h"
 
 #include <algorithm>
 #include <atomic>
@@ -17,7 +18,8 @@
  * Rows on their own move both ways (Impulse, PoseUnder). What makes a crossing
  * history -- the tick, the frames, the witness -- is passing a Gate: every
  * party's skin (a Gate claimed on the same type) that encloses one side and
- * not the other must be open, or nothing leaves.
+ * not the other must be open, or nothing leaves. An Agent's crossing with
+ * itself is the one with no skin in its way (AgentBase.h).
  *
  * The family's whole state is here: the rows, the clock, and the accounts. A
  * concrete type adds physics by calling Impulse and Cross; it never writes the
@@ -45,6 +47,7 @@ ETCS_SUPERTYPE_BASE(Causal)
     bool Cross(Causal_* to, Fixed heat, Fixed ordered, const ETCS::Buffer& line) override
     {
         if (!to || to == static_cast<Causal_*>(this)) return false;
+        Causal_* env = nullptr;
         {
             ::std::lock_guard<::std::recursive_mutex> lk(TreeMutex());
             // Adjacency is read under the tree's lock: a member can leave its
@@ -55,27 +58,37 @@ ETCS_SUPERTYPE_BASE(Causal)
             // before anything leaves, so a closed one refuses a whole crossing.
             if (!skinsBetween(to, /*open*/ true, &line)) return false;
 
-            // The rows make the crossing: each part is capped at what this
-            // entity holds, so what lands is exactly what left.
-            const OrderVector h = m_rows.EmitEvent(heat, Fixed::One());
-            const OrderVector k = m_rows.CrossOut(ordered, Fixed::One());
-            if (!h.energy.IsPositive() && !k.energy.IsPositive()) return false;
-
-            to->AbsorbUnder(h);
-            to->AbsorbUnder(k);
-            ++m_ticks;
-
-            const uint64_t me = self()->getRID(), them = to->getRID();
-            FrameUnder(them, line);
-            to->FrameUnder(me, line);
             // Siblings have a shared environment, and it witnesses the pair.
             // Across a standing edge the container is itself a party; its
             // frame of the member is the account.
-            Causal_* env = Environment();
-            if (env && env == to->Environment()) env->WitnessUnder(me, them, line);
+            env = Environment();
+            if (env && env != to->Environment()) env = nullptr;
+
+            // Worked out on copies first: each account is paid for by whoever
+            // keeps it, and one that cannot be paid for refuses the crossing
+            // whole. The rows make the crossing: each part is capped at what
+            // this entity holds once its own line is paid for, so what lands
+            // is exactly what left. The receiver can pay with what lands.
+            const uint64_t me = self()->getRID(), them = to->getRID();
+            OrderVector from = m_rows, into = to->Order4();
+            if (!from.Keep(emitBits(FrameHead(them)))) return false;
+            const OrderVector h = from.EmitEvent(heat, Fixed::One());
+            const OrderVector k = from.CrossOut(ordered, Fixed::One());
+            if (!h.energy.IsPositive() && !k.energy.IsPositive()) return false;
+            into.Absorb(h);
+            into.Absorb(k);
+            if (!into.Keep(frameBits(to->FrameHead(me)))) return false;
+            if (!canWitness(env, me, them)) return false;
+
+            m_rows = from;
+            ++m_ticks;
+            writeFrame(them, line);
+            to->AbsorbUnder(h);
+            to->AbsorbUnder(k);
+            to->FrameUnder(me, line);
+            if (env) env->WitnessUnder(me, them, line);
         }
-        changed();
-        valueChanged(to);
+        markCrossing(to, env);
         return true;
     }
 
@@ -159,13 +172,12 @@ ETCS_SUPERTYPE_BASE(Causal)
 
     void FrameUnder(uint64_t peer, const ETCS::Buffer& line) override
     {
-        const uint64_t d = lineDigest(line);
-        m_frames[peer].add(d);
-        fold(peer, d);
+        if (m_rows.Keep(frameBits(FrameHead(peer)))) writeFrame(peer, line);
     }
 
     void WitnessUnder(uint64_t a, uint64_t b, const ETCS::Buffer& line) override
     {
+        if (!m_rows.Keep(witnessBits(WitnessHead(a, b)))) return;
         const auto k = pairKey(a, b);
         const uint64_t d = lineDigest(line);
         m_witness[k].add(d);
@@ -219,10 +231,65 @@ ETCS_SUPERTYPE_BASE(Causal)
         return true;
     }
 
+    // The rows, the clock and the accounts, as a Record holds them (Record.h).
+    void CausalValues(ETCS::Values& v)
+    {
+        ::std::lock_guard<::std::recursive_mutex> lk(TreeMutex());
+        static_assert(sizeof(OrderVector) % sizeof(int64_t) == 0 && ::std::has_unique_object_representations_v<OrderVector>,
+                      "every byte of the rows is a row's");
+        int64_t rows[sizeof(OrderVector) / sizeof(int64_t)];
+        ::std::memcpy(rows, &m_rows, sizeof rows);
+        ::std::vector<uint64_t> frames, witness;
+        for (const auto& [peer, a] : m_frames)
+            frames.insert(frames.end(), { peer, a.head, a.chain });
+        for (const auto& [pair, a] : m_witness)
+            witness.insert(witness.end(), { pair.first, pair.second, a.head, a.chain });
+        uint64_t ticks = CausalTicks();
+        v("rows", rows)("ticks", ticks)("story", m_story)("frames", frames)("witness", witness);
+        if (!v.taking()) return;
+        ::std::memcpy(static_cast<void*>(&m_rows), rows, sizeof rows);
+        m_ticks = ticks;
+        m_frames.clear();
+        for (size_t i = 0; i + 2 < frames.size(); i += 3)
+            m_frames[frames[i]] = Account{ frames[i + 1], frames[i + 2] };
+        m_witness.clear();
+        for (size_t i = 0; i + 3 < witness.size(); i += 4)
+            m_witness[{ witness[i], witness[i + 1] }] = Account{ witness[i + 2], witness[i + 3] };
+    }
+
 protected:
     // A write to this body's value surface that is not a crossing (a pose, a
-    // lens, a line about itself): marks its own watchers, climbs nowhere.
-    void markValue() { valueChanged(static_cast<Causal_*>(this)); }
+    // lens): marks its own watchers, climbs nowhere.
+    void markValue() { changed(); }
+
+    // The account of a crossing with itself: the line's bits, the tick's and
+    // the frame's paid for in motion (OrderVector::Keep), one tick, one line in
+    // the one frame both sides share, and the witness of the environment, left
+    // in `env` for markCrossing. False when either has not the motion, and then none of
+    // it happened. Only AgentBase calls this, holding the tree's lock; Cross
+    // above refuses the same body on both sides.
+    bool CrossSelfUnder(const ETCS::Buffer& line, Causal_*& env)
+    {
+        const uint64_t me = self()->getRID();
+        env = Environment();
+        if (!canWitness(env, me, me)) return false;
+        if (!m_rows.Keep(uint64_t(line.written) * 8 + emitBits(FrameHead(me)))) return false;
+        ++m_ticks;
+        writeFrame(me, line);
+        if (env) env->WitnessUnder(me, me, line);
+        return true;
+    }
+
+    // Whoever watches a body that a crossing changed is told, with the emitter
+    // named, since it is the cause on the others as on itself. `to` is null for
+    // a crossing with itself, `env` where there was no witness.
+    void markCrossing(Causal_* to, Causal_* env)
+    {
+        const uint64_t cause = self()->getRID();
+        valueChanged(self(), cause);
+        valueChanged(to, cause);
+        valueChanged(env, cause);
+    }
 
     // For a concrete type placing itself before any crossing: the one write to
     // the rows that is not a crossing or an impulse. Its RID goes in row 0.
@@ -257,17 +324,49 @@ private:
      *
      * A container that wants its members' values holds its own Observe edge
      * on them.
+     *
+     * THE MARK NAMES ITS CAUSE, the RID whose crossing it was, so it is news to
+     * every edge but that one's, and to the body's own edge on itself when
+     * somebody else moved its rows. A body with no edges of its own (it does
+     * not claim Observable) hands the mark to the nearest one above that has
+     * them, for the same one hop: a claim forgotten blurs the news and does
+     * not lose it (Observable.h).
      */
-    static void valueChanged(Causal_* c)
+    static void valueChanged(ETCS::Entity* body, uint64_t cause)
     {
-        if (!c) return;
-        if (void* p = c->getInterfacePointer(ETCS::Buffer("Observable")))
-            static_cast<ETCS::IWireObservable*>(p)->MarkObservedLocal(c->getRID());
+        for (ETCS::Entity* n = body; n; n = n->getParent())
+            if (void* p = n->getInterfacePointer(ETCS::Buffer("Observable")))
+            { static_cast<ETCS::IWireObservable*>(p)->MarkObservedLocal(cause); return; }
     }
-    void changed() { valueChanged(static_cast<Causal_*>(this)); }
+    void changed() { valueChanged(self(), self()->getRID()); }
 
     static ::std::pair<uint64_t, uint64_t> pairKey(uint64_t a, uint64_t b)
     { return a < b ? ::std::make_pair(a, b) : ::std::make_pair(b, a); }
+
+    // What one line writes over for whoever keeps the account, in bits: its
+    // head, its chain and the digest of every line. The first line also says
+    // whose account it is. The emitter writes over its clock beside that.
+    static constexpr uint64_t WORD = 64;
+    static constexpr uint64_t frameBits(uint64_t head)   { return (head ? 3 : 4) * WORD; }
+    static constexpr uint64_t witnessBits(uint64_t head) { return (head ? 3 : 5) * WORD; }
+    static constexpr uint64_t emitBits(uint64_t head)    { return WORD + frameBits(head); }
+
+    // Whether `env` has the motion for one more line of its witness of a and b.
+    // With no environment there is nobody to ask.
+    static bool canWitness(Causal_* env, uint64_t a, uint64_t b)
+    {
+        if (!env) return true;
+        OrderVector around = env->Order4();
+        return around.Keep(witnessBits(env->WitnessHead(a, b)));
+    }
+
+    // One line into the frame of `peer`, already paid for.
+    void writeFrame(uint64_t peer, const ETCS::Buffer& line)
+    {
+        const uint64_t d = lineDigest(line);
+        m_frames[peer].add(d);
+        fold(peer, d);
+    }
 
     static uint64_t lineDigest(const ETCS::Buffer& line)
     {

@@ -331,7 +331,8 @@ promise without a check is a comment, and comments drift.
    *Check:* `OrderVectorTesterLoader` sums E across both sides before and
    after every Emit, CrossOut, CommitShare and Absorb in a fuzzed sequence.
 2. **The arrow.** Σ|K| never rises except by work done from outside
-   (`Impulse`). Dissipate and CrossOut lower it, Emit and Advance hold it.
+   (`Impulse`). Dissipate, CrossOut and Keep lower it, Emit and Advance hold
+   it.
    *Check:* the same fuzz, |K| before and after every operation but Impulse.
 3. **The rows hold.** E ≥ 0, reach ≥ 0, |O| ≤ 1, row 3 a unit quaternion,
    within the slack of the arithmetic.
@@ -343,13 +344,16 @@ promise without a check is a comment, and comments drift.
    head of its frame of the receiver, and the receiver's clock does not move.
 5. **Crossings only between adjacent entities.** Nothing crosses to an entity
    it is not adjacent to; reach is gained by adjacency, never by address.
+   Nothing is adjacent to itself but an `Agent` (9).
    *Check:* a crossing to a non-adjacent entity is refused, and the tester
    asserts the refusal.
 6. **The arrow is at the gate.** A boundary is a `Gate` claimed on the type
    it encloses. A crossing passes every skin that encloses one side and not
    the other; with no Gate there is no boundary and nothing is adjacent, and
    a closed Gate refuses before anything leaves. Rows alone are reversible;
-   only a passed gate ticks a clock or adds to an account.
+   only a passed gate ticks a clock or adds to an account. The one crossing
+   with no gate in it is an `Agent`'s with itself, where the tick is the
+   boundary (9).
    *Check:* with a skin closed, a crossing returns false and both sides' rows,
    ticks, frame heads and chains are unchanged; reopened, the same crossing
    lands.
@@ -357,7 +361,11 @@ promise without a check is a comment, and comments drift.
    head, how many crossings, and a chain over their lines in order. A run's
    lines are what its start script says again when it is replayed, so the
    same crossings give the same heads and chains, and a replay is checked by
-   them.
+   them. Whoever keeps an account pays for each line in motion, one raw unit a
+   bit (Landauer's limit, at the least a row can say): 192 for the head, the
+   chain and the digest it writes over, 64 for each RID the first line names,
+   and 64 for the emitter's clock. A crossing that one of its accounts cannot
+   be paid for is refused whole.
    *Check:* the trait tester gives the same two crossings to two pairs of one
    type and finds the same heads and chains on both sides, and gives a third
    pair the same lines in the other order and finds another chain.
@@ -367,26 +375,138 @@ promise without a check is a comment, and comments drift.
    members has three accounts, the emitter's frame, the receiver's frame and
    their environment's witness of the pair, and a replay is checked against
    what was witnessed. What a body does that crosses no witnessed edge is
-   outside the account by design.
+   outside the account by design. The witness is the environment's own value,
+   so whoever watches the environment is told of it, as whoever watches either
+   side is told of the crossing, by the RID that caused it.
    *Check:* after the first crossing between two members of one container,
    both frames and the container's witness hold the same head and chain; a
    crossing the container is itself a party to adds nothing to its witness.
+   In a container at rest no two members cross, and nothing moves; with motion
+   it pays for its witness, and E is the same for all three together. A
+   watcher of each of the three hears of the crossing, and the emitter's own
+   edges on the others do not, since it is the cause.
+9. **An Agent crosses with itself, one tick apart.** The two sides are the
+   agent now and the agent one tick back, so they are never one moment and
+   neither waits for the other. The words cross, and the agent pays for their
+   bits as it pays for the tick and the line in its frame (7), so motion turns
+   to its own heat, and with less motion than that the thought is refused. It
+   takes one tick and adds one line to the agent's frame of itself. The heat can be read
+   from outside, so the environment witnesses the thought, as the pair of the
+   agent with itself. A thought about another is one of these, and
+   does not touch the other. The frame's chain holds the chain before it, so
+   each level of a thought about a thought is further back, and the depth ends
+   at the first. Every other Causal thing refuses itself.
+   *Check:* the trait tester has an Agent think, cross with itself and model
+   another, and finds one tick and one line for each, E as it was and |K|
+   lower, by more for a longer thought, and the other as it was; in an
+   environment, the witness holds the same head and chain as the self frame and
+   whoever watches the agent or the environment is told, and in one at rest the
+   thought is refused; an agent with one raw unit less than the price is
+   refused and with that unit it thinks, once; the same thoughts give two agents the same
+   head, chain and rows, another order another chain; a plain Causal body
+   refuses itself and nothing moves.
 
 ---
 
 ## 8. Replay across type changes (`Environmental`)
 
-The value surface (positions, rows) is not in the hash: the hash (`getHash`)
-is over state, and the state is what a thing is. `Environmental` holds the
-values, keyed by (RID, value name), so a replay can restore them.
+The value surface (positions, rows) is not in the state hash: `getHash` is
+over state, and the state is what a thing is. A `Record` (§9) holds the values,
+keyed by (local RID, value name), so a replay can start from them.
 
 - A type whose tag hash moved between the capture and the replay runs its
   `MigrateTo` chain: `old=new` lines that re-key **value names only**. The
-  re-key is written to the Record as history, and the new hash is recorded.
+  re-key is logged when it happens; the Record that is kept stays as it was.
 - **Renaming a type is a destructive operation.** RIDs and tag-types both
   derive from the name, so a renamed type is a new type; `MigrateTo` does not
   carry it, and nothing pretends to.
 - A start script whose hash differs from the capture's is reported before
   anything is restored: replaying onto a different start is intercepting the
   replay.
+- **What enters is kept by who takes it.** Input from outside the runtime is
+  said by no script. It has one way in (`Enter`), which hands it to the type
+  and keeps it whole as one step; a type never takes an input that was not
+  kept, and a shut skin takes none.
+- **Part of an input can lie beside it.** A type can keep an input with that
+  part's hash in its place and the part loose (`KeepConcrete`), so that a later
+  input can let go of it (`LetGo`). The chain is over what is kept and is the
+  same either way. The type also takes the input without the part, and its data
+  hash does not depend on the part being there.
+- **Large bytes lie beside an input by name.** `Enter` takes them with it
+  (`Content`), and what is kept says their hash and the type that stores them,
+  never a path. A replay finds them wherever that type has them open now. A
+  Record names its large values the same way. Bytes that no open store has end
+  the resume, by their name.
+- **Equal bytes are one body.** The tree's order holds a body once for all that
+  name its hash, and lets go of it with the last. Equal means the same SHA-256,
+  not the same chain, state or data hash.
+- **A call from outside is an input.** A guest's, or a typed line's, into a tree
+  that keeps what enters is made in its place among the inputs and kept with its
+  action, unless it entered something: then that is the input. A replay makes it
+  again. The Delete of the tree itself is none, and what a script calls is none.
+- **Nothing addressed to a `Private` is kept,** by an input or by a call: not to
+  one, not below one, and not with one named in the argument.
+- **The tree replays, not the entity.** The topmost `Environmental` gives each
+  input its place and holds it, so a tree has one order, and an input outlives
+  the member that took it. A replay makes the tree again from its start script
+  and hands each input to the member that took it, in that order.
+- **The tree is the frame a replay is in.** A RID counts a type's instances from
+  the start of the runtime, whoever made them. The topmost `Environmental` counts
+  from its own zero: itself, then each entity as it comes under it. That count,
+  said the way a RID is, is the entity's local RID. What is kept, the chain and
+  both hashes say a member by it, so what the outside of the tree makes changes
+  none of them. A count is never given twice.
+- **A resume stops at the first thing that is not what was kept:** an input, by
+  the chain kept with it and before it is handed over; a Record's values, before
+  one is put back; the state or the data hash at a Record. What was kept stays as
+  it is, and what enters from then on is a run of its own.
+- **An input that a store has not written yet holds the call that took it in.**
+  A crash can still take such an input back, so the work function answers once
+  the store has it, or says that it has not. A store stands on its tree from
+  before anything can enter. A tree that nobody stores holds no call.
+- `Private` and `Environmental` are never both claimed: one says its material
+  reaches no record, the other is the record. It does not compile.
+  *Check:* the trait tester reads each input back whole and in order, finds
+  the same head and chain at a second entity given the same inputs and at one
+  given them without what lay beside, a different chain when the order
+  differs, a shut skin refusing, a parent and child's inputs in one order
+  across the two, and a child at the same local RID in two trees. The Shell
+  tester keeps a call from outside and the bytes beside an input, finds one body
+  for equal ones, and finds nothing kept of a call that names a `Private`.
 
+---
+
+## 9. A tree's values, kept and put back (`Record`)
+
+A `Record` is what an entity and everything under it holds, said as values. It
+is on top of `Observable`: the same tree, walked in the same order, over the
+data surface instead of the state surface.
+
+1. **Two surfaces, two hashes.** `getHash` is over state: types, tags, flags,
+   which children there are. `DataHash` is over the values behind them. That a
+   thing has a time is state; the time is data.
+2. **One list says the values.** A type names each value once
+   (`ValuesConcrete`), and the one list is copied out, hashed, checked and
+   written back. It holds what an input can change, and nothing the start
+   script says again or that is made from the rest.
+3. **Every child is in.** The walk reaches each child; a type never states its
+   children's values. `Private` is left out and named nowhere. An `Ephemeral`
+   that has not moved has nothing to state. Any other child that is not a
+   `Record` is a gap, and so is an entity a member changes that is not in the
+   tree (`Values::reaches`).
+4. **Only a whole one stands in for inputs.** With a gap, its hashes check a
+   replay for what they cover, and its values are not used.
+5. **A restore is all or nothing, and values only.** It fits when the state
+   hash the start script gives is the one it was taken over. Every value is
+   looked for before the first is written.
+6. **A Record can be dropped.** The start script and the inputs give the same
+   tree without it, only later. A replay that passes the place it was taken at
+   compares both hashes there.
+7. **`Record` requires `Observable` and does not refine it.** `View` refines it
+   already, and a second `ObservableBase` in one type does not compile (§2).
+   `Private` and `Record` are never both claimed: it does not compile.
+
+   *Check:* the trait tester takes a snapshot of each claimant, puts it back
+   and to a second one of its kind, refuses one with a value missing or over
+   another state with nothing changed, finds each child in it or named as a
+   gap, and puts back the account of what entered and the rows.

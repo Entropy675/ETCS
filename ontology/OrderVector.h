@@ -45,8 +45,8 @@
 // representation.
 //
 // THE ARROW OF TIME IS STRUCTURAL: |K| never rises except through work done
-// from outside -- Impulse. Dissipate and CrossOut lower it, Emit and Advance
-// hold it. Ordered
+// from outside -- Impulse. Dissipate, CrossOut and Keep lower it, Emit and
+// Advance hold it. Ordered
 // energy decays into unordered and never the other way, which is the second
 // law as a property of the operation set. (Emit raises |O| while holding |K|,
 // and that is not a counterexample: heat leaving shrinks the total, so the
@@ -276,6 +276,30 @@ struct OrderVector
         e.ox = dx; e.oy = dy; e.oz = dz;
         e.uncertainty = derive_uncertainty(e);
         return e;
+    }
+
+    /*
+     * INFORMATION KEPT IS PAID FOR IN MOTION: `bits` of it turn that much of
+     * |K| into heat, here, with E held to the bit. False when there is less
+     * motion than the price, and then nothing moves.
+     *
+     * Landauer's limit is the rule: a bit has a least price in heat, k T ln2.
+     * These rows hold no temperature, and at a room's the price is 3e-21 J
+     * where the least a row can say is 2^-32 J, so a bit costs that: one raw
+     * unit. And Landauer prices the ERASING of a bit. What is written over
+     * pays each time it is; what is never erased pays when it is stored, the
+     * only time there is.
+     *
+     * The price leaves the motion exactly. |K| as it reads afterwards is off
+     * from it by rounding, because O is a share of E and its last bit is worth
+     * E * 2^-32: a few raw units for each joule the body holds.
+     */
+    bool Keep(uint64_t bits)
+    {
+        const Fixed price = Fixed::FromRaw(static_cast<int64_t>(bits));
+        if (Fixed::Min(KineticEnergy(), energy) < price) return false;
+        Absorb(CrossOut(price, Fixed::One()).energy);
+        return true;
     }
 
     // Heat in, motion untouched: an environment absorbing its contents'

@@ -40,6 +40,8 @@ public:
     }
     bool Hidden() const override { return m_hidden; }
 
+    void DrawableValues(ETCS::Values& v) { v("hidden", m_hidden); }   // Record.h
+
 private:
     bool m_hidden = false;
 };
