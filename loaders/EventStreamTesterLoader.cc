@@ -113,7 +113,7 @@ enum class TestEventKind : int { Inline = 0, Async = 1, Drop = 2 };
 //   1. SIZE. enqueue() memcpys the whole InEvent through one LBuffer slot
 //      (MAX_LMAX_BUFFER_SIZE). A TagMask is TAG_WORDS * 8 bytes -- 32 at
 //      ETCS_MAX_MODULE_TAGS 256 -- which does not fit, and would silently
-//      overrun exactly the way ChessInEventPtr's own comment describes. Real
+//      overrun exactly the way ForumInEventPtr's own comment describes. Real
 //      streams keep the event small and resolve the mask elsewhere; so does
 //      this one.
 //   2. SHAPE. The mask now comes from mask_for(state, event), which runs
@@ -802,7 +802,7 @@ struct DefClock    : virtual public ETCS::Entity { WIRE_TYPE_IDENTITY(DefClock);
 struct DefStranger : virtual public ETCS::Entity { WIRE_TYPE_IDENTITY(DefStranger); };
 
 // The whole of what a provider's event says about ordering: which entity it
-// lands on. Same shape as ChessInEvent's and ForumInEvent's `target`.
+// lands on. Same shape as ForumInEvent's `target`.
 struct TargetEvent
 {
     ETCS::Entity* target = nullptr;
@@ -871,7 +871,7 @@ struct TargetStream : DefaultMaskStream<TargetStream>
 {
     ETCS::Entity* target_of(const TargetEvent& evt) { return evt.target; }
 };
-// Says nothing, as ChessStream and ForumStream do today.
+// Says nothing, as ForumStream does today.
 struct SilentStream : DefaultMaskStream<SilentStream> {};
 
 struct BesideResult

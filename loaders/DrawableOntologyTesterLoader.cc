@@ -499,6 +499,13 @@ int main()
         (void)r->TakeObserved(e);
         check(!r->TakeObserved(e), "the observer of a live node settles");
 
+        check(!r->Established(), "no Create has said it came up");
+        r->Establish();
+        check(r->Established() && r->hasTag(ETCS::Buffer("established")), "Establish raises the flag that Established reads");
+        check(r->TakeObserved(e), "...and wakes whatever observes the node");
+        r->Establish();
+        check(!r->TakeObserved(e), "said again, it moves nothing");
+
         check(r->Release(), "the first Release does the work");
         check(r->released_ran, "...and reached the leaf's own body");
         check(r->TakeObserved(e),

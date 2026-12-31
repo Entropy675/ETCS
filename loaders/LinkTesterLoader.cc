@@ -391,8 +391,9 @@ int guest(const Places& p, Host ask)
         }
         check(verbs > 5 && answered.empty(), "none of its " + std::to_string(verbs) + " verbs answers" + answered);
         rt.call(here, "ExecuteRaw", "DROP TABLE IF EXISTS t;");
-        for (const char* produce : { "LocalDatabase.QueryProduce", "LocalDatabase.RowProduce" })
-            here->call(shut, produce, "LocalDatabase.RowConsume", "SELECT * FROM t", ctx);
+        here->call(shut, "LocalDatabase.QueryProduce", "LocalDatabase.RowConsume", "SELECT * FROM t", ctx);
+        ETCS::Entity* rows = rt.spawn("DatabaseProvider", "BlobRecord");
+        rows->call(shut, "LocalDatabase.RowProduce", "BlobRecord.Fill", "SELECT * FROM t", ctx);
         shut->call(here, "LocalDatabase.QueryProduce", "LocalDatabase.RowConsume", "SELECT * FROM d", ctx);
         same(query(here, "SELECT count(*) FROM sqlite_master WHERE name = 't'"), "0", "nothing streams from it");
         same(ask("Q SELECT count(*) FROM sqlite_master WHERE name = 'd'"), "0", "nor into it");
@@ -603,9 +604,17 @@ int guest(const Places& p, Host ask)
         same(rt.call(a, "Hall", at(pa) + " " + at(la)), p.hub(), "a Session finds the hall on the first site that answers");
         check(!rt.call(b, "Hall", at(pb) + " " + at(lb)).empty() && !rt.call(b, "Name").empty(), "another, with a name made up for it");
         rt.call(game, "Publish", "game " + at(here) + " Query");
+        check(!rt.yes(a, "Listed", "1"), "a Session that hosts nothing is on no list");
         const std::string where = rt.call(a, "Host", at(game) + " " + at(la) + " chess");
         check(where.compare(0, p.hub().size() + 1, p.hub() + "/") == 0, "it hosts a room and lists it");
         same(rt.call(lb, "Find", "chess"), "1 ann " + where + " 0 0", "the other finds it there");
+        // Whether anyone may find it (`open`).
+        same(rt.call(lb, "Find", "chess open"), "0", "it is not among the open until its host says so");
+        check(rt.yes(a, "Listed", "1"), "a host says it is public");
+        same(rt.call(lb, "Find", "chess open"), "1 ann " + where + " 0 0", "it is found among the open");
+        check(rt.yes(a, "Listed", "0"), "then that it is not");
+        same(rt.call(lb, "Find", "chess open"), "0", "it is off that list");
+        same(rt.call(lb, "Find", "chess"), "1 ann " + where + " 0 0", "and still listed by its game");
         check(comes([&] { return rt.yes(b, "Join", "ann " + at(lb) + " " + at(join)); }), "and joins it by name");
         auto [g, ok] = surface("game " + at(join));
         check(ok && query(g, "SELECT count(*) FROM u") == "2", "and reaches what it publishes");
@@ -689,6 +698,32 @@ int guest(const Places& p, Host ask)
         raised.store(1, std::memory_order_release);
         same(lines_run(true), "one", "and stop at the next one with it");
         same(lines_run(false), "one,two", "where a script under another's root runs its teardown");
+    }
+
+    // 13c. A stream line with an end that its type does not publish: the script
+    // does not start, and the line says which one.
+    {
+        ETCS::SignalFlag    raised{ 0 };
+        ETCS::SignalContext sig;
+        sig.interrupt = &raised;
+        sig.setParent(&ETCS::RootSignalContext());
+        rt.call(here, "ExecuteRaw", "DROP TABLE IF EXISTS lines;");
+        rt.call(here, "ExecuteRaw", "CREATE TABLE lines(val TEXT);");
+        for (const char* pair : { "here.Rows() -> here.RowConsume()", "here.QueryProduce(SELECT * FROM u) -> here.Rows()" })
+        {
+            ETCS::ExecutionContext lines(&root, &sig);
+            lines.is_root       = false;
+            lines.names["here"] = ETCS::NameBinding{ here->getRID(), "DatabaseProvider", "LocalDatabase" };
+            std::istringstream  in(std::string("here.ExecuteRaw(INSERT INTO lines VALUES ('ran');)\n") + pair + "\n");
+            ETCS::ExecuteStatus how{};
+            ETCS::run_script(in, "pair", lines, &how);
+            check(how == ETCS::ExecuteStatus::Unmet && query(here, "SELECT count(*) FROM lines") == "0",
+                  std::string("nothing runs of a script with '") + pair + "'");
+        }
+        std::string why;
+        try { here->call(here, "LocalDatabase.Rows", "LocalDatabase.RowConsume", "", ctx); }
+        catch (const std::exception& x) { why = x.what(); }
+        same(why, "LocalDatabase publishes no Rows", "and a call from a loader is refused the same way");
     }
 
     // 14. A guest proposes a script, and the host decides.

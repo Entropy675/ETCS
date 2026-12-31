@@ -35,6 +35,9 @@
 //
 //   ./Run_TraitTesterLoader <Module> [<Module> ...]
 //
+// The name TraitTester, given as a module, is this loader's own two bodies: an
+// Agent, and a plain Causal thing beside it for what only an Agent may do.
+//
 // One process per type, so a type that crashes in its first state is one
 // failed line and not the end of the run. Exit status is the number of types
 // with a failure.
@@ -102,6 +105,51 @@ void on_fault(int sig)
 }
 #endif
 
+// ── the loader's own two ───────────────────────────────────────────────────
+//
+// They claim their families and write a skin, which GateBase asks of a leaf.
+// Everything else a check reads off them is the ontology's own.
+
+template <typename T>
+class OwnSkin : public GateBase<T>
+{
+public:
+    bool OpenConcrete(const ETCS::Buffer&) override { m_open = true;  return true; }
+    bool CloseConcrete() override                   { m_open = false; return true; }
+    bool IsOpenConcrete() const override            { return m_open; }
+private:
+    bool m_open = false;
+};
+
+class TesterAgent : public AgentBase<TesterAgent>, public OwnSkin<TesterAgent>
+{
+public:
+    WIRE_TYPE_IDENTITY(TesterAgent)
+};
+
+class TesterBody : public CausalBase<TesterBody>, public OwnSkin<TesterBody>
+{
+public:
+    WIRE_TYPE_IDENTITY(TesterBody)
+};
+
+const char* const OWN = "TraitTester";
+const std::vector<std::string>& own_kinds()
+{ static const std::vector<std::string> k = { TesterAgent::TAG, TesterBody::TAG }; return k; }
+
+ETCS::Entity* own_body(const std::string& kind, ETCS::Entity* holder)
+{
+    auto make = [holder](auto* as_type) -> ETCS::Entity*
+    {
+        using T = std::remove_pointer_t<decltype(as_type)>;
+        if (holder) return holder->addTag<T>();
+        return ETCS::MemoryArena::getInstance().allocate<T>();
+    };
+    if (kind == TesterAgent::TAG) return make(static_cast<TesterAgent*>(nullptr));
+    if (kind == TesterBody::TAG)  return make(static_cast<TesterBody*>(nullptr));
+    return nullptr;
+}
+
 // ── a subject ──────────────────────────────────────────────────────────────
 //
 // How to make another body of the kind under test. The two names are opaque:
@@ -115,10 +163,14 @@ struct Subject
     ETCS::SignalContext     ctx;
 
     // A new body in its first state, held by nothing.
-    ETCS::Entity* fresh() const { return ETCS::spawn_entity(module, tag, *env, src); }
+    ETCS::Entity* fresh() const { return made(tag); }
+    ETCS::Entity* made(const std::string& kind) const
+    { return module == OWN ? own_body(kind, nullptr) : ETCS::spawn_entity(module, kind, *env, src); }
     // A new body in its first state, as a typed child of `holder`.
     ETCS::Entity* freshUnder(ETCS::Entity* holder) const
-    { return ETCS::make_typed_child(module, tag, holder, src); }
+    { return freshUnder(holder, tag); }
+    ETCS::Entity* freshUnder(ETCS::Entity* holder, const std::string& kind) const
+    { return module == OWN ? own_body(kind, holder) : ETCS::make_typed_child(module, kind, holder, src); }
     std::string qualified() const { return module + ":" + tag; }
 
     // A body of some other kind, for the promises that are about what a
@@ -131,7 +183,7 @@ struct Subject
         for (const std::string& k : kinds)
         {
             if (k == tag) continue;
-            ETCS::Entity* e = ETCS::spawn_entity(module, k, *env, src);
+            ETCS::Entity* e = made(k);
             if (e && fits(*e)) return e;
         }
         return nullptr;
@@ -430,6 +482,9 @@ void trait_Orderable(const Subject& s)
 
     // "a == b means neither precedes the other": so a thing is equivalent to
     // itself, and equivalence runs both ways.
+    // A search asks the module that owns the type, and the loader's own two
+    // are in no module.
+    if (s.module == OWN) { note("no module owns this type; the search was not read"); return; }
     const std::string q = s.qualified();
     std::vector<ETCS::RID> eq[3];
     bool self_in = true;
@@ -631,13 +686,18 @@ void trait_Causal(const Subject& s)
     check(c->CausalTicks() == 0, "work from outside is not a crossing: no tick");
     check(c->CausalHash() != h, "and it shows on the value surface");
 
-    // "Nothing crosses from an entity to itself."  §7.5 "Crossings only
-    // between adjacent entities."
+    // "Only an Agent crosses with itself."  §7.5 "Crossings only between
+    // adjacent entities."
     const Surfaces before = surfaces(a);
-    doing("Cross to itself, and to nothing");
-    check(!c->Cross(c, Fixed::Zero(), Fixed::One(), crossing_line()), "it does not cross to itself");
-    check(!c->Cross(nullptr, Fixed::Zero(), Fixed::One(), crossing_line()), "nor to nothing");
-    check(!c->AdjacentTo(c), "it is not adjacent to itself");
+    if (!claims(a, "Agent"))
+    {
+        doing("Cross to itself");
+        check(!c->AdjacentTo(c), "it is not adjacent to itself");
+        check(!c->Cross(c, Fixed::Zero(), Fixed::One(), crossing_line()), "it does not cross to itself");
+        check(surfaces(a) == before && c->FrameHead(a->getRID()) == 0, "and the refusal moved nothing: it has no frame of itself");
+    }
+    doing("Cross to nothing");
+    check(!c->Cross(nullptr, Fixed::Zero(), Fixed::One(), crossing_line()), "nothing crosses to nothing");
 
     ETCS::Entity* far = s.fresh();
     Causal_*      cf  = as<Causal_>(far, "Causal");
@@ -822,7 +882,24 @@ void trait_Causal_Gate_siblings(const Subject& s)
     if (!cx->Order4().MayInteractWith(cy->Order4())) { note("the two members' reaches do not touch in their first state; the witness was not read"); return; }
 
     cx->Impulse(Fixed::One(), Fixed::Zero(), Fixed::Zero(), Fixed::FromInt(8));
+    // "in an environment at rest no two members cross"
+    if (cb->Order4().KineticEnergy().IsZero())
+    {
+        const Surfaces x1 = surfaces(x), y1 = surfaces(y), b1 = surfaces(box);
+        doing("Cross in a container at rest");
+        check(!cx->Cross(cy, Fixed::Zero(), Fixed::FromInt(2), crossing_line()), "a container at rest cannot pay for its witness, so the crossing is refused");
+        check(surfaces(x) == x1 && surfaces(y) == y1 && surfaces(box) == b1, "and nothing moved on any of the three");
+    }
+    cb->Impulse(Fixed::One(), Fixed::Zero(), Fixed::Zero(), Fixed::FromInt(8));
+    const Fixed kb = cb->Order4().KineticEnergy(), eb = cb->Order4().energy;
+    Observable_* ox = as<Observable_>(x, "Observable");
+    Observable_* oy = as<Observable_>(y, "Observable");
+    Observable_* ob = as<Observable_>(box, "Observable");
+    const uint64_t watcher = 0x7261697400000005ull;
     const ETCS::RID rx = x->getRID(), ry = y->getRID();
+    // Every edge first and then the reads: registering one marks those before it.
+    for (Observable_* o : { ox, oy, ob }) if (o) for (uint64_t w : { watcher, uint64_t(rx), uint64_t(ry) }) o->Observe(w);
+    for (Observable_* o : { ox, oy, ob }) if (o) for (uint64_t w : { watcher, uint64_t(rx), uint64_t(ry) }) o->TakeObserved(w);
     const uint64_t w0 = cb->WitnessHead(rx, ry), wc0 = cb->WitnessChain(rx, ry);
     const bool     first = (w0 == 0 && cx->FrameHead(ry) == 0 && cy->FrameHead(rx) == 0);
     const Fixed    e  = cx->Order4().energy + cy->Order4().energy;
@@ -838,7 +915,355 @@ void trait_Causal_Gate_siblings(const Subject& s)
     if (first)
         check(cb->WitnessChain(rx, ry) == cx->FrameChain(ry) && cb->WitnessChain(rx, ry) == cy->FrameChain(rx),
               "both frames and the witness chain to the same head");
-    check(cb->Order4().Hash() == b0.rows && cb->CausalTicks() == b0.ticks, "and the container's own rows and clock did not move: it was not crossed");
+    check(cb->CausalTicks() == b0.ticks && cb->Order4().energy == eb, "the container's own clock and energy did not move: it was not crossed");
+    const int64_t paid = (kb - cb->Order4().KineticEnergy()).raw, due = first ? 320 : 192;
+    check(paid > due - 80 && paid < due + 80, "and it paid for its witness in motion, 320 for the first line of a pair and 192 after");
+    if (!ox || !oy || !ob) { note("it is not Observable; who is told of a crossing was not read"); return; }
+    // "THE MARK NAMES ITS CAUSE"
+    check(ox->TakeObserved(watcher) && oy->TakeObserved(watcher) && ob->TakeObserved(watcher), "whoever watches either side or the container is told");
+    check(oy->TakeObserved(ry), "and so is the receiver, watching itself: another moved its rows");
+    check(!ox->TakeObserved(rx) && !oy->TakeObserved(rx) && !ob->TakeObserved(rx), "and the emitter is not, on any of them: it is the cause");
+    for (Observable_* o : { ox, oy, ob }) for (uint64_t w : { watcher, uint64_t(rx), uint64_t(ry) }) o->Unobserve(w);
+}
+
+// ── Causal with Gate: what an account costs ────────────────────────────────
+// Causal.h: "AN ACCOUNT IS PAID FOR BY WHOEVER KEEPS IT, in motion". A first
+// line in a frame costs 256 and the next 192, one raw unit a bit.
+
+void trait_Causal_Gate_price(const Subject& s)
+{
+    ETCS::Entity* box    = s.fresh();
+    ETCS::Entity* member = box ? s.freshUnder(box) : nullptr;
+    Causal_*      cb     = as<Causal_>(box, "Causal");
+    Causal_*      cm     = as<Causal_>(member, "Causal");
+    Gate_*        gm     = as<Gate_>(member, "Gate");
+    ETCS::Buffer  io     = crossing_line();
+    if (!cb || !cm || !gm || !(gm->IsOpen() || gm->Open(ETCS::Buffer(""))) || !gm->Accepts(io))
+    { note("an open member of its own kind could not be had; the price was not read"); return; }
+    if (!cm->Order4().energy.IsZero() || !cb->Order4().energy.IsZero()) { note("it does not start with no energy; the price was not read"); return; }
+
+    const Fixed o = Fixed::Zero(), one = Fixed::One(), two = Fixed::FromInt(2);
+    // Pushed both ways, a body holds heat and no motion.
+    cm->Impulse(one, o, o, Fixed::FromInt(8));
+    cm->Impulse(-one, o, o, Fixed::FromInt(8));
+    Surfaces m0 = surfaces(member), b0 = surfaces(box);
+    doing("Cross from a body that is all heat");
+    check(cm->Order4().KineticEnergy().IsZero() && !cm->Cross(cb, two, o, crossing_line()), "a body with heat and no motion cannot pay for its line, and the crossing is refused");
+    check(surfaces(member) == m0 && surfaces(box) == b0, "and nothing moved on either side");
+
+    cm->Impulse(one, o, o, Fixed::FromInt(8));
+    m0 = surfaces(member);
+    doing("Cross with heat alone to a body at rest");
+    check(!cm->Cross(cb, two, o, crossing_line()), "heat alone does not cross to a body at rest: it has nothing to write it down with");
+    check(surfaces(member) == m0 && surfaces(box) == b0, "and nothing moved on either side");
+
+    const Fixed e = cm->Order4().energy + cb->Order4().energy;
+    doing("Cross with motion to a body at rest");
+    check(cm->Cross(cb, two, two, crossing_line()), "motion does: the receiver pays with what lands");
+    check(cm->Order4().energy + cb->Order4().energy == e, "and no energy is lost by it");
+    const Fixed k = cb->Order4().KineticEnergy();
+    check((two - k).raw > 256 - 80 && (two - k).raw < 256 + 80, "its first line cost it 256 raw units, to the rounding");
+    const uint64_t f = cm->FrameHead(box->getRID());
+    check(f == 1 && cb->FrameHead(member->getRID()) == 1, "and each side holds the one line");
+}
+
+// ── Environmental: what enters is kept where it enters ─────────────────────
+// Environmental.h: "a type cannot take an input that was not kept."
+
+// One input as it came: what is kept of it, and what lies beside that.
+bool whole(Environmental_* x, uint64_t i, uint64_t& place, ETCS::Buffer& input)
+{
+    ETCS::EnteredInput one;
+    return x->Entered(i, place, input) && x->TreeOrder().At(place, one) && x->Whole(one.input, one.loose, input);
+}
+
+void trait_Environmental(const Subject& s)
+{
+    ETCS::Entity* e = s.fresh();
+    Environmental_* v = as<Environmental_>(e, "Environmental");
+    if (!v) { note("no subject could be made; its way in was not read"); return; }
+    Gate_* g = as<Gate_>(e, "Gate");
+
+    check(v->EnteredHead() == 0 && v->EnteredChain() == 0, "first state: nothing has come in");
+    ETCS::Buffer d;
+    uint64_t at = 0;
+    check(!v->Entered(0, at, d), "and a read past the head is refused");
+
+    // The shape of an input is the type's own, so it is found by asking: the
+    // first length of plain zeros it takes.
+    auto made = [](size_t n, char first)
+    {
+        char z[64] = { first };
+        ETCS::Buffer b;
+        b.writeRaw(z, n);
+        return b;
+    };
+    if (g && !g->IsOpen())
+    {
+        doing("Enter at a shut skin");
+        bool took = false;
+        for (size_t n = 1; n <= 64; ++n) took = v->Enter(made(n, 0)) || took;
+        check(!took && v->EnteredHead() == 0, "a shut skin takes nothing, and nothing is kept");
+        doing("opening its skin with no config");
+        if (!g->Open(ETCS::Buffer(""))) { note("its skin does not open with no config; its way in was not read"); return; }
+    }
+    doing("Enter");
+    size_t n = 1;
+    while (n <= 64 && !v->Enter(made(n, 0))) ++n;
+    if (n > 64)
+    {
+        check(v->EnteredHead() == 0, "what it does not take, it does not keep");
+        note("it takes no input the tester can make; an input was not read back");
+        return;
+    }
+    const ETCS::Buffer one = made(n, 0), two = made(n, 1);
+    const uint64_t c1 = v->EnteredChain();
+    check(v->EnteredHead() == 1 && c1 != 0, "it took one input, and the ones it refused were not kept");
+    check(whole(v, 0, at, d) && d == one, "and it is kept whole");
+    if (!v->Enter(two)) { note("it does not take a second, different input; the order was not read"); return; }
+    ETCS::Buffer d0, d1;
+    check(v->EnteredHead() == 2 && v->EnteredChain() != c1, "a second lands after the first");
+    check(whole(v, 0, at, d0) && d0 == one && whole(v, 1, at, d1) && d1 == two, "and each is read in the order it came");
+    check(!v->Entered(2, at, d), "a read past the new head is still refused");
+
+    auto open = [](ETCS::Entity* x) { Gate_* k = as<Gate_>(x, "Gate"); return !k || k->IsOpen() || k->Open(ETCS::Buffer("")); };
+    ETCS::Entity* te = s.fresh();
+    ETCS::Entity* be = s.fresh();
+    Environmental_* twin = as<Environmental_>(te, "Environmental");
+    Environmental_* back = as<Environmental_>(be, "Environmental");
+    if (twin && back && open(te) && open(be))
+    {
+        doing("handing a second one what the first kept");
+        for (uint64_t i = 0; whole(v, i, at, d); ++i) twin->Enter(d);
+        check(twin->EnteredHead() == 2 && twin->EnteredChain() == v->EnteredChain(),
+              "a second one handed what the first kept holds the same head and chain");
+        back->Enter(two); back->Enter(one);
+        check(back->EnteredHead() == 2 && back->EnteredChain() != v->EnteredChain(),
+              "and one handed them the other way round does not");
+    }
+    ETCS::Entity* le = s.fresh();
+    if (Environmental_* less = as<Environmental_>(le, "Environmental"); less && open(le))
+    {
+        doing("handing one only what is kept, without what lies beside it");
+        for (uint64_t i = 0; v->Entered(i, at, d); ++i) less->Enter(d);
+        check(less->EnteredHead() == 2 && less->EnteredChain() == v->EnteredChain(),
+              "one handed them without what lay beside holds the same head and chain");
+    }
+    else note("no second subject could be made and opened; the chain was not compared");
+
+    // One order over a parent and a child of its own kind.
+    ETCS::Entity* pe = s.fresh();
+    ETCS::Entity* ce = pe ? s.freshUnder(pe) : nullptr;
+    Environmental_* up = as<Environmental_>(pe, "Environmental");
+    Environmental_* low = as<Environmental_>(ce, "Environmental");
+    if (up && low && open(pe) && open(ce))
+    {
+        ETCS::Entity* qe = s.fresh();
+        ETCS::Entity* de = qe ? s.freshUnder(qe) : nullptr;
+        if (de)
+            check(de->getRID() != ce->getRID() && de->getLocalRID() == ce->getLocalRID() && qe->getLocalRID() == pe->getLocalRID()
+                  && ce->getLocalRID() != pe->getLocalRID(), "a member's local RID is its count in its tree, whatever there is outside");
+        doing("Enter at a parent and its child in turn");
+        low->Enter(one); up->Enter(two); low->Enter(two);
+        const std::vector<ETCS::EnteredInput> all = etcs_entered_in_tree(pe);
+        check(all.size() == 3 && all[0].rid == ce->getRID() && all[1].rid == pe->getRID() && all[2].rid == ce->getRID()
+              && all[0].input == one && all[1].input == two && all[2].input == two,
+              "a parent's and a child's inputs read back in the one order they came");
+    }
+    else note("it cannot be made as an open child of its own kind; the tree's order was not read");
+
+    if (!g) return;
+    doing("Close on its skin");
+    if (!g->Close() || g->IsOpen()) { note("its skin does not close; a shut skin was not read again"); return; }
+    const uint64_t c2 = v->EnteredChain();
+    check(!v->Enter(one) && v->EnteredHead() == 2 && v->EnteredChain() == c2, "shut again, it takes nothing and its account is unchanged");
+}
+
+// ── Record (with Observable, which it requires) ────────────────────────────
+// ontology/Record.h, and etcs_ontology_constraint_sets.md §9.
+
+// The same values as another entity's, so what one of a kind says can be put
+// to another of it. In a tree of its own both stand at one local RID already.
+ETCS::EnvironmentState readdressed(ETCS::EnvironmentState st, ETCS::Entity* from, ETCS::Entity* to)
+{
+    for (auto& v : st.values) if (v.rid == from->getLocalRID()) v.rid = to->getLocalRID();
+    for (auto& r : st.reached) if (r.first == from->getLocalRID()) r.first = to->getLocalRID();
+    return st;
+}
+bool same_values(const ETCS::EnvironmentState& a, const ETCS::EnvironmentState& b)
+{
+    if (a.values.size() != b.values.size()) return false;
+    for (size_t i = 0; i < a.values.size(); ++i)
+    {
+        if (!(a.values[i].name == b.values[i].name) || a.values[i].value != b.values[i].value) return false;
+    }
+    return true;
+}
+bool gap_at(const ETCS::EnvironmentState& st, ETCS::RID rid)
+{
+    for (const auto& g : st.gaps) if (g.rid == rid) return true;
+    return false;
+}
+bool holds(const ETCS::EnvironmentState& st, ETCS::Entity* e)
+{
+    for (const auto& v : st.values) if (v.rid == e->getLocalRID()) return true;
+    return false;
+}
+
+void trait_Record(const Subject& s)
+{
+    ETCS::Entity* e = s.fresh();
+    Record_*      r = as<Record_>(e, "Record");
+    Observable_*  o = as<Observable_>(e, "Observable");
+    if (!r) { note("no subject could be made"); return; }
+    if (!o) { check(false, "it is Observable, whose hash is its state hash"); return; }
+
+    doing("DataHash and Snapshot");
+    const uint64_t state = o->getHash(), data = r->DataHash();
+    check(r->DataHash() == data, "asked twice with nothing changed, one data hash");
+    ETCS::EnvironmentState st;
+    r->Snapshot(st);
+    check(st.data_hash == data && st.state_hash == state, "a snapshot carries the two hashes the entity answers itself");
+    check(r->DataHash() == data && o->getHash() == state, "and taking one moved neither");
+    bool twice = false;
+    for (size_t i = 0; i < st.values.size(); ++i)
+        for (size_t j = i + 1; j < st.values.size(); ++j)
+            twice = twice || (st.values[i].rid == st.values[j].rid && st.values[i].name == st.values[j].name);
+    check(!twice, "each value has a name of its own");
+
+    // Values and not state: putting them back moves no tag, flag or child.
+    if (st.whole())
+    {
+        doing("Restore of its own snapshot");
+        const uint64_t own = own_state(e);
+        check(r->Restore(st) == ETCS::Restoring::Same, "its own snapshot fits it and comes back the same");
+        check(own_state(e) == own && o->getHash() == state, "and the state surface did not move");
+    }
+    else note("it changes an entity that is not under it, or holds one that states no values; it was not put back");
+
+    // All or nothing, asked with the last value on the list gone.
+    if (st.whole() && !st.values.empty())
+    {
+        ETCS::EnvironmentState cut = st;
+        cut.values.pop_back();
+        doing("Restore with a value missing");
+        check(r->Restore(cut) == ETCS::Restoring::Untouched && r->DataHash() == data,
+              "with one value missing it refuses, and nothing was changed");
+        ETCS::EnvironmentState other = st;
+        ++other.state_hash;
+        check(r->Restore(other) == ETCS::Restoring::Untouched && r->DataHash() == data,
+              "made over another state it refuses, and nothing was changed");
+    }
+
+    // A second one of the kind says the same, and takes what the first said.
+    ETCS::Entity* te = s.fresh();
+    Record_*      t  = as<Record_>(te, "Record");
+    if (t && st.whole())
+    {
+        doing("putting one's values to another of its kind");
+        ETCS::EnvironmentState to = readdressed(st, e, te), back;
+        to.state_hash = as<Observable_>(te, "Observable")->getHash();
+        const ETCS::Restoring got = t->Restore(to);
+        t->Snapshot(back);
+        check(got != ETCS::Restoring::Untouched && same_values(st, back), "another of its kind takes them and says the same values back");
+    }
+
+    // Every child is in: a child is either said or named as a gap.
+    if (ETCS::Entity* c = s.freshUnder(e))
+    {
+        doing("Snapshot with a child of its own kind");
+        ETCS::EnvironmentState with;
+        r->Snapshot(with);
+        check(!gap_at(with, c->getRID()), "a child of its own kind is in it, unasked");
+        check(with.data_hash != data && with.state_hash != state, "and moves both hashes");
+        if (st.whole())
+            check(r->Restore(st) == ETCS::Restoring::Untouched, "the snapshot from before the child no longer fits");
+        ETCS::Entity* oe = claims(e, "Environmental") ? s.fresh() : nullptr;
+        ETCS::Entity* oc = oe ? s.freshUnder(oe) : nullptr;
+        if (oc && st.whole())
+        {
+            ETCS::EnvironmentState there;
+            as<Record_>(oe, "Record")->Snapshot(there);
+            check(there.state_hash == with.state_hash && there.data_hash == with.data_hash,
+                  "the same tree made again, after others of its kind, has the same two hashes");
+        }
+        if (ETCS::Entity* g = s.freshUnder(c))
+        {
+            r->Snapshot(with);
+            check(!gap_at(with, g->getRID()), "and so is a child of that child");
+        }
+    }
+    else note("it cannot be made as a child of its own kind; the tree was not read");
+    for (const std::string& k : s.kinds)
+    {
+        if (k == s.tag) continue;
+        ETCS::Entity* top = s.fresh();
+        ETCS::Entity* c   = top ? s.freshUnder(top, k) : nullptr;
+        if (!c) continue;
+        doing("Snapshot with a child of another kind");
+        ETCS::EnvironmentState with;
+        as<Record_>(top, "Record")->Snapshot(with);
+        Ephemeral_* eph = as<Ephemeral_>(c, "Ephemeral");
+        const bool said = holds(with, c), gap = gap_at(with, c->getRID());
+        const std::string what = std::string("a child of kind ") + k + " is ";
+        if (claims(c, "Private"))       check(!said && !gap, (what + "Private: left out, and not named").c_str());
+        else if (claims(c, "Record"))   check(!gap, (what + "in it").c_str());
+        else if (eph && !eph->IsActive()) check(!said && !gap, (what + "Ephemeral and unmoved: nothing to say").c_str());
+        else                            check(!said && gap && !with.whole(), (what + "not a Record: named as a gap").c_str());
+    }
+
+    // The account of what entered goes back with the rest.
+    Environmental_* v = as<Environmental_>(e, "Environmental");
+    ETCS::Entity*   ie = v ? s.fresh() : nullptr;
+    Environmental_* iv = as<Environmental_>(ie, "Environmental");
+    Gate_*          ig = as<Gate_>(ie, "Gate");
+    if (iv && (!ig || ig->IsOpen() || ig->Open(ETCS::Buffer(""))))
+    {
+        Record_* ir = as<Record_>(ie, "Record");
+        char     z[64] = { 0 };
+        size_t   n = 1;
+        ETCS::Buffer in;
+        doing("Enter, between two snapshots");
+        const uint64_t untouched = ir->DataHash();
+        bool           refusals  = true;
+        for (; n <= 64; ++n) { in.clear(); in.writeRaw(z, n); if (iv->Enter(in)) break; refusals = refusals && ir->DataHash() == untouched; }
+        check(refusals, "an input it refused, which is kept nowhere, changed nothing");
+        ETCS::EnvironmentState at_one;
+        ir->Snapshot(at_one);
+        if (n > 64) note("it takes no input the tester can make; its account was not put back");
+        else if (!at_one.whole()) note("it is not whole after an input; its account was not put back");
+        else
+        {
+            const uint64_t head = iv->EnteredHead(), chain = iv->EnteredChain();
+            iv->Enter(in);
+            check(ir->DataHash() != at_one.data_hash && at_one.seq == 1, "an input after a snapshot moves the data hash, and the snapshot knows its place");
+            const ETCS::Restoring got = ir->Restore(at_one);
+            if (got == ETCS::Restoring::Untouched) note("the input moved a tag or made a child, so the snapshot does not fit; its account was not put back");
+            else
+            {
+                check(got == ETCS::Restoring::Same && iv->EnteredHead() == head && iv->EnteredChain() == chain,
+                      "put back, its account stands where it stood");
+                uint64_t place = 9;
+                ETCS::Buffer d;
+                check(iv->Enter(in) && whole(iv, head, place, d) && place == 1 && d == in && !iv->Entered(0, place, d),
+                      "and the next input takes the next place, the ones before it standing in the record");
+            }
+        }
+    }
+
+    // The rows go back too, for a type that says them.
+    ETCS::Entity* ce = claims(e, "Causal") ? s.fresh() : nullptr;
+    if (Causal_* c = as<Causal_>(ce, "Causal"))
+    {
+        Record_* cr = as<Record_>(ce, "Record");
+        ETCS::EnvironmentState before;
+        cr->Snapshot(before);
+        const uint64_t rows = c->Order4().Hash();
+        c->Impulse(Fixed::One(), Fixed::Zero(), Fixed::Zero(), Fixed::One());
+        if (cr->DataHash() == before.data_hash) note("its rows are not among its values");
+        else if (before.whole())
+            check(cr->Restore(before) == ETCS::Restoring::Same && c->Order4().Hash() == rows, "an impulse moves the data hash, and the rows go back as they were");
+    }
 }
 
 // ── Causal with Gate and Lifecycle: a released skin ────────────────────────
@@ -865,6 +1290,208 @@ void trait_Causal_Gate_Lifecycle(const Subject& s)
     check(!cm->Cross(cb, Fixed::Zero(), Fixed::FromInt(2), crossing_line()), "a released body lets nothing out");
     check(!cb->Cross(cm, Fixed::Zero(), Fixed::FromInt(2), crossing_line()), "and nothing in");
     check(surfaces(member) == m0 && surfaces(box) == b0, "and nothing moved on either side");
+}
+
+// ── Agent: a crossing with itself ──────────────────────────────────────────
+// Agent.h: "The agent as it is now crosses with the agent as it was one tick
+// back", constraint sets §7.9.
+
+bool reads(Agent_* g, uint64_t about, uint64_t& seq, const ETCS::Buffer& words)
+{ ETCS::Buffer out; return g->Next(about, seq, out) && out == words; }
+
+void trait_Agent(const Subject& s)
+{
+    ETCS::Entity* a = s.fresh();
+    ETCS::Entity* b = s.fresh();
+    Agent_*  g  = as<Agent_>(a, "Agent");
+    Causal_* c  = as<Causal_>(a, "Causal");
+    Causal_* cb = as<Causal_>(b, "Causal");
+    if (!g || !c || !cb) { note("two subjects could not be made"); return; }
+    const uint64_t me = a->getRID(), peer = b->getRID();
+    const ETCS::Buffer one("trait-tester first thought"), two("trait-tester second thought");
+
+    check(c->FrameHead(me) == 0 && c->FrameChain(me) == 0, "first state: no thoughts");
+    check(c->AdjacentTo(c), "it is adjacent to itself");
+
+    // "an agent that has run down to heat has no thoughts until something
+    // moves it": its price is its bits, one raw unit each, the RID it is
+    // about among them, its tick and its first line in the self frame.
+    const int64_t price = 8 * static_cast<int64_t>(sizeof me + one.written) + 320;
+    if (c->Order4().energy.IsZero())
+    {
+        c->Impulse(Fixed::One(), Fixed::Zero(), Fixed::Zero(), Fixed::FromRaw(price - 1));
+        const Surfaces cold = surfaces(a);
+        doing("Think with too little motion");
+        check(!g->Think(one) && surfaces(a) == cold && c->FrameHead(me) == 0, "one raw unit short of its price, a thought is refused and nothing moves");
+        uint64_t none = 0;
+        ETCS::Buffer out;
+        check(!g->Next(me, none, out), "and no words are kept");
+        ETCS::Entity* r = s.fresh();
+        Agent_*  gr = as<Agent_>(r, "Agent");
+        Causal_* cr = as<Causal_>(r, "Causal");
+        if (gr && cr)
+        {
+            cr->Impulse(Fixed::One(), Fixed::Zero(), Fixed::Zero(), Fixed::FromRaw(price));
+            check(gr->Think(one) && cr->Order4().KineticEnergy().IsZero() && cr->Order4().energy == Fixed::FromRaw(price),
+                  "with exactly its price it thinks, and all of that is heat now");
+            check(!gr->Think(one) && cr->CausalTicks() == 1, "and it has no second thought");
+            cr->Impulse(Fixed::One(), Fixed::Zero(), Fixed::Zero(), Fixed::One());
+            check(gr->Think(one) && cr->CausalTicks() == 2, "until something moves it");
+        }
+    }
+    c->Impulse(Fixed::One(), Fixed::Zero(), Fixed::Zero(), Fixed::FromInt(8));
+    const Fixed e0 = c->Order4().energy, k0 = c->Order4().KineticEnergy();
+
+    doing("Think");
+    check(g->Think(one), "it crosses with itself");
+    check(c->CausalTicks() == 1, "and its clock ticked once");
+    const uint64_t c1 = c->FrameChain(me);
+    check(c->FrameHead(me) == 1 && c1 != 0, "its frame of itself grew by one line, not one for each side");
+    // OrderVector.h: "E held to the bit", and |K| "off by rounding ... a few
+    // raw units for each joule the body holds".
+    const Fixed k1 = c->Order4().KineticEnergy();
+    check(c->Order4().energy == e0 && c->Order4().Holds(), "no energy was lost");
+    check((k0 - k1).raw > price - 80 && (k0 - k1).raw < price + 80, "and what it paid in motion is its bits, to the rounding");
+
+    // "Cross with this agent as `to` is the same call."
+    doing("Cross to itself");
+    check(c->Cross(c, Fixed::One(), Fixed::One(), two), "Cross to itself lands");
+    check(c->CausalTicks() == 2 && c->FrameHead(me) == 2 && c->FrameChain(me) != c1, "as one more thought: one tick, one line");
+    check(c->Order4().energy == e0 && c->Order4().KineticEnergy() < k1, "paid for the same way, whatever joules were asked");
+    uint64_t seq = 0;
+    check(reads(g, me, seq, one) && reads(g, me, seq, two), "both are read back, in the order they came");
+
+    // "With no words nothing crosses, and it is refused."
+    ETCS::Buffer longer;
+    for (int i = 0; i < 200; ++i) longer.writeRaw("x", 1);
+    const Fixed k2 = c->Order4().KineticEnergy();
+    check(g->Think(longer) && (k2 - c->Order4().KineticEnergy()) > (k0 - k1), "a longer thought costs more");
+    const uint64_t heads = c->FrameHead(me), ticks = c->CausalTicks();
+    const Surfaces still = surfaces(a);
+    ETCS::Buffer full;
+    while (full.writeRaw("x", 1)) {}
+    doing("thoughts it cannot keep");
+    check(!g->Think(ETCS::Buffer()) && !c->Cross(c, Fixed::One(), Fixed::One(), ETCS::Buffer()), "a thought with no words is refused");
+    check(!g->Think(full) && !c->Cross(c, Fixed::Zero(), Fixed::Zero(), full), "and one with more than it holds");
+    check(!g->Model(me, one) && !g->Model(0, one), "it models neither itself nor nothing");
+    check(surfaces(a) == still && c->FrameHead(me) == heads, "and no refusal moved anything");
+
+    // "Model: a thought about `peer`'s self", and so a crossing with itself.
+    const Surfaces other = surfaces(b);
+    doing("Model");
+    const Fixed k3 = c->Order4().KineticEnergy();
+    check(g->Model(peer, one), "it models another");
+    check(c->CausalTicks() == ticks + 1 && c->FrameHead(me) == heads + 1, "which is a thought like any other: one tick, one line in the self frame");
+    check(c->Order4().energy == e0 && c->Order4().KineticEnergy() < k3, "paid for like any other");
+    check(c->FrameHead(peer) == 0 && surfaces(b) == other && cb->FrameHead(me) == 0, "and the other was not touched");
+    seq = 0;
+    check(reads(g, peer, seq, one), "it is read back as what it thinks of that one");
+
+    // The same crossings give the same account. A thought names whom it is
+    // about, so the lines are the same only when they are about one third body.
+    ETCS::Entity* e[3] = { s.fresh(), s.fresh(), s.fresh() };
+    Agent_*  h[3];
+    Causal_* k[3];
+    for (int i = 0; i < 3; ++i) { h[i] = as<Agent_>(e[i], "Agent"); k[i] = as<Causal_>(e[i], "Causal"); }
+    if (!h[0] || !h[1] || !h[2]) { note("three more subjects could not be made; the chain was not compared"); return; }
+    for (Causal_* body : k) body->Impulse(Fixed::One(), Fixed::Zero(), Fixed::Zero(), Fixed::FromInt(8));
+    doing("the same thoughts in two agents, and the other order in a third");
+    bool kept = true;
+    for (int i = 0; i < 3; ++i)
+        kept = h[i]->Model(peer, i < 2 ? one : two) && h[i]->Model(peer, i < 2 ? two : one) && kept;
+    auto head  = [&](int i) { return k[i]->FrameHead(e[i]->getRID()); };
+    auto chain = [&](int i) { return k[i]->FrameChain(e[i]->getRID()); };
+    check(kept && head(0) == 2 && head(1) == 2 && chain(0) == chain(1), "the same thoughts give the same head and chain");
+    check(k[0]->Order4().energy == k[1]->Order4().energy && k[0]->Order4().KineticEnergy() == k[1]->Order4().KineticEnergy(), "and cost the same");
+    check(head(2) == 2 && chain(2) != chain(0), "in the other order, another chain");
+    // "each thought is folded into a chain that already holds the chain before it"
+    kept = h[0]->Model(peer, one) && h[1]->Model(peer, one) && h[2]->Model(peer, one);
+    check(kept && chain(0) == chain(1) && chain(2) != chain(0), "and the same next thought still holds the thoughts before it");
+}
+
+// The environment, and the standing among siblings. AgentBase.h: "Each tick
+// moves the key".
+
+void trait_Agent_among(const Subject& s)
+{
+    ETCS::Entity* box = s.fresh();
+    ETCS::Entity* x   = box ? s.freshUnder(box) : nullptr;
+    ETCS::Entity* y   = box ? s.freshUnder(box) : nullptr;
+    Causal_* cb = as<Causal_>(box, "Causal");
+    Causal_* cx = as<Causal_>(x, "Causal");
+    Agent_*  gx = as<Agent_>(x, "Agent");
+    Agent_*  gy = as<Agent_>(y, "Agent");
+    if (!cb || !cx || !gx || !gy) { note("two members of one container could not be made; the witness and the order were not read"); return; }
+    const uint64_t rx = x->getRID(), ry = y->getRID();
+    const ETCS::Buffer one("trait-tester first thought");
+
+    cx->Impulse(Fixed::One(), Fixed::Zero(), Fixed::Zero(), Fixed::FromInt(8));
+    as<Causal_>(y, "Causal")->Impulse(Fixed::One(), Fixed::Zero(), Fixed::Zero(), Fixed::FromInt(8));
+    // "in one at rest, which has not the motion to witness, it does not think"
+    if (cb->Order4().KineticEnergy().IsZero())
+    {
+        const Surfaces x0 = surfaces(x), r0 = surfaces(box);
+        doing("a member's thought in a container at rest");
+        check(!gx->Think(one) && surfaces(x) == x0 && surfaces(box) == r0, "in a container at rest a thought is refused, and nothing moves");
+    }
+    cb->Impulse(Fixed::One(), Fixed::Zero(), Fixed::Zero(), Fixed::FromInt(8));
+    const Surfaces b0 = surfaces(box);
+    const Fixed eb = cb->Order4().energy, kb = cb->Order4().KineticEnergy();
+    Observable_* ox = as<Observable_>(x, "Observable");
+    Observable_* ob = as<Observable_>(box, "Observable");
+    const uint64_t watcher = 0x7261697400000006ull;
+    for (Observable_* o : { ox, ob }) if (o) { o->Observe(watcher); o->TakeObserved(watcher); }
+    doing("a member's thought");
+    check(cx->Environment() == cb && gx->Think(one), "a member thinks");
+    check(cb->WitnessHead(rx, rx) == 1 && cb->WitnessChain(rx, rx) == cx->FrameChain(rx), "and its environment witnessed it, with the chain of the self frame");
+    check(cb->WitnessHead(rx, ry) == 0 && cb->FrameHead(rx) == 0, "as a thing of that member's alone");
+    check(cb->CausalTicks() == b0.ticks && cb->Order4().energy == eb && cb->Order4().KineticEnergy() < kb, "for which it paid in motion, with no tick and no energy lost");
+    check(ox && ob && ox->TakeObserved(watcher) && ob->TakeObserved(watcher), "and whoever watches the agent or its environment is told");
+    // CausalBase.h: "A body with no edges of its own ... hands the mark to the
+    // nearest one above that has them."
+    if (ob && s.module == OWN)
+    {
+        Causal_* plain = as<Causal_>(s.freshUnder(box, TesterBody::TAG), "Causal");
+        ob->TakeObserved(watcher);
+        if (plain) plain->Impulse(Fixed::One(), Fixed::Zero(), Fixed::Zero(), Fixed::One());
+        check(plain && ob->TakeObserved(watcher), "a member with no watchers of its own is heard through its container");
+    }
+    if (ox) ox->Unobserve(watcher);
+    if (ob) ob->Unobserve(watcher);
+
+    auto x_first = [&]
+    {
+        std::vector<std::pair<ETCS::Buffer, ETCS::RID>> kids;
+        box->getOrderedTypedChildren(kids);
+        for (const auto& kid : kids) if (kid.second == rx || kid.second == ry) return kid.second == rx;
+        return false;
+    };
+    doing("reading two agents in their order");
+    check(!x_first(), "the one that has thought more stands after the one that has not");
+    gy->Think(one);
+    gy->Think(one);
+    check(x_first(), "and the order moves with their thoughts");
+
+    Gate_* wx = as<Gate_>(x, "Gate");
+    Gate_* wy = as<Gate_>(y, "Gate");
+    ETCS::Buffer io = crossing_line();
+    if (!wx || !wy || !(wx->IsOpen() || wx->Open(ETCS::Buffer(""))) || !(wy->IsOpen() || wy->Open(ETCS::Buffer("")))
+        || !wx->Accepts(io) || !wy->Accepts(io)) { note("two open skins could not be had; a crossing between agents was not read"); return; }
+    cx->Impulse(Fixed::One(), Fixed::Zero(), Fixed::Zero(), Fixed::FromInt(8));
+    doing("Cross from one agent to another");
+    const uint64_t t = cx->CausalTicks(), own = cx->FrameHead(rx);
+    const bool crossed = cx->Cross(as<Causal_>(y, "Causal"), Fixed::Zero(), Fixed::One(), crossing_line())
+                      && cx->Cross(as<Causal_>(y, "Causal"), Fixed::Zero(), Fixed::One(), crossing_line());
+    check(crossed && cx->CausalTicks() == t + 2 && cx->FrameHead(ry) == 2, "a crossing with another agent is what it is for any Causal thing");
+    check(cx->FrameHead(rx) == own, "and adds nothing to its frame of itself");
+    check(cb->WitnessHead(rx, ry) == 2, "and that one their environment witnessed");
+    check(!x_first(), "and it moves the order too");
+
+    doing("a thought behind a closed skin");
+    if (!wx->Close() || wx->IsOpen()) { note("its skin does not close; a thought behind a closed one was not read"); return; }
+    cx->Impulse(Fixed::One(), Fixed::Zero(), Fixed::Zero(), Fixed::One());
+    check(gx->Think(one) && cx->FrameHead(rx) == own + 1, "behind a closed skin it still thinks");
+    check(!cx->Cross(as<Causal_>(y, "Causal"), Fixed::Zero(), Fixed::One(), crossing_line()), "and crosses to nobody else");
 }
 
 // ── Lifecycle with Observable ──────────────────────────────────────────────
@@ -1111,14 +1738,19 @@ const std::vector<TraitCheck>& table()
         { "Causal+Gate",             { "Causal", "Gate" },               trait_Causal_Gate },
         { "Causal+Gate siblings",    { "Causal", "Gate" },               trait_Causal_Gate_siblings },
         { "Causal+Gate replay",      { "Causal", "Gate" },               trait_Causal_Gate_replay },
+        { "Causal+Gate price",       { "Causal", "Gate" },               trait_Causal_Gate_price },
         { "Causal+Gate+Lifecycle",   { "Causal", "Gate", "Lifecycle" },  trait_Causal_Gate_Lifecycle },
         { "Lifecycle+Observable",    { "Lifecycle", "Observable" },      trait_Lifecycle_Observable },
         { "Relational",              { "Relational" },                   trait_Relational },
+        { "Environmental",           { "Environmental" },                trait_Environmental },
+        { "Record",                  { "Record" },                       trait_Record },
         { "Observable+Relational",   { "Observable", "Relational" },     trait_Observable_Relational },
         { "Kinship",                 { "Kinship", "Relational" },        trait_Kinship },
         { "Foreign",                 { "Foreign" },                      trait_Foreign },
         { "Foreign+Gate",            { "Foreign", "Gate" },              trait_Foreign_Gate },
         { "Symmetric",               { "Symmetric", "Relational" },      trait_Symmetric },
+        { "Agent",                   { "Agent" },                        trait_Agent },
+        { "Agent among others",      { "Agent" },                        trait_Agent_among },
     };
     return t;
 }
@@ -1128,7 +1760,7 @@ const std::vector<TraitCheck>& table()
 const char* const FAMILIES[] = {
     "Causal", "Device", "View", "Agent", "Drawable", "Ephemeral",
     "Private", "Gate", "Wrapper", "Orderable", "Relational", "Kinship", "Foreign", "Remote",
-    "Symmetric", "Lifecycle", "Observable", "Environmental",
+    "Symmetric", "Lifecycle", "Observable", "Environmental", "Record",
 };
 
 // ── one type, in this process ──────────────────────────────────────────────
@@ -1153,6 +1785,8 @@ int run_one(const std::string& module, const std::string& tag)
         return 1;
     }
 
+    if (module == OWN) s.kinds = own_kinds();
+    else
     {
         auto& registry = ETCS::EventNode::getInstance().stream.module_registry;
         auto  it       = registry.find(module);
@@ -1206,6 +1840,7 @@ int run_one(const std::string& module, const std::string& tag)
 
 std::vector<std::string> tags_of(const std::string& module)
 {
+    if (module == OWN) return own_kinds();
     WIRE_CONTEXT();
     std::vector<std::string> out;
     if (!ETCS::resolve_module(module, loader, env.root_entity)) return out;
@@ -1335,6 +1970,7 @@ int main(int argc, char** argv)
             TypeResult r;
             r.module = module;
             r.tag    = tag;
+            std::printf("=== %s : %s ===\n", module.c_str(), tag.c_str());
             run_one(module, tag);
             r.ok = g_ok; r.fail = g_fail; r.notes = g_note;
             results.push_back(r);

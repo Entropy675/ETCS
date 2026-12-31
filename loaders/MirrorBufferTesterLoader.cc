@@ -1000,6 +1000,190 @@ static void test_own_events(PairOwner& owner)
          wrong == 0 && seq == uint64_t(WRITERS) * EACH);
 }
 
+// ── 14. a guard that leaves before its twin is said ─────────────────────────
+//
+// Only where the tracker is built in (core/ScopeTracker.h). Each rule is broken
+// once on purpose, and each has the same thing done right beside it.
+
+#ifdef ETCS_TRACK_SCOPES
+static uint64_t in(const std::map<std::string, uint64_t>& all, const std::string& what)
+{
+    ETCS::ScopeTracker* t = ETCS::ScopeTracker::get();
+    std::lock_guard<std::mutex> lk(t->mu);
+    uint64_t n = 0;
+    for (const auto& a : all) if (a.first.find(what) != std::string::npos) n += a.second;
+    return n;
+}
+static uint64_t early(const std::string& what) { return in(ETCS::ScopeTracker::get()->reported, what); }
+static uint64_t still(const std::string& what) { return in(ETCS::ScopeTracker::get()->counted, what); }
+
+// A call makes a crossing, a body asleep on the word writes a frame for it, and
+// a reader takes that: three stacks.
+struct SetOff
+{
+    enum class Land { Never, Crosses, ReadsOn };
+    PipePair          p;
+    std::atomic<int>  asleep{0}, work{0}, may_write{0}, in_hand{0}, landed{0};
+    std::atomic<bool> let_go{false}, over{false};
+    std::thread       follower, keeper;
+
+    SetOff(PairOwner& owner, Land land) : p(owner)
+    {
+        follower = std::thread([this] {
+            ETCS::ScopeCallGuard call("Test.Follow", 2, nullptr, false);
+            for (int done = 0;;)
+            {
+                const uint32_t seen = ETCS::Crossings().load(std::memory_order_acquire);
+                if (over.load()) break;
+                if (work.load() == done) { ++asleep; ETCS::WaitCrossing(seen); continue; }
+                while (may_write.load() <= done) std::this_thread::yield();
+                ++done;
+                ETCS::Buffer b;
+                b.writeRaw("x", 1);
+                p.producer.writeRaw(b);
+            }
+            p.producer.closeWrite();
+        });
+        keeper = std::thread([this, land] {
+            ETCS::ScopeCallGuard call("Test.Keep", 3, nullptr, false);
+            ETCS::Buffer b;
+            while (p.consumer.readRaw(b))
+            {
+                ++in_hand;
+                if (land == Land::Crosses) { ETCS::Cross(); ++landed; }
+                if (land == Land::ReadsOn) continue;
+                while (!let_go.load()) std::this_thread::yield();
+            }
+        });
+        while (!asleep.load()) std::this_thread::yield();
+    }
+    ~SetOff()
+    {
+        let_go.store(true);
+        over.store(true);
+        ETCS::Cross();
+        follower.join();
+        keeper.join();
+    }
+    static void until(const std::atomic<int>& a, int n) { while (a.load() < n) std::this_thread::yield(); }
+};
+
+static void test_tracker(PairOwner& owner)
+{
+    const std::string pair = "Test.Say before Test.Keep (by way of Test.Follow)";
+    auto say = [](ETCS::Buffer& answer, bool answers, auto&& between)
+    {
+        ETCS::ScopeCallGuard call("Test.Say", 1, &answer, true);
+        between();
+        if (answers) answer.writeString("OK");
+    };
+    {
+        SetOff s(owner, SetOff::Land::Never);
+        s.may_write.store(1);
+        ETCS::Buffer a;
+        say(a, true, [&] { s.work.store(1); ETCS::Cross(); SetOff::until(s.in_hand, 1); });
+        TEST("answered while the reader still has it: said", early(pair) == 1);
+    }
+    {
+        SetOff s(owner, SetOff::Land::Never);
+        ETCS::Buffer a;
+        say(a, true, [&] { s.work.store(1); ETCS::Cross(); });
+        TEST("answered before anybody took it up: nothing to say yet", early(pair) == 1);
+        s.may_write.store(1);
+        SetOff::until(s.in_hand, 1);
+        TEST("said once somebody does", early(pair) == 2);
+    }
+    {
+        SetOff s(owner, SetOff::Land::Never);
+        s.may_write.store(1);
+        ETCS::Buffer a;
+        say(a, false, [&] { s.work.store(1); ETCS::Cross(); SetOff::until(s.in_hand, 1); });
+        TEST("told nobody anything: counted, not said", early(pair) == 2 && still(pair) == 1);
+    }
+    {
+        SetOff s(owner, SetOff::Land::Crosses);
+        s.may_write.store(1);
+        ETCS::Buffer a;
+        say(a, true, [&] { s.work.store(1); ETCS::Cross(); SetOff::until(s.landed, 1); });
+        TEST("answered after the reader's own crossing: right, not said", early(pair) == 2);
+    }
+    {
+        SetOff s(owner, SetOff::Land::Never);
+        s.may_write.store(1);
+        ETCS::Buffer a;
+        say(a, true, [&] {
+            s.work.store(1);
+            ETCS::Cross();
+            while (!s.in_hand.load()) { ETCS::Crossings().load(std::memory_order_acquire); std::this_thread::yield(); }
+        });
+        TEST("waited on the word itself: counted, not said", early(pair) == 2 && still("having waited itself") == 1);
+    }
+    {
+        SetOff s(owner, SetOff::Land::ReadsOn);
+        const int slept = s.asleep.load();
+        ETCS::Buffer a;
+        say(a, true, [&] { ETCS::Cross(); });
+        SetOff::until(s.asleep, slept + 1);
+        ETCS::ScopeTracker* t = ETCS::ScopeTracker::get();
+        for (bool kept = true; kept; ) { std::lock_guard<std::mutex> lk(t->mu); kept = !t->closed.empty(); }
+        TEST("a crossing nobody had work for: not said, and forgotten", early(pair) == 2);
+    }
+    {
+        const ETCS::TagMask m = ETCS::TagMask::all();
+        auto* outer = new ETCS::PairScope(m);
+        auto* inner = new ETCS::PairScope(ETCS::TagMask{});
+        delete outer;
+        TEST("a PairScope closed with one inside it open: said", early("PairScope") == 1);
+        delete inner;
+    }
+    {
+        std::atomic<uint64_t> w[ETCS::TAG_WORDS]{};
+        std::atomic<bool>     set{false};
+        auto* outer = new ETCS::CausalScope(w, &set);
+        auto* inner = new ETCS::CausalScope(w, &set);
+        delete outer;
+        TEST("a CausalScope the same", early("CausalScope") == 1);
+        delete inner;
+        ETCS::ActiveCausalEdgeRef() = nullptr;
+    }
+    {
+        auto* hold = new ETCS::LifetimeHold(&owner);
+        std::thread([&] { delete hold; }).join();
+        TEST("a LifetimeHold let go on another thread: said", early("LifetimeHold") == 1);
+        --ETCS::lifetime_hold_depth;
+    }
+    {
+        PipePair  p(owner);
+        ETCS::ProducerLiveness* live = p.producer.producerEnter();
+        ETCS::ScopeTracker::gone(p.page->track, p.producer.producerBusy());
+        TEST("a teardown under a live produce body: said", early("teardown") == 1);
+        ETCS::MirrorBuffer::producerLeave(live);
+    }
+    {
+        PairOwner* gone = new PairOwner();
+        { ETCS::ScopeTag scope(gone, "Unlisted", {}); }
+        TEST("a ScopeTag whose entity can't be found any more: said", early("ScopeTag closed after") == 1);
+    }
+    {
+        PairOwner*        on = new PairOwner();
+        std::atomic<int>  running{0};
+        std::atomic<bool> leave{false};
+        std::thread body([&] {
+            ETCS::ScopeCallGuard call("Test.Plain", on->getRID(), nullptr, true);
+            running.store(1);
+            while (!leave.load()) std::this_thread::yield();
+        });
+        SetOff::until(running, 1);
+        ETCS::drainEntityScopes(on, "test");
+        TEST("a Delete that goes on under a plain call: said", early("a Delete before Test.Plain") == 1);
+        leave.store(true);
+        body.join();
+        ETCS::drainEntityScopes(on, "test");
+        TEST("not once the call is over", early("a Delete before Test.Plain") == 1);
+    }
+}
+#endif
+
 // ── 6b. a reader leaving wakes a producer that has nothing to write ─────────
 //
 // No write meets the drop, so the body sleeps on the crossing word and asks
@@ -1312,6 +1496,11 @@ int main()
 
     section("A type's own events beside the ring");
     test_own_events(*owner);
+
+#ifdef ETCS_TRACK_SCOPES
+    section("A guard that leaves before its twin is said");
+    test_tracker(*owner);
+#endif
 
     std::cout << "\n────────────────────────────────────\n";
     std::cout << "passed: " << s_passed << "\n";

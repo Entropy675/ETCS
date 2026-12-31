@@ -19,8 +19,11 @@
 #undef ETCS_PRODUCTION_BUILD
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
+#include <emscripten/proxying.h>
+#include <emscripten/threading.h>
 #endif
 #include "../ETCS.h"
+#include "WebStart.h"
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -33,59 +36,208 @@
 
 
 #if defined(__EMSCRIPTEN__)
-// Force a line to the page terminal even when main is spinning (no stop-script needed).
-inline void etcs_web_trace(const char* msg)
-{
-    EM_ASM({
-        var s = UTF8ToString($0);
-        if (typeof Module !== 'undefined' && Module.print)
-            Module.print(s + (s.endsWith('\n') ? "" : '\n'));
-        else
-            console.log(s);
-    }, msg);
-    ::std::fflush(stdout);
-    ::std::fflush(stderr);
-}
+#include <atomic>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <vector>
+#include <cstring>
+
+/*
+ * What a page takes for this file, whatever its script names. `pool` is the
+ * workers of the loader's pool; `threads` are its watchdog, the
+ * loader's ordering thread, the start script's, the prompt's and the end's.
+ * `each` is what a module starts: its ordering thread, and the pool's as well
+ * where a module has its own. The build says how large a stack it links (ace,
+ * loaders/Makefile). Without that the memory is a fixed one, and nothing is
+ * stated.
+ */
+#if defined(ETCS_WEB_STACK_KB)
+#define ETCS_WEB_TEXT_(x) #x
+#define ETCS_WEB_TEXT(x)  ETCS_WEB_TEXT_(x)
+#if ETCS_SHARED_THREAD_POOL
+#define ETCS_WEB_EACH "1"
 #else
-inline void etcs_web_trace(const char*) {}
+static_assert(DEFAULT_THREAD_POOL_THREADS == 4, "each= counts a module's own pool");
+#define ETCS_WEB_EACH "7"
+#endif
+ETCS_WEB_TAKES("kb=3000 threads=5 pool=" ETCS_WEB_TEXT(DEFAULT_THREAD_POOL_THREADS)
+               " each=" ETCS_WEB_EACH " stack=" ETCS_WEB_TEXT(ETCS_WEB_STACK_KB))
 #endif
 
-#if defined(__EMSCRIPTEN__)
 /*
- * Browser line queue on MAIN so Module.ccall hits real symbols (not side-module
- * stubs). Polling + emscripten_sleep live in CommandExecutor's ReplLineSource
- * as *direct* calls from the main module -- ASYNCIFY cannot unwind through
- * WorkBundle's indirect Shell.ReadLine path (unreachable on rewind).
+ * WHAT IS TYPED ON THE PAGE. The page hands over a line; the thread at the
+ * prompt takes it (lsh::read_line, ShellProvider/Web/WebTerminal.h). A line
+ * that arrives is a crossing, so the thread asleep at the prompt wakes on it
+ * and nothing looks at the queue in between.
+ *
+ * The lines stay here after they are taken, for the arrow keys.
  */
-#include <deque>
-#include <mutex>
-#include <cstring>
 namespace {
-std::mutex g_etcs_web_line_mu;
-std::deque<std::string> g_etcs_web_lines;
+std::mutex              g_typed_mu;
+std::deque<std::string> g_typed;          // not taken yet
+std::deque<std::string> g_recall;         // every line, newest last
+size_t                  g_recall_at = 0;
+bool                    g_at_prompt = false;
+
+std::thread             g_script_thread;             // the start script's
+void                  (*g_let_go_of_root)() = nullptr;
+std::atomic<bool>       g_ending{false};             // etcs_web_end was asked for
 }
 extern "C" {
 
 EMSCRIPTEN_KEEPALIVE
-void etcs_web_shell_push_line(const char* line)
+void etcs_web_type_line(const char* line)
 {
     if (!line) return;
-    std::lock_guard<std::mutex> lock(g_etcs_web_line_mu);
-    g_etcs_web_lines.emplace_back(line);
+    {
+        std::lock_guard<std::mutex> lock(g_typed_mu);
+        g_typed.emplace_back(line);
+        if (*line && (g_recall.empty() || g_recall.back() != line)) g_recall.emplace_back(line);
+        if (g_recall.size() > 200) g_recall.pop_front();
+        g_recall_at = g_recall.size();
+    }
+    ETCS::Cross();
 }
 
+// The line `step` away from the one last shown; past the newest is empty.
 EMSCRIPTEN_KEEPALIVE
-int etcs_web_shell_try_pop_line(char* out, int cap)
+const char* etcs_web_recall_line(int step)
+{
+    static std::string held;
+    std::lock_guard<std::mutex> lock(g_typed_mu);
+    if (step < 0 && g_recall_at > 0)               --g_recall_at;
+    if (step > 0 && g_recall_at < g_recall.size()) ++g_recall_at;
+    held = g_recall_at < g_recall.size() ? g_recall[g_recall_at] : std::string();
+    return held.c_str();
+}
+
+// Ctrl+C, for what is running. With nothing running the prompt is what is up,
+// and a prompt with no other way back to it isn't ended.
+EMSCRIPTEN_KEEPALIVE
+void etcs_web_interrupt()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_typed_mu);
+        if (g_at_prompt) return;
+    }
+    global_signal_handler(SIGINT);
+}
+
+/*
+ * THE END OF THE RUN, where a process would leave main. A page can only drop a
+ * runtime's threads and hope, and a browser may keep a thread that is asleep in
+ * a wait, with the memory it sleeps on. So the runtime ends its own: every body
+ * hears the signal and closes, the scripts and the prompt are waited for, the
+ * Root goes, each module stops its threads, and the loader's go last.
+ *
+ * On a thread of its own, because it waits and the page's thread can't. When
+ * it is through, the page's thread lets the workers go and the document hears
+ * `etcsended`. Asked again, it goes on with the one end there is.
+ */
+EMSCRIPTEN_KEEPALIVE
+void etcs_web_end()
+{
+    if (g_ending.exchange(true)) return;
+    std::thread([]
+    {
+        ETCS::shutdown_detached_executors();
+        if (g_script_thread.joinable()) g_script_thread.join();
+#ifdef ETCS_REPL_SHELL
+        if (web_repl_thread().joinable()) web_repl_thread().join();
+#endif
+        ETCS::await_scopes_closed();
+        ETCS::PendingUnloadRegistry::getInstance().join_all();
+        if (g_let_go_of_root) g_let_go_of_root();
+        unload_modules();
+        ETCS::EventNode::getInstance().stream.stop();
+        ETCS::ThreadPool::getInstance().trigger_shutdown_drain();
+        emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(), [](void*)
+        {
+            EM_ASM({
+                PThread.terminateAllThreads();
+                window.dispatchEvent(new Event('etcsended'));
+            });
+        }, nullptr);
+    }).detach();
+}
+
+/*
+ * NOBODY WAITS FOR A RUNTIME THAT IS GONE. The page's thread always has one
+ * Atomics.waitAsync open on its own mailbox, and Firefox keeps the memory and
+ * the window of a wait that nobody wakes. So it is woken at both ends: when the
+ * run has ended, and when the page is closed, left or loaded again. A page the
+ * browser keeps for its back button (`persisted`) comes back and goes on.
+ *
+ * ABORT is what emscripten sets at an exit: a callback that comes after it does
+ * nothing, so the wait isn't opened again.
+ */
+static void wake_the_page_at_the_end()
+{
+    EM_ASM({
+        const wake = function (ev) {
+            if (ev.persisted) return;
+            ABORT = true;
+            Atomics.notify(HEAP32, _pthread_self() >> 2);
+        };
+        window.addEventListener('etcsended', wake);
+        window.addEventListener('pagehide', wake);
+    });
+}
+
+// The start script stopped with an error, or never began. The document hears
+// `etcsstopped`; the prompt is still there.
+static void start_script_stopped()
+{
+    if (!g_ending.load()) MAIN_THREAD_ASYNC_EM_ASM({ window.dispatchEvent(new Event('etcsstopped')); });
+}
+
+// The next line, if there is one. The caller sleeps on the crossing word.
+EMSCRIPTEN_KEEPALIVE
+int etcs_web_take_line(char* out, int cap)
 {
     if (!out || cap < 2) return 0;
-    std::lock_guard<std::mutex> lock(g_etcs_web_line_mu);
-    if (g_etcs_web_lines.empty()) return 0;
-    std::string line = std::move(g_etcs_web_lines.front());
-    g_etcs_web_lines.pop_front();
+    std::lock_guard<std::mutex> lock(g_typed_mu);
+    g_at_prompt = g_typed.empty();
+    if (g_at_prompt) return 0;
+    std::string line = std::move(g_typed.front());
+    g_typed.pop_front();
     if ((int)line.size() >= cap) line.resize((size_t)cap - 1);
     std::memcpy(out, line.data(), line.size());
     out[line.size()] = '\0';
     return 1;
+}
+
+/*
+ * THE NAVIGATOR'S MENU, AS BUTTONS, which terminal.js shows in its button view.
+ * Each carries the line it stands for, and pressing one types it.
+ */
+static void draw_menu(const std::vector<ReplMenuItem>& items)
+{
+    // One entry a line, its parts between tabs: none of them holds either.
+    auto* text = new std::string;
+    for (const auto& it : items)
+        *text += it.send + "\t" + it.label + "\t" + (it.args ? it.hint : std::string()) + "\n";
+    emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(), [](void* arg)
+    {
+        std::unique_ptr<std::string> menu(static_cast<std::string*>(arg));
+        EM_ASM({
+            const keys = document.getElementById('etcs-keys');
+            if (!keys) return;
+            keys.replaceChildren();
+            for (const row of UTF8ToString($0).trim().split('\n'))
+            {
+                const at = row.split('\t');
+                const key = document.createElement('button');
+                key.type = 'button';
+                key.dataset.line = at[0];
+                if (at[2]) key.dataset.more = at[2];
+                key.textContent = at[1];
+                keys.append(key);
+            }
+        }, menu->c_str());
+    }, text);
 }
 
 /*
@@ -125,7 +277,7 @@ EMSCRIPTEN_KEEPALIVE
 int etcs_web_call(const char* name, const char* work, const char* args)
 {
     if (!name || !*name || !work || !*work) return 0;
-    if (!ETCS::EventNode::alive()) return 0;
+    if (g_ending.load() || !ETCS::EventNode::alive()) return 0;
 
     auto bound = ETCS::live_global(name);
     if (!bound)
@@ -168,139 +320,92 @@ int etcs_web_call(const char* name, const char* work, const char* args)
 }
 
 /*
- * ── the terminal's output, in chunks rather than in lines ────────────────
+ * ── what the runtime prints ──────────────────────────────────────────────
  *
- * A LINE OF LOG USED TO COST A CROSS-THREAD PROXY AND A REFLOW. Every
- * ETCS_LOG reaching the browser went through MAIN_THREAD_EM_ASM, which BLOCKS
- * the calling thread until the main thread runs the body; then the page
- * postMessage'd it to the terminal frame, which built spans for it, appended
- * them to a live document and read scrollHeight to follow the tail -- a forced
- * synchronous layout, per line. Boot prints several thousand lines (the
- * manifest handshake alone is ~900 rows per module), so the terminal was not
- * showing the boot, it was pacing it.
+ * A WRITE IS AN APPEND. Printing through the page costs the printing thread a
+ * turn of the page's own thread, per line, and a start prints thousands. So
+ * std::cout and std::cerr append to one string, and the first append after the
+ * string was last taken asks the page's thread, once, to come and take it. What
+ * is written until it comes goes in the same piece. With nothing printed nobody
+ * asks and nobody looks.
  *
- * SO THE WRITERS ONLY ACCUMULATE. Appending to a string under a mutex is what
- * a write costs now -- no proxy, no DOM, no layout. The page drains the buffer
- * on its own clock (etcs_web_shell_drain) and hands the whole chunk to the
- * terminal in one go, so a hundred lines that arrive inside one frame are one
- * postMessage and one reflow instead of a hundred of each.
+ * THE TERMINAL IS A SHELL'S (ShellProvider/Web/WebTerminal.h). It hands over
+ * where to put the text when it opens (etcs_web_terminal) and gets everything
+ * printed before that in its first piece. A runtime with no terminal keeps the
+ * newest megabyte.
  *
- * AND IT STILL PUSHES IF NOBODY PULLS. A page that does not drain -- an older
- * copy of the shell page, or one whose timer has stopped -- would otherwise
- * accumulate silently, so a write that finds no recent pull falls back to the
- * old proxied push. That is the only path that still pays per write, and only
- * for as long as nothing is draining.
- *
- * THE LOCK IS NEVER HELD ACROSS THE PROXY. MAIN_THREAD_EM_ASM waits for the
- * main thread, and the main thread's drain wants this same mutex: holding it
- * over the push is a deadlock with a real path to it. The chunk is swapped out
- * under the lock and pushed after it is released.
+ * std::cerr goes to the browser's console as well, for the last words of a
+ * process that is about to stop.
  */
 namespace {
-std::mutex  g_shell_out_mu;
-std::string g_shell_out;
-double      g_shell_last_pull = 0.0;   // emscripten_get_now() of the last drain
+using TerminalWrite = void (*)(const char* text, int size);
 
-// How stale a pull has to be before a writer decides nobody is draining, and
-// how much may pile up before it pushes anyway (a hidden tab's timers are
-// throttled, not stopped, so this is a ceiling and not the usual path).
-constexpr double  SHELL_PULL_STALE_MS = 750.0;
-constexpr size_t  SHELL_HARD_CAP      = 1u << 20;
-}
+constexpr size_t PRINTED_CAP = 1u << 20;
+std::mutex    g_printed_mu;
+std::string   g_printed;
+TerminalWrite g_terminal = nullptr;
+bool          g_take_asked = false;
 
-namespace {
-/*
- * Append, and push only if nobody is draining. The one place that decides,
- * shared by the stdout redirect and by etcs_web_shell_write -- two callers
- * with the same question.
- */
-void shell_out_append(const char* text, size_t n)
+void take_printed(void*)
 {
-    if (!text || n == 0) return;
-    std::string chunk;
+    std::string   text;
+    TerminalWrite terminal;
     {
-        std::lock_guard<std::mutex> lock(g_shell_out_mu);
-        g_shell_out.append(text, n);
-        const double now = emscripten_get_now();
-        const bool nobody_pulling = (now - g_shell_last_pull) > SHELL_PULL_STALE_MS;
-        if (!nobody_pulling && g_shell_out.size() < SHELL_HARD_CAP) return;
-        chunk.swap(g_shell_out);
+        std::lock_guard<std::mutex> lock(g_printed_mu);
+        text.swap(g_printed);
+        g_take_asked = false;
+        terminal = g_terminal;
     }
-    MAIN_THREAD_EM_ASM({
-        var t = UTF8ToString($0);
-        if (typeof window.etcsTermWrite === 'function')
-            window.etcsTermWrite(t);
-        else if (typeof Module !== 'undefined' && Module.print)
-            Module.print(t);
-    }, chunk.c_str());
+    if (terminal && !text.empty()) terminal(text.data(), static_cast<int>(text.size()));
 }
 
-/*
- * ── std::cout, into the same buffer ──────────────────────────────────────
- *
- * AND THIS IS THE ONE THAT MATTERED. ETCS_LOG's default sink is std::cout and
- * it flushes per line (Log.h says why: one line, one write, so a transcript
- * cannot interleave mid-line). Under emscripten that flush is a write to
- * stdout, stdout is emscripten's `out()`, and out() calls Module.print -- and
- * from a pthread the whole path is PROXIED TO THE MAIN THREAD, which blocks
- * the logging thread until the main thread gets a turn. Measured: the boot
- * script's output arrived at a flat ~54 lines a second, about 18ms each --
- * one main-thread turn per line -- and the paint page took ~60s to draw a
- * canvas the runtime had finished building in 0.6s. The terminal was not
- * showing the boot, it was pacing it.
- *
- * So cout goes here instead: an append under a mutex, no FS, no proxy, no DOM.
- * The page drains it (etcs_web_shell_drain) and hands the terminal one chunk
- * per tick. Nothing about WHAT is logged changes, and the per-line flush stays
- * exactly as atomic as it was -- a flush now costs a string append.
- *
- * stderr is left alone: it is rare, it is what an abort has time to say, and a
- * buffered channel is the wrong place for the last words of a dying process.
- */
-class ShellOutBuf : public ::std::streambuf
+void print(const char* text, size_t n)
 {
+    {
+        std::lock_guard<std::mutex> lock(g_printed_mu);
+        g_printed.append(text, n);
+        if (g_printed.size() > PRINTED_CAP) g_printed.erase(0, g_printed.size() - PRINTED_CAP);
+        if (!g_terminal || g_take_asked) return;
+        g_take_asked = true;
+    }
+    emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+                           take_printed, nullptr);
+}
+
+class PrintBuf : public ::std::streambuf
+{
+public:
+    explicit PrintBuf(FILE* also = nullptr) : also_(also) {}
 protected:
     int overflow(int c) override
     {
         if (c == traits_type::eof()) return traits_type::not_eof(c);
         const char ch = static_cast<char>(c);
-        shell_out_append(&ch, 1);
+        xsputn(&ch, 1);
         return c;
     }
     ::std::streamsize xsputn(const char* s, ::std::streamsize n) override
     {
-        shell_out_append(s, static_cast<size_t>(n));
+        print(s, static_cast<size_t>(n));
+        if (also_) ::std::fwrite(s, 1, static_cast<size_t>(n), also_);
         return n;
     }
+private:
+    FILE* also_;
 };
 }
 
-extern "C" EMSCRIPTEN_KEEPALIVE
-const char* etcs_web_shell_drain()
-{
-    // MAIN THREAD ONLY, and the string outlives the call because ccall's
-    // 'string' return copies it out before anything can run again here.
-    static std::string held;
-    std::lock_guard<std::mutex> lock(g_shell_out_mu);
-    held.swap(g_shell_out);
-    g_shell_out.clear();
-    g_shell_last_pull = emscripten_get_now();
-    return held.c_str();
-}
-
-/*
- * The explicit write, through the same buffer as everything else. The fallback
- * push inside shell_out_append is MAIN_THREAD_EM_ASM and not EM_ASM for the
- * reason it always was: callers include the REPL thread, EM_ASM runs in the
- * CALLING thread's JS scope, and a Worker's scope has no document, no window
- * and no etcsTermWrite -- output would land in a Worker console nobody reads
- * while the terminal sat empty.
- */
 EMSCRIPTEN_KEEPALIVE
-void etcs_web_shell_write(const char* text)
+void etcs_web_terminal(TerminalWrite terminal)
 {
-    if (!text) return;
-    shell_out_append(text, ::std::strlen(text));
+    {
+        std::lock_guard<std::mutex> lock(g_printed_mu);
+        g_terminal = terminal;
+        if (!terminal || g_take_asked) return;
+        g_take_asked = true;
+    }
+    emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+                           take_printed, nullptr);
 }
 
 } // extern "C"
@@ -308,17 +413,13 @@ void etcs_web_shell_write(const char* text)
 
 static int run(int argc, char* argv[])
 {
-#if defined(__EMSCRIPTEN__)
-    /*
-     * BEFORE ANYTHING LOGS. Redirecting cout is what takes the per-line proxy
-     * off every ETCS_LOG in the process (see ShellOutBuf); doing it after
-     * shell_startup would leave the first few hundred lines on the slow path,
-     * and those are the ones somebody is watching for.
-     */
-    static ShellOutBuf etcs_web_cout_buf;
-    ::std::cout.rdbuf(&etcs_web_cout_buf);
+#if !defined(__EMSCRIPTEN__)
+    // ace's questions for the loader that holds the key (core/Trust.h). Before
+    // anything starts: they load no module and print one answer.
+    if (const int rc = ETCS::trust::cli(argc, argv); rc >= 0) return rc;
 #endif
     shell_startup();
+    ETCS::trust::untrusted_banner();                // an untrusted build says so first (core/Trust.h)
 #if defined(__EMSCRIPTEN__)
     /*
      * STATIC HERE, because main() does not outlive the session in a browser.
@@ -333,7 +434,9 @@ static int run(int argc, char* argv[])
      */
     static ETCS::SignalContext ctx;
     ctx.setParent(&ETCS::RootSignalContext());
-    static ETCS::Root root(ctx);
+    static std::optional<ETCS::Root> held;
+    ETCS::Root& root = held.emplace(ctx);
+    g_let_go_of_root = [] { held.reset(); };
     static ETCS::ExecSource loader{"(loader)", 0};
     static ETCS::ExecutionContext env(&root, &ctx);
 #else
@@ -342,13 +445,9 @@ static int run(int argc, char* argv[])
 #if defined(__EMSCRIPTEN__)
     // 1) Bind modules on THIS thread via attachModule (no ChangeModuleEvent).
     //    Ordering thread is still deferred — no concurrent LoaderStream consumer.
-    etcs_web_trace("[trace] before preload_web_modules");
     ETCS::preload_web_modules(ctx);
-    etcs_web_trace("[trace] after preload_web_modules");
     // 2) Then arm ThreadPool workers + loader ordering thread for the rest of the run.
-    etcs_web_trace("[trace] before etcs_boot_runtime_threads");
     etcs_boot_runtime_threads();
-    etcs_web_trace("[trace] after etcs_boot_runtime_threads");
 #endif
     // drive_main_loop_then_exit (CommandExecutor.h) is what every path through
     // main() funnels through so that, once whichever top-level loop
@@ -360,6 +459,13 @@ static int run(int argc, char* argv[])
     // process exits, exactly once, regardless of which branch ran. It
     // takes ctx explicitly now rather than closing over it, since it no
     // longer lives here as a local lambda.
+    // A re-sync's restart (core/Trust.h): etcs --resynced <kernel> ...
+    if (argc >= 3 && std::string_view(argv[1]) == "--resynced")
+    {
+        ETCS::trust::resync_notice(std::string("re-synced to ") + argv[2] + ".");
+        argv += 2;
+        argc -= 2;
+    }
     if (argc < 2)
     {
         // ── No script given ───────────────────────────────────────────────────
@@ -368,7 +474,6 @@ static int run(int argc, char* argv[])
         // wait_for_environment_drain returns immediately (see its own comment,
         // CommandExecutor.h, on why an empty registry is correct-and-trivial,
         // not an error) -- this is a legitimate, if uninteresting, no-op.
-        etcs_web_trace("[trace] before drive_main_loop_then_exit");
         return drive_main_loop_then_exit(ctx, 0);
     }
     // ── Script file mode ──────────────────────────────────────────────────────
@@ -382,7 +487,8 @@ static int run(int argc, char* argv[])
             std::cerr << COLOR_WARN << "etcs: -q requires a script file argument" << COLOR_RESET << "\n";
             return 1;
         }
-        ETCS::log_enabled.store(false, std::memory_order_relaxed);
+        // `log all file`, ahead of the script. `log all term` brings them back.
+        ETCS::set_log_destination(true);
         // Shift args down
         argv++;
         argc--;
@@ -408,6 +514,26 @@ static int run(int argc, char* argv[])
         argc -= 2;
     }
 
+    // ── Resume ────────────────────────────────────────────────────────────
+    // etcs --resume <script.etcs> [name=RID ...]
+    //
+    // Run the same start script, and let what was kept of its last run be put
+    // back where the script says so: a stream from what kept it to a Shell
+    // (Shell::Resume). Nothing here knows what keeps it. Without the flag that
+    // line does nothing and the script starts a new run.
+    if (argc >= 2 && std::string_view(argv[1]) == "--resume")
+    {
+        if (argc < 3)
+        {
+            std::cerr << COLOR_WARN << "etcs: --resume requires a script file argument"
+                      << COLOR_RESET << "\n";
+            return 1;
+        }
+        ETCS::getLoader().resume = true;
+        argv++;
+        argc--;
+    }
+
     // A socket with no script is legitimate: an empty runtime that waits to
     // be told what to do.
     if (argc < 2)
@@ -422,6 +548,8 @@ static int run(int argc, char* argv[])
                   << filepath << "'" << COLOR_RESET << "\n";
         return drive_main_loop_then_exit(ctx, 1);
     }
+
+    ETCS::getLoader().start_scripts = ETCS::start_scripts_of(filepath);
 
     ETCS::ExecutionContext script_ctx;
     script_ctx.sig = &ctx;
@@ -512,9 +640,10 @@ static int run(int argc, char* argv[])
      * built. Running the script off that thread makes the blocking form correct
      * again, and a script that returns immediately is unaffected.
      *
-     * Detached rather than joined for the same reason: joining would put the wait
-     * back on the main thread. The runtime outlives main() here (see the static
-     * context above), so the thread keeps its script's entities alive.
+     * Not joined here for the same reason: joining would put the wait back on
+     * the main thread. The runtime outlives main() here (see the static context
+     * above), so the thread keeps its script's entities alive. The end of the
+     * run waits for it (etcs_web_end).
      *
      * Modules are already open and the pool is already armed at this point.
      */
@@ -523,12 +652,16 @@ static int run(int argc, char* argv[])
         static std::ifstream s_script_file(std::move(file));
         static ETCS::ExecutionContext s_script_ctx = script_ctx;
         ETCS_LOG("ETCS", "[trace] handing '" << s_script_path << "' to a worker");
-        std::thread([]() {
+        g_script_thread = std::thread([]() {
             ETCS_LOG("ETCS", "[trace] web script thread: entered for '" << s_script_path << "'");
             try
             {
-                ETCS::run_script(s_script_file, s_script_path, s_script_ctx);
-                ETCS_LOG("ETCS", "[trace] web script thread: '" << s_script_path << "' returned");
+                ETCS::carry(ETCS::main_script(s_script_file, s_script_path, s_script_ctx, [](ETCS::ExecuteStatus how)
+                {
+                    ETCS_LOG("ETCS", "[trace] web script thread: '" << s_script_path << "' returned");
+                    if (how != ETCS::ExecuteStatus::Ok) start_script_stopped();
+                }));
+                ETCS::DetachedRegistry::getInstance().join_main();
             }
             catch (const std::exception& ex)
             {
@@ -542,29 +675,90 @@ static int run(int argc, char* argv[])
                 ETCS_LOG("ETCS", "web script thread: '" << s_script_path
                          << "' threw a non-std exception.");
             }
-        }).detach();
+        });
     }
-#else
-    ETCS::run_script(file, filepath, script_ctx);
-#endif
-    // A prompt or a control socket goes on after a Ctrl+C that ended the
-    // script, so there the flag is cleared. With neither, that Ctrl+C was for
-    // the whole runtime, and whatever the script left running hears it too.
-#ifdef ETCS_REPL_SHELL
-    g_sig_int = 0;
-#else
-    if (!listen_path.empty()) g_sig_int = 0;
-#endif
-    // Drop into whichever top-level loop applies after script completion or
-    // interruption.
     return drive_main_loop_then_exit(ctx, 0, listen_path);
+#else
+    /*
+     * THIS THREAD MAKES WHAT THE SCRIPT MAKES BEFORE ITS FIRST DETACH, AND THEN
+     * GOES ON WITH THAT DETACHED SCRIPT. What is left of the first one goes on on
+     * another thread, and so does what comes after it. A window belongs to the
+     * thread that made it, so the script that holds one is detached first.
+     */
+    int code = 0;
+    ETCS::carry(ETCS::main_script(file, filepath, script_ctx, [&](ETCS::ExecuteStatus how)
+    {
+        // A prompt or a control socket goes on after a Ctrl+C that ended the
+        // script, so there the flag is cleared. With neither, that Ctrl+C was for
+        // the whole runtime, and whatever the script left running hears it too.
+#ifdef ETCS_REPL_SHELL
+        g_sig_int = 0;
+#else
+        if (!listen_path.empty()) g_sig_int = 0;
+#endif
+        // A script that could not run to its end is a failure. One that was told to
+        // stop (Vanished) or asked to (Exit) is not.
+        const bool failed = how == ETCS::ExecuteStatus::Error || how == ETCS::ExecuteStatus::Unmet
+                         || how == ETCS::ExecuteStatus::Fatal;
+        code = drive_main_loop_then_exit(ctx, failed ? 1 : 0, listen_path);
+    }));
+    ETCS::DetachedRegistry::getInstance().join_main();
+    return code;
+#endif
 }
+
+#if defined(__EMSCRIPTEN__)
+/*
+ * main RETURNS AT ONCE AND THE RUN BEGINS WHEN ITS FILES ARE HERE. The page
+ * gives the arguments a command line would (Module.arguments); the script
+ * among them is what WebStart reads.
+ */
+int main(int argc, char* argv[])
+{
+    static PrintBuf printed;
+    static PrintBuf also_console(stderr);
+    ::std::cout.rdbuf(&printed);
+    ::std::cerr.rdbuf(&also_console);
+    repl_menu_drawer = &draw_menu;
+    wake_the_page_at_the_end();
+
+    static std::vector<std::string> args(argv, argv + argc);
+    std::string script;
+    for (size_t i = 1; i < args.size() && script.empty(); ++i)
+        if (args[i][0] != '-') script = args[i];
+
+    WebStart::With(script, []
+    {
+        static std::vector<char*> argv_;
+        for (auto& a : args) argv_.push_back(a.data());
+        argv_.push_back(nullptr);
+        if (run(static_cast<int>(args.size()), argv_.data()) != 0) start_script_stopped();
+    });
+    return 0;
+}
+#else
+#ifdef _WIN32
+// The console as the runtime writes to it: UTF-8, and colour by its escapes,
+// which it takes once it is asked. At the end it is as it was.
+struct ConsoleText
+{
+    HANDLE     out  = GetStdHandle(STD_OUTPUT_HANDLE);
+    UINT       page = GetConsoleOutputCP();
+    DWORD      mode = 0;
+    const bool is   = GetConsoleMode(out, &mode) != 0;
+    ConsoleText()  { if (is) { SetConsoleOutputCP(CP_UTF8); SetConsoleMode(out, mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING); } }
+    ~ConsoleText() { if (is) { SetConsoleOutputCP(page);    SetConsoleMode(out, mode); } }
+};
+#endif
 
 int main(int argc, char* argv[])
 {
-    const int code = run(argc, argv);
-#if !defined(__EMSCRIPTEN__)
-    unload_modules();   // every Root is gone; the page's runtime outlives main
+#ifdef _WIN32
+    const ConsoleText console;
 #endif
+    const int code = run(argc, argv);
+    unload_modules();   // every Root is gone
+    ETCS::trust::resync_exec();   // a re-sync ended this session: its successor starts in its place
     return code;
 }
+#endif

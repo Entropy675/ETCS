@@ -1,6 +1,7 @@
 #include "../ETCS.h"
 #include "../core/SharedPage.h"
 #include "../core/LMAXSequentialSharedPage.h"
+#include "BurstFrames.h"
 #include <thread>
 #include <vector>
 #include <atomic>
@@ -167,6 +168,7 @@ static void execute_mixed_traffic_test(
     std::atomic<bool>     test_running{true};
     std::atomic<uint64_t> total_consumed{0};
     std::atomic<uint64_t> grand_total_expected{0};
+    BurstFrames           arrived(total_producers);
 
     // ── per-window snapshot state ─────────────────────────────────────────────
     struct WindowSnapshot
@@ -232,6 +234,7 @@ static void execute_mixed_traffic_test(
             const ETCS::LBuffer* r = ring->acquireRead(expected);
             if (!r) { ETCS::LMAXSequentialSharedPage::relax(retry); continue; }
             retry = 0;
+            arrived.read(*r);
             ring->markConsumed(expected);
             ++expected;
             total_consumed.fetch_add(1, std::memory_order_relaxed);
@@ -245,6 +248,7 @@ static void execute_mixed_traffic_test(
             const ETCS::LBuffer* r = ring->acquireRead(expected);
             if (!r) { ETCS::LMAXSequentialSharedPage::relax(retry); continue; }
             retry = 0;
+            arrived.read(*r);
             ring->markConsumed(expected);
             ++expected;
             total_consumed.fetch_add(1, std::memory_order_relaxed);
@@ -278,7 +282,7 @@ static void execute_mixed_traffic_test(
                 }
 
                 auto t0 = std::chrono::high_resolution_clock::now();
-                ETCS::LBuffer b; b << i << e;
+                ETCS::LBuffer b; b << i << (e - 1);
                 int retry = 0;
                 while (ring->write(static_cast<uint64_t>(i + 1), b) == UINT64_MAX)
                     ETCS::LMAXSequentialSharedPage::relax(retry);
@@ -382,6 +386,7 @@ static void execute_mixed_traffic_test(
 
     TEST("mixed traffic: all writes consumed",
          total_consumed.load() == grand_total_expected.load());
+    TEST("mixed traffic: every frame is its writer's next", arrived.asWritten());
 }
 
 static void test_mixed_traffic(
@@ -407,6 +412,8 @@ static void execute_burst_aware_scaling_test(ETCS::MemoryArena& arena, long long
     std::atomic<bool>     test_running{true};
     std::atomic<uint64_t> total_expected_writes{0};
     std::atomic<uint64_t> total_consumed{0};
+    BurstFrames           arrived(threshold + gap);
+    std::vector<int>      sent(threshold + gap, 0);   // by writer: its numbers run on from phase to phase
 
     // 2. Continuous Consumer (Background)
     // Now uses progressive backoff to prevent CPU starvation when the ring is empty
@@ -425,6 +432,7 @@ static void execute_burst_aware_scaling_test(ETCS::MemoryArena& arena, long long
             }
 
             retry = 0; // Reset backoff counter after a successful read
+            arrived.read(*r);
             ring->markConsumed(expected);
             ++expected;
             total_consumed.fetch_add(1, std::memory_order_relaxed);
@@ -452,8 +460,10 @@ static void execute_burst_aware_scaling_test(ETCS::MemoryArena& arena, long long
         for (int i = 0; i < phase_producer_count; ++i) 
         {
             int events_for_this_thread = std::max(1000, BASE_EVENTS - (i * EVENT_STEP));
+            const int first = sent[i];
+            sent[i] += events_for_this_thread;
 
-            producers.emplace_back([&, i, events_for_this_thread]() {
+            producers.emplace_back([&, i, first, events_for_this_thread]() {
                 pin_thread((i % (get_core_count() - 1)) + 1); 
 
                 std::random_device rd;
@@ -481,7 +491,7 @@ static void execute_burst_aware_scaling_test(ETCS::MemoryArena& arena, long long
                     }
 
                     ETCS::LBuffer b;
-                    b << i << e;
+                    b << i << (first + e - 1);
                     
                     int retry = 0;
                     // 3. Optimized Producer Backoff
@@ -536,6 +546,7 @@ static void execute_burst_aware_scaling_test(ETCS::MemoryArena& arena, long long
     consumer.join();
     
     TEST("intermittent scaling: all writes consumed", total_consumed.load() == total_expected_writes.load());
+    TEST("intermittent scaling: every frame is its writer's next", arrived.asWritten());
 }
 
 
@@ -548,6 +559,8 @@ static void execute_dynamic_scaling_test(ETCS::MemoryArena& arena, long long slo
     std::atomic<bool>     test_running{true};
     std::atomic<uint64_t> total_expected_writes{0};
     std::atomic<uint64_t> total_consumed{0};
+    BurstFrames           arrived(8);
+    std::vector<int>      sent(8, 0);     // by writer: its numbers run on from phase to phase
 
     // 1. Start continuous consumer
     std::thread consumer([&]() {
@@ -562,6 +575,7 @@ static void execute_dynamic_scaling_test(ETCS::MemoryArena& arena, long long slo
                 std::this_thread::yield();
                 continue;
             }
+            arrived.read(*r);
             ring->markConsumed(expected);
             ++expected;
             total_consumed.fetch_add(1, std::memory_order_relaxed);
@@ -596,13 +610,15 @@ static void execute_dynamic_scaling_test(ETCS::MemoryArena& arena, long long slo
         {
             int events_for_this_thread = BASE_EVENTS - (i * EVENT_STEP);
             if (events_for_this_thread < 1000) events_for_this_thread = 1000;
+            const int first = sent[i];
+            sent[i] += events_for_this_thread;
 
-            producers.emplace_back([&, i, events_for_this_thread]() {
+            producers.emplace_back([&, i, first, events_for_this_thread]() {
                 pin_thread((i % (get_core_count() - 1)) + 1); 
                 
                 for (int e = 0; e < events_for_this_thread; ++e) {
                     ETCS::LBuffer b;
-                    b << i << e;
+                    b << i << (first + e);
                     int retry = 0;
                     
                     while (ring->write(static_cast<uint64_t>(i + 1), b) == UINT64_MAX) {
@@ -669,6 +685,7 @@ static void execute_dynamic_scaling_test(ETCS::MemoryArena& arena, long long slo
               << " | Consumed: " << formatWithCommas(final_consumed) << RESET << "\n";
 
     TEST("dynamic scaling: all dynamically generated writes successfully consumed", final_consumed == final_expected);
+    TEST("dynamic scaling: every frame is its writer's next", arrived.asWritten());
 }
 
 static void test_execute_burst_aware_scaling(ETCS::MemoryArena& arena, long long small = ETCS_RING_SMALL_SLOTS, long long large = ETCS_RING_LARGE_SLOTS, int threshold = ETCS_RING_LARGE_THRESHOLD)
@@ -1342,7 +1359,8 @@ static void test_multi_producer(ETCS::MemoryArena& arena)
     TEST("frameCount matches total writes",
          ring->frameCount() == static_cast<uint64_t>(TOTAL));
 
-    int consumed = 0;
+    int         consumed = 0;
+    BurstFrames arrived(PRODUCERS);
     for (uint64_t s = 0; s < static_cast<uint64_t>(TOTAL); ++s)
     {
         const ETCS::LBuffer* r = nullptr;
@@ -1352,9 +1370,10 @@ static void test_multi_producer(ETCS::MemoryArena& arena)
             if (std::chrono::steady_clock::now() > deadline) break;
             std::this_thread::yield();
         }
-        if (r) { ring->markConsumed(s); ++consumed; }
+        if (r) { arrived.read(*r); ring->markConsumed(s); ++consumed; }
     }
     TEST("all frames consumed in strict sequence order", consumed == TOTAL);
+    TEST("every frame is its writer's next", arrived.asWritten());
 }
 
 static void test_writer_rid_preserved(ETCS::MemoryArena& arena)
@@ -1394,6 +1413,7 @@ static void test_lmax_blast_strict_consumer(ETCS::MemoryArena& arena, int TOTAL 
 
     std::atomic<bool> start_flag{false};
     std::atomic<int>  total_consumed{0};
+    BurstFrames       arrived(PRODUCERS);
 
     std::thread consumer([&]() {
         pin_thread(0);
@@ -1407,6 +1427,7 @@ static void test_lmax_blast_strict_consumer(ETCS::MemoryArena& arena, int TOTAL 
                 std::this_thread::yield();
                 continue;
             }
+            arrived.read(*r);
             ring->markConsumed(expected);
             ++expected;
             total_consumed.fetch_add(1, std::memory_order_relaxed);
@@ -1441,6 +1462,7 @@ static void test_lmax_blast_strict_consumer(ETCS::MemoryArena& arena, int TOTAL 
 
     TEST("blast: all messages consumed in strict order",
          total_consumed.load() == EFFECTIVE_TOTAL);
+    TEST("blast: every frame is its writer's next", arrived.asWritten());
     std::cout << "  [INFO] " << EFFECTIVE_TOTAL << " messages in "
               << std::fixed << std::setprecision(3) << ms << "ms ("
               << ns << " ns) — " << static_cast<long long>(ops) << " ops/sec\n";
@@ -1472,6 +1494,7 @@ static void test_tuned_ring(ETCS::MemoryArena& arena, int PRODUCERS, int TOTAL =
     // Functional stress: all messages arrive in order
     std::atomic<bool> start_flag{false};
     std::atomic<int>  total_consumed{0};
+    BurstFrames       arrived(PRODUCERS);
 
     std::thread consumer([&]() {
         pin_thread(0);
@@ -1485,6 +1508,7 @@ static void test_tuned_ring(ETCS::MemoryArena& arena, int PRODUCERS, int TOTAL =
                 std::this_thread::yield();
                 continue;
             }
+            arrived.read(*r);
             ring->markConsumed(expected);
             ++expected;
             total_consumed.fetch_add(1, std::memory_order_relaxed);
@@ -1519,6 +1543,7 @@ static void test_tuned_ring(ETCS::MemoryArena& arena, int PRODUCERS, int TOTAL =
 
     TEST("tuned ring: all messages consumed in strict order",
          total_consumed.load() == TOTAL);
+    TEST("tuned ring: every frame is its writer's next", arrived.asWritten());
     std::cout << "  [INFO] " << formatWithCommas(TOTAL) << " messages in "
               << std::fixed << std::setprecision(3) << ms << "ms — "
               << formatWithCommas(static_cast<long long>(ops)) << " ops/sec\n";

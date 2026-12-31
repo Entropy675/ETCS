@@ -199,6 +199,206 @@ int main(int argc, char** argv)
         std::cout << "Pixel stream readback OK -- CPU raster and compositing verified.\n";
     }
 
+    // --- a still view is asked to change ----------------------------------
+    // Nothing here moves by itself, so a camera draws again only because
+    // something said its picture is old: first the scene it looks at, then the
+    // camera's own background. Each is one pixel that has to come out different.
+    {
+        ETCS::Entity* probe  = ETCS::spawn_entity("ProbeProvider", "PixelProbe", env, loader);
+        ETCS::Entity* world  = ETCS::spawn_entity("RenderProvider", "Scene3D", env, loader);
+        ETCS::Entity* eye    = ETCS::spawn_entity("RenderProvider", "Camera3D", env, loader);
+        ETCS::Entity* target = ETCS::spawn_entity("RenderProvider", "ImageSurface", env, loader);
+        if (!probe || !world || !eye || !target)
+        {
+            std::cerr << "FAIL: could not spawn a camera and a scene\n";
+            return 1;
+        }
+        world->call("Scene3D.Create", "2.0 2.0 2.0", ctx);
+        world->call("Scene3D.SetColor", "0.9 0.1 0.1 1.0", ctx);
+        eye->call("Camera3D.Create", "64 64", ctx);
+        eye->call("Camera3D.SetBackground", "0.0 0.0 1.0 1.0", ctx);
+        eye->call("Camera3D.LookAt", "0.0 0.0 -6.0 0.0 0.0 0.0", ctx);
+        eye->call("Camera3D.SetLens", "60.0 0.1 100.0", ctx);
+        eye->call("Camera3D.SetScene", std::to_string(world->getRID()).c_str(), ctx);
+        target->call("ImageSurface.Create", "64 64", ctx);
+
+        const std::string into = std::to_string(target->getRID());
+        auto drawn = [&](const char* at) -> std::string
+        {
+            eye->call("Camera3D.Draw", into.c_str(), ctx);
+            probe->call(target, ETCS::Buffer("ImageSurface.ProducePixels"),
+                        ETCS::Buffer("PixelProbe.ConsumePixels"), ETCS::Buffer(""), ctx);
+            ETCS::Buffer io((into + " " + at).c_str());
+            probe->call("PixelProbe.At", io, ctx);
+            return io.toString();
+        };
+        // Drawn until it is still, so that what follows is the only news.
+        for (int i = 0; i < 3; ++i) (void)drawn("32 32");
+        const std::string box = drawn("32 32"), sky = drawn("2 2");
+        world->call("Scene3D.SetColor", "0.1 0.9 0.1 1.0", ctx);
+        const std::string box2 = drawn("32 32");
+        eye->call("Camera3D.SetBackground", "1.0 1.0 0.0 1.0", ctx);
+        const std::string sky2 = drawn("2 2");
+
+        const bool ok = box != sky && box != box2 && sky2 == "255 255 0 255";
+        std::cout << (ok ? "  ok   " : "  FAIL ") << "a still view draws a change: box " << box
+                  << " -> " << box2 << ", behind it " << sky << " -> " << sky2 << "\n";
+        target->call("ImageSurface.Delete", "", ctx);
+        eye->call("Camera3D.Delete", "", ctx);
+        world->call("Scene3D.Delete", "", ctx);
+        probe->call("PixelProbe.Delete", "", ctx);
+        if (!ok) return 1;
+    }
+
+    // --- level surfaces, the higher order seen ----------------------------
+    // A floor's edge and the wall under it, on one plane, seen over another
+    // floor that runs on under the eye. From eyes that move a little, every
+    // pixel of the part they share is the one of the higher order.
+    {
+        ETCS::Entity* probe  = ETCS::spawn_entity("ProbeProvider", "PixelProbe", env, loader);
+        ETCS::Entity* world  = ETCS::spawn_entity("RenderProvider", "Scene3D", env, loader);
+        ETCS::Entity* eye    = ETCS::spawn_entity("RenderProvider", "Camera3D", env, loader);
+        ETCS::Entity* target = ETCS::spawn_entity("RenderProvider", "ImageSurface", env, loader);
+        ETCS::Entity* floor  = world ? ETCS::make_typed_child("RenderProvider", "Scene3D", world, loader) : nullptr;
+        ETCS::Entity* wall   = world ? ETCS::make_typed_child("RenderProvider", "Scene3D", world, loader) : nullptr;
+        if (!probe || !eye || !target || !floor || !wall)
+        {
+            std::cerr << "FAIL: could not spawn a floor and a wall\n";
+            return 1;
+        }
+        world->call("Scene3D.Create", "100.0 0.5 100.0", ctx);
+        world->call("Scene3D.SetPosition", "0.0 -2.75 0.0", ctx);
+        world->call("Scene3D.SetColor", "0.2 0.2 0.9 1.0", ctx);
+        floor->call("Scene3D.Create", "100.0 0.5 49.0", ctx);        // its top at 0, its edge at z 51
+        floor->call("Scene3D.SetPosition", "0.0 2.5 75.5", ctx);
+        floor->call("Scene3D.SetColor", "0.9 0.1 0.1 1.0", ctx);
+        wall->call("Scene3D.Create", "100.0 2.5 0.3", ctx);          // its face at z 51 too, up into the floor's edge
+        wall->call("Scene3D.SetPosition", "0.0 1.49 51.15", ctx);
+        wall->call("Scene3D.SetColor", "0.1 0.9 0.1 1.0", ctx);
+        eye->call("Camera3D.Create", "160 90", ctx);
+        eye->call("Camera3D.SetLens", "60.0 0.05 400.0", ctx);
+        eye->call("Camera3D.SetScene", std::to_string(world->getRID()).c_str(), ctx);
+        target->call("ImageSurface.Create", "160 90", ctx);
+        const std::string into = std::to_string(target->getRID());
+        // Over ten eyes, how many of the pixels on the shared strip are red, how many green.
+        auto seen = [&](int& red, int& green)
+        {
+            red = green = 0;
+            for (int i = 0; i < 10; ++i)
+            {
+                char at[96];
+                const double x = 3.0 + 0.013 * i, z = 46.0 + 0.007 * i;
+                std::snprintf(at, sizeof at, "%.3f 0.400 %.3f %.3f -0.250 51.0", x, z, x + 1.5);
+                eye->call("Camera3D.LookAt", at, ctx);
+                eye->call("Camera3D.Draw", into.c_str(), ctx);
+                probe->call(target, ETCS::Buffer("ImageSurface.ProducePixels"),
+                            ETCS::Buffer("PixelProbe.ConsumePixels"), ETCS::Buffer(""), ctx);
+                for (int px = 40; px < 120; px += 2)
+                    for (int py = 44; py < 47; ++py)
+                    {
+                        ETCS::Buffer io((into + " " + std::to_string(px) + " " + std::to_string(py)).c_str());
+                        probe->call("PixelProbe.At", io, ctx);
+                        int r = 0, g = 0, b = 0;
+                        std::sscanf(io.c_str(), "%d %d %d", &r, &g, &b);
+                        red += r > g && r > b; green += g > r && g > b;
+                    }
+            }
+        };
+        int red[2], green[2];
+        wall->call("Scene3D.SetOrder", "1", ctx);
+        seen(red[0], green[0]);
+        floor->call("Scene3D.SetOrder", "2", ctx);
+        seen(red[1], green[1]);
+        const bool ok = red[0] == 0 && green[0] == 1200 && red[1] == 1200 && green[1] == 0;
+        std::cout << (ok ? "  ok   " : "  FAIL ") << "two level surfaces, the higher order seen at every pixel: the wall over the floor's edge "
+                  << green[0] << " of 1200, and the floor's edge over the wall " << red[1] << "\n";
+        target->call("ImageSurface.Delete", "", ctx);
+        eye->call("Camera3D.Delete", "", ctx);
+        world->call("Scene3D.Delete", "", ctx);
+        probe->call("PixelProbe.Delete", "", ctx);
+        if (!ok) return 1;
+    }
+
+    // --- parts of one thing, and the material they share ------------------
+    // A body never drawn, turned a quarter, with three parts held in its frame:
+    // each is drawn where the body's turn takes it, in its material's colour,
+    // and those alike in mesh and material stand next to each other.
+    {
+        ETCS::Entity* probe  = ETCS::spawn_entity("ProbeProvider", "PixelProbe", env, loader);
+        ETCS::Entity* world  = ETCS::spawn_entity("RenderProvider", "Scene3D", env, loader);
+        ETCS::Entity* eye    = ETCS::spawn_entity("RenderProvider", "Camera3D", env, loader);
+        ETCS::Entity* target = ETCS::spawn_entity("RenderProvider", "ImageSurface", env, loader);
+        ETCS::Entity* body   = world ? ETCS::make_typed_child("RenderProvider", "Scene3D", world, loader) : nullptr;
+        ETCS::Entity* paint  = world ? ETCS::make_typed_child("RenderProvider", "Material", world, loader) : nullptr;
+        ETCS::Entity* ball   = world ? ETCS::make_typed_child("RenderProvider", "Mesh", world, loader) : nullptr;
+        ETCS::Entity* part[3] = {};
+        for (ETCS::Entity*& p : part) p = body ? ETCS::make_typed_child("RenderProvider", "Scene3D", body, loader) : nullptr;
+        if (!probe || !eye || !target || !paint || !ball || !part[0] || !part[1] || !part[2])
+        {
+            std::cerr << "FAIL: could not spawn a body and its parts\n";
+            return 1;
+        }
+        world->call("Scene3D.Create", "1.0 1.0 1.0", ctx);
+        world->call("Scene3D.SetVisible", "0", ctx);
+        body->call("Scene3D.Create", "1.0 1.0 1.0", ctx);
+        body->call("Scene3D.SetVisible", "0", ctx);
+        body->call("Scene3D.Pose", "1.0 0.0 0.0 0.0 0.70710678 0.0 0.70710678", ctx);   // its +z to the world's +x
+        paint->call("Material.Create", "0.1 0.9 0.1 1.0", ctx);
+        ball->call("Mesh.Create", "", ctx);
+        ball->call("Mesh.Sphere", "16", ctx);
+        const char* at[3] = { "0.0 0.0 3.0", "0.0 0.0 -3.0", "2.0 0.0 0.0" };           // to (4, 0), (-2, 0) and (1, -2)
+        for (int i = 0; i < 3; ++i)
+        {
+            part[i]->call("Scene3D.Create", "1.0 1.0 1.0", ctx);
+            part[i]->call("Scene3D.SetPosition", at[i], ctx);
+            part[i]->call("Scene3D.SetColor", "0.9 0.1 0.1 1.0", ctx);
+        }
+        for (int i : { 0, 2 })   // the first and the last alike, the one between them not
+        {
+            part[i]->call("Scene3D.SetMesh", std::to_string(ball->getRID()).c_str(), ctx);
+            part[i]->call("Scene3D.SetMaterial", std::to_string(paint->getRID()).c_str(), ctx);
+        }
+        eye->call("Camera3D.Create", "120 120", ctx);
+        eye->call("Camera3D.SetLens", "60.0 0.1 100.0", ctx);
+        eye->call("Camera3D.LookAt", "0.0 12.0 -0.01 0.0 0.0 0.0", ctx);                 // from straight over, +z up the picture
+        eye->call("Camera3D.SetScene", std::to_string(world->getRID()).c_str(), ctx);
+        target->call("ImageSurface.Create", "120 120", ctx);
+        const std::string into = std::to_string(target->getRID());
+        // What is seen at a place on the ground: r, g, b for one plain colour, else -.
+        auto seen = [&](double x, double z)
+        {
+            const double scale = 60.0 / 0.57735 / 11.5;
+            ETCS::Buffer io((into + " " + std::to_string(static_cast<int>(60.5 + x * scale)) + " " + std::to_string(static_cast<int>(60.5 - z * scale))).c_str());
+            probe->call("PixelProbe.At", io, ctx);
+            int r = 0, g = 0, b = 0;
+            std::sscanf(io.c_str(), "%d %d %d", &r, &g, &b);
+            return r > 100 && g < 60 && b < 60 ? 'r' : g > 100 && r < 60 && b < 60 ? 'g' : b > 100 && r < 60 && g < 60 ? 'b' : '-';
+        };
+        auto look = [&]()
+        {
+            eye->call("Camera3D.Draw", into.c_str(), ctx);
+            probe->call(target, ETCS::Buffer("ImageSurface.ProducePixels"),
+                        ETCS::Buffer("PixelProbe.ConsumePixels"), ETCS::Buffer(""), ctx);
+            return std::string{ seen(4.0, 0.0), seen(-2.0, 0.0), seen(1.0, -2.0), seen(1.0, 0.0) };
+        };
+        const std::string made = look();
+        paint->call("Material.SetColor", "0.1 0.1 0.9 1.0", ctx);
+        const std::string painted = look();
+        std::vector<std::pair<ETCS::Buffer, ETCS::RID>> kids;
+        body->getOrderedTypedChildren(kids);
+        const bool beside = kids.size() == 3 && kids[1].second != part[1]->getRID();
+        part[0]->call("Scene3D.SetMaterial", "0", ctx);
+        const std::string own = look();
+        const bool ok = made == "grg-" && painted == "brb-" && own == "rrb-" && beside;
+        std::cout << (ok ? "  ok   " : "  FAIL ") << "a body's parts drawn where its turn takes them, in their material's colour: " << made << ", painted again " << painted
+                  << ", one out of it " << own << (beside ? ", those alike side by side" : ", those alike apart") << "\n";
+        target->call("ImageSurface.Delete", "", ctx);
+        eye->call("Camera3D.Delete", "", ctx);
+        world->call("Scene3D.Delete", "", ctx);
+        probe->call("PixelProbe.Delete", "", ctx);
+        if (!ok) return 1;
+    }
+
     // --- one explicit frame ----------------------------------------------
     // Proves Clear/DrawRect/Blit work as individually addressable calls in
     // call order, which is the surface a script (and later PintaProvider)
