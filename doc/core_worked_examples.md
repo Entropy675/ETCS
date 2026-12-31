@@ -103,21 +103,38 @@ Entries are grouped by header and follow the order of the code in it. They name 
 - **The code now:** The chain walk that runs destructors holds no allocationMutex_, since a destructor may call back into this arena's allocator.
 - **What was chased:** Holding the lock across the loop re-locked a non-recursive mutex from the same thread: "exactly what a real, reproduced SIGFPE inside ::std::unordered_map's own operator[] traced back to (free_blocks_'s own bucket state corrupted by two logically-concurrent, unsynchronized mutations of the same map)."
 
+## core/Buffer.h
+
+### An image's log file is one per image, never a thread_local stream
+- **Where:** `getModuleLog` and `AppendLog` in `core/Buffer.h`
+- **The code now:** One stream per image over an unbuffered FILE opened to append, shared by the image's threads. It is never destroyed; its file is closed with the image's statics.
+- **What was chased:** It was a thread_local ofstream. glibc keeps a library mapped while a thread still has a destructor of its to run, and the loader's ordering thread logs through every module it unloads. dlclose returned and unmapped nothing. The next load of that module got its old statics back with their lists already emptied: "Mirrored 0 RIDList(s) from module 'LayoutProvider'", and its new entities no longer resolved. Measured with LayoutProvider, ProbeProvider and RenderProvider: still mapped after 4 unloads of 4.
+
 ## core/DynamicLoader.h
 
-### Unload recheck threads are joinable, and the process joins them before it exits
-- **Where:** `PendingUnloadRegistry` in `core/DynamicLoader.h`
-- **The code now:** Every delay-then-recheck thread a RequestUnloadEvent spawns is tracked and joined from drive_main_loop_then_exit; none is detached.
+### An unload is decided by order, and no clock is asked
+- **Where:** `requestUnloadImpl` and `ModuleCall` in `core/DynamicLoader.h`
+- **The code now:** The request is handled at its turn on the loader's ordering thread. A module that is claimed again stays, one with a call still in its code waits for the last call out to ask again, and any other goes.
+- **What was chased:** The request used to sleep 100 ms on a thread of its own and then look again. That hid a call still returning through the module: a script's a.Delete() destroys the module's last entity from inside it. Measured in ProbeProvider with a PixelProbe Delete that takes 300 ms to return after self.Delete(): with the sleep and the library really unmapped, a SIGSEGV at an address in no mapping, 3 runs in 3. It also made a script's next spawn find a kept module or a new one by how long the script had taken.
+
+### A module stays until the delete of its last root is through
+- **Where:** `leaving_` in `core/MemoryArena.h` (`registerDtor`, `cascade`)
+- **The code now:** A module root's arena holds a ModuleCall from the root's election at Enter until its Leave has returned. cascade lets it go in its own frame, which is the deleter's code and not the module's.
+- **What was chased:** The election asks for the unload before the root's children have gone. A delete made on another thread than the loader's (a script's thread that deletes its Shell with a window in it) then lost ShellProvider under it: SIGSEGV in removeTypedChild on the Shell, WindowRunTesterLoader, 4 runs in 4. With the 100 ms sleep it only had to be faster than that.
+
+### An unload in progress is waited for before the process exits
+- **Where:** `PendingUnloadRegistry::join_all` in `core/DynamicLoader.h`
+- **The code now:** drive_main_loop_then_exit asks the loader's ordering thread, behind every request ahead of it, and returns when none is left. A main that never comes there waits the same way once its own Root is gone (UnloadsSettled, WIRE_CONTEXT).
 - **What was chased:** "A real, reproduced SIGSEGV traced to exactly that gap: SIGINT during interactive module navigation causes ~Root() to fire a SYNCHRONOUS vacate (ChangeModuleEvent), which itself fires a non-blocking RequestUnloadEvent; ~Root() returns the instant the vacate alone is acknowledged, with no idea the asynchronous 100ms recheck it just triggered hasn't even started yet. The REPL loop then exits (interrupt flag still set), main() returns, and the process's own exit sequence proceeds concurrently with -- and can easily outrun -- that still-pending recheck's own eventual dlclose() on a module whose worker threads may still be mid-flight."
 
-### A recheck is refused once nobody is left to join it
-- **Where:** `PendingUnloadRegistry::spawn` in `core/DynamicLoader.h`
-- **The code now:** spawn returns false after the join barrier has closed and the caller drops the recheck; the decision and the thread's construction are under one lock.
+### An unload asked for after the last wait is dropped
+- **Where:** `requestUnloadImpl` (`unloads_closed_`) in `core/DynamicLoader.h`
+- **The code now:** join_all closes the unloads on the ordering thread itself. A request that comes later is dropped there, and the mapping goes with the process.
 - **What was chased:** "Reproduced, on pristine main, with any loader that owns a module outliving its last entity: main() deletes its entities, calls join_all(), prints, returns -- and THEN static destruction vacates the module's lifetime_owner, firing one last RequestUnloadEvent. The thread that fired for it was tracked into a registry nobody would ever join again, so ~vector<::std::thread> destroyed a joinable thread and the process aborted with \"terminate called without an active exception\" AFTER a completely successful run. Loaders were papering over it by calling join_all() at exactly the right moment, which is a convention, not a guarantee."
 
-### Rechecks are joined with the registry's lock released
-- **Where:** `PendingUnloadRegistry::join_all` in `core/DynamicLoader.h`
-- **The code now:** Each round takes the threads out under the lock and joins them outside it; the barrier closes only when a round finds nothing left.
+### Waiting for the unloads holds no lock
+- **Where:** `PendingUnloadRegistry::ask` in `core/DynamicLoader.h`
+- **The code now:** The wait is an event in the loader's order with its answer on the caller's stack. There is no thread to join and no lock to hold.
 - **What was chased:** "Joining under the lock was a three-way deadlock: main holding the lock and joining a recheck, the recheck spinning on an event queued behind the ordering thread, the ordering thread waiting for the lock. Reproduced at the end of PaintRouterKeysTesterLoader, rarely: DatabaseProvider's initial fire still in flight when main reached here, RenderProvider's recheck pending."
 
 ### No handler releases its caller; the completion store is in on_emit

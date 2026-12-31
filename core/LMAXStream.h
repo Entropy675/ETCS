@@ -21,7 +21,6 @@ namespace ETCS
 // Write surface  : write(writer_rid, payload) → bool
 // Consume surface: consume(cb)         — one frame attempt
 //                  consumeAll(cb)      — drain until empty
-//                  consumeBlocking(cb) — spin with built-in progressive yield
 //
 // Callback signature: void(const LBuffer&)
 //
@@ -105,44 +104,6 @@ struct LMAXStream
         while (consume(::std::forward<Callback>(cb)))
             ++count;
         return count;
-    }
-
-    // Wait until exactly `target` frames have been consumed in total
-    // since construction (or last reset). Sleeps on the ring's bell in between.
-    // Returns when total consumed reaches target or tombstone is observed.
-    void consumeBlocking(uint64_t target, Callback&& cb)
-    {
-        int retry = 0;
-        while (expected_seq_ < target)
-        {
-            if (consume(::std::forward<Callback>(cb)))
-            {
-                retry = 0;
-                continue;
-            }
-            if (!LookAgain(retry))
-                page_->frame_bell->sleep([this] { return page_->acquireRead(expected_seq_) != nullptr; });
-        }
-    }
-
-    // Spin indefinitely, calling cb for every frame that arrives.
-    // Returns only when stop_flag becomes true AND the ring is drained
-    // up to total_expected frames.
-    void consumeLoop(::std::atomic<bool>& stop_flag,
-                     ::std::atomic<uint64_t>& total_expected,
-                     Callback&& cb)
-    {
-        int retry = 0;
-        while (stop_flag.load(::std::memory_order_acquire) == false ||
-               expected_seq_ < total_expected.load(::std::memory_order_relaxed))
-        {
-            if (consume(::std::forward<Callback>(cb)))
-            {
-                retry = 0;
-                continue;
-            }
-            LMAXSequentialSharedPage::relax(retry);
-        }
     }
 
     // ------------------------------------------------------------------

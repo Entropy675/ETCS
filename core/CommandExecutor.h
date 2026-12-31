@@ -5080,8 +5080,8 @@ inline void shell_startup()
  * unload_modules -- lets go of every module still mapped, last attached first,
  * so a module goes after everything attached on top of it.
  *
- * Called by main once its last Root is gone (join_all has closed the recheck
- * barrier by then, so those Roots start no unload of their own). It has to be
+ * Called by main once its last Root is gone (after join_all, so what those Roots
+ * ask for is dropped and the ordering thread unloads nothing meanwhile). It has to be
  * inside main: a library a module opened, a GPU driver say, registers its exit
  * handler while the process runs, so at exit it is torn down before the
  * loader's statics, and its own threads and devices with it still in use.

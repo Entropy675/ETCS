@@ -28,13 +28,26 @@
 #include "../ETCS.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <functional>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 static int g_fail = 0;
+
+// A child that does something as it is destroyed.
+class LastChild : public LifecycleBase<LastChild>
+{
+public:
+    WIRE_TYPE_IDENTITY(LastChild)
+    bool operator<(const LastChild& o) const { return this->getRID() < o.getRID(); }
+    std::function<void()> as_it_goes;
+    ~LastChild() override { if (as_it_goes) as_it_goes(); }
+};
 
 static void check(bool ok, const char* what)
 {
@@ -221,13 +234,103 @@ int main(int, char**)
     // -- 7. fan-in removes it from the family list ----------------------------
     const ETCS::RID a_rid = a->getRID();
     a->call("ImageSurface.Delete", "", ctx);
-    ETCS::PendingUnloadRegistry::getInstance().join_all();
+    ETCS::PendingUnloadRegistry::getInstance().settle();
     check(ETCS::resolve_in_family<Lifecycle_>("Lifecycle", a_rid) == nullptr,
           "a deleted entity leaves the family list");
     check(ETCS::resolve_in_family<Lifecycle_>("Lifecycle", b->getRID()) != nullptr,
           "...and B, in another provider's list, is untouched by it");
 
-    b->call("Layout.Delete", "", ctx);
+    // -- 8. WHAT DECIDES WHEN A MODULE GOES -----------------------------------
+    //
+    // Its last entity gone and its last call out, in the order they came to the
+    // loader. How long anything took is not asked.
+    {
+        auto& unloads  = ETCS::PendingUnloadRegistry::getInstance();
+        auto  instance = [&]() -> ETCS::Module*   // the loaded one, after what was asked for is done
+        {
+            unloads.settle();
+            auto& mods = ldr->stream.module_registry;
+            auto  it   = mods.find("LayoutProvider");
+            return it == mods.end() ? nullptr : it->second;
+        };
+        // The Root that a spawn resolved the module on keeps it too: let go of both.
+        auto fill  = [&] { return ETCS::spawn_entity("LayoutProvider", "Layout", env, loader); };
+        auto empty = [&](ETCS::Entity* e) { root.changeModule(""); e->call("Layout.Delete", "", ctx); };
+
+        empty(b);
+        check(instance() == nullptr, "a module goes with its last entity");
+
+        // Loaded again it is a new image: statics built anew, lists published anew.
+        // A library that dlclose left mapped gives neither.
+        ETCS::Entity* again = fill();
+        check(again && ETCS::etcs_resolve_by_key("LayoutProvider:Layout", again->getRID()) != nullptr,
+              "...and loaded again, it finds its own entities");
+        empty(again);
+
+        auto kept_over = [&](int ms)
+        {
+            ETCS::Entity* first = fill();
+            ETCS::Module* was   = instance();
+            empty(first);
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            ETCS::Entity* second = fill();
+            const bool    kept   = instance() == was;
+            empty(second);
+            return kept;
+        };
+        check(kept_over(0) == kept_over(300), "a script that waits before its next spawn finds what one that does not finds");
+
+        ETCS::Entity* c  = fill();
+        ETCS::Module* at = instance();
+        auto call = std::make_unique<ETCS::ModuleCall>(at);
+        empty(c);
+        check(instance() == at && at->hasLibrary(), "a call still in its code keeps it mapped, with no entity left");
+        call.reset();
+        check(instance() == nullptr && !at->hasLibrary(), "...and it goes once that call is out");
+
+        c  = fill();
+        at = instance();
+        call = std::make_unique<ETCS::ModuleCall>(at);
+        empty(c);
+        unloads.settle();
+        c = fill();
+        call.reset();
+        check(instance() == at && at->hasLibrary(), "claimed again before that call is out, it stays");
+        empty(c);
+
+        // Deleted straight from its arena, on this thread: from the election on nobody
+        // owns the module, and its children are still to go.
+        c  = fill();
+        at = instance();
+        bool still = false;
+        if (LastChild* child = c->addTag<LastChild>()) child->as_it_goes = [&] { unloads.settle(); still = at->hasLibrary(); };
+        root.changeModule("");
+        c->getOwningArena().deleteEntity(c, true);
+        check(still, "a delete on another thread than the loader's keeps the module until its children are gone");
+        check(instance() == nullptr && !at->hasLibrary(), "...and it goes once that delete is through");
+
+        // Emptied from inside itself (a.Delete() is the module's own code) while
+        // another thread fills it: a call that comes back into an unmapped library
+        // ends the run here.
+        std::atomic<int> made{0};
+        auto churn = [&]
+        {
+            ETCS::Root             mine(ctx);
+            ETCS::ExecutionContext here(&mine, &ctx);
+            for (int i = 0; i < 100; ++i)
+                if (ETCS::Entity* e = ETCS::spawn_entity("LayoutProvider", "Layout", here, loader))
+                {
+                    mine.changeModule("");
+                    e->call("Layout.Delete", "", ctx);
+                    ++made;
+                }
+        };
+        std::thread one(churn), two(churn);
+        one.join();
+        two.join();
+        check(made == 200, "two threads fill and empty it 200 times");
+        check(instance() == nullptr, "...and it is gone after the last");
+    }
     ETCS::PendingUnloadRegistry::getInstance().join_all();
 
     std::printf("\n%s (%d failure%s)\n", g_fail ? "FAILED" : "PASSED",

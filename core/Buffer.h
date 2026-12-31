@@ -5,13 +5,16 @@
 #include <csignal>
 #include <charconv>
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <string_view>
 #include <functional>
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <new>
 #include <sys/stat.h>
 #include <sstream>
 #include <type_traits>
@@ -69,6 +72,73 @@ inline ::std::string getCurrentModulePath() {
 #endif
     return "unknown_current_module_path";
 }
+
+#ifndef _WIN32
+/*
+ * AN IMAGE'S LOG FILE, one for every thread that logs through that image.
+ *
+ * NOT A thread_local STREAM. A thread_local with a destructor keeps its library
+ * mapped until the thread ends, and the thread that unloads the modules logs
+ * through each of them. dlclose then unmaps nothing: the statics stay as _Cleanup
+ * left them, and the next load of that module gets them back, its lists empty.
+ *
+ * Shared without a lock of ours: a line comes whole (ETCS_LOG_LINE) and is one
+ * fwrite on an unbuffered FILE opened to append, so one write().
+ */
+class AppendLineBuf : public ::std::streambuf
+{
+    ::std::string         path_;
+    ::std::atomic<FILE*>  file_{nullptr};
+    ::std::atomic<bool>   closed_{false};
+    FILE* open() const
+    {
+        FILE* f = ::std::fopen(path_.c_str(), "ae");
+        if (f) ::std::setvbuf(f, nullptr, _IONBF, 0);
+        return f;
+    }
+    FILE* file()
+    {
+        FILE* f = file_.load(::std::memory_order_acquire);
+        if (f) return f;
+        FILE* mine = open();
+        if (!mine) return nullptr;
+        if (file_.compare_exchange_strong(f, mine, ::std::memory_order_acq_rel)) return mine;
+        ::std::fclose(mine);
+        return f;
+    }
+protected:
+    int_type overflow(int_type c) override
+    {
+        const char ch = traits_type::to_char_type(c);
+        return xsputn(&ch, 1) == 1 ? traits_type::not_eof(c) : traits_type::eof();
+    }
+    ::std::streamsize xsputn(const char* s, ::std::streamsize n) override
+    {
+        const bool once = closed_.load(::std::memory_order_acquire);
+        FILE* f = once ? open() : file();
+        if (!f) return 0;
+        const ::std::streamsize out = ::std::streamsize(::std::fwrite(s, 1, size_t(n), f));
+        if (once) ::std::fclose(f);
+        return out;
+    }
+public:
+    explicit AppendLineBuf(::std::string path) : path_(::std::move(path)) {}
+    bool is_open() { return file() != nullptr; }
+    // With the image's statics. A static that goes after this one still logs: such
+    // a line opens the file for itself and leaves nothing open behind the image.
+    void close()
+    {
+        closed_.store(true, ::std::memory_order_release);
+        if (FILE* f = file_.exchange(nullptr, ::std::memory_order_acq_rel)) ::std::fclose(f);
+    }
+};
+
+struct AppendLog : ::std::ostream
+{
+    AppendLineBuf buf;
+    explicit AppendLog(::std::string path) : ::std::ostream(nullptr), buf(::std::move(path)) { rdbuf(&buf); }
+};
+#endif
 
 #ifdef _WIN32
 /*
@@ -151,7 +221,7 @@ inline ::std::ostream& getModuleLog()
 #ifdef _WIN32
 inline ::std::ostream& getModuleLog()
 #else
-inline ::std::ofstream& getModuleLog()
+inline ::std::ostream& getModuleLog()
 #endif
 {
 #ifdef _WIN32
@@ -159,8 +229,10 @@ inline ::std::ofstream& getModuleLog()
     static thread_local AppendLog* s_log = nullptr;
     if (!s_log)
 #else
-    static thread_local ::std::ofstream s_log;
-    if (!s_log.is_open())
+    // Its own room, and never destroyed: the image's other statics still log as
+    // they go. Only its file is let go of with them.
+    alignas(AppendLog) static unsigned char room[sizeof(AppendLog)];
+    static AppendLog& s_log = *[]
 #endif
     {
         ::std::string fullPath = getCurrentModulePath();
@@ -190,12 +262,12 @@ inline ::std::ofstream& getModuleLog()
     }
     return *s_log;
 #else
-        s_log.open(logPath, ::std::ios::app);
-        
-        // verify it actually opened
-        if (!s_log.is_open())
+        AppendLog* log = new (room) AppendLog(logPath);
+        if (!log->buf.is_open())
             ::std::cerr << "ETCS_LOG: failed to open log file: " << logPath << "\n";
-    }
+        return log;
+    }();
+    static struct Last { AppendLog& log; ~Last() { log.buf.close(); } } last{ s_log };
     return s_log;
 #endif
 }

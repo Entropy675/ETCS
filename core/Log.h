@@ -193,11 +193,10 @@ namespace ETCS {
     } while (0)
 
 // THE FILE PATH FLUSHES PER LINE, and that is what actually makes it atomic
-// rather than merely likely. getModuleLog() is a THREAD-LOCAL ofstream, so
-// every thread has its own buffer over the same appended file, and an
-// unflushed buffer is emitted when it happens to fill -- in the middle of
-// whatever line was being written. Flushing here turns one line into one
-// write() against an O_APPEND descriptor, which the kernel does not split.
+// rather than merely likely. A buffered line is emitted when the buffer
+// happens to fill -- in the middle of whatever line was being written. One line
+// is one write() against an O_APPEND descriptor, which the kernel does not split:
+// getModuleLog() holds nothing back, except on Windows, where the flush is it.
 // The cost is a syscall per line, paid on a path that was already doing file
 // I/O, to buy a transcript that can be trusted.
 // One branch, on a relaxed atomic load. A thread-local sink still wins

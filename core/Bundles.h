@@ -702,6 +702,9 @@ struct ScopeTag
  *
  * `e` remains for construction and as the moved-from sentinel only.
  */
+    // The body is in its module's code for as long as it has a scope. First, so it
+    // goes last.
+    ModuleCall    call;
     ETCS::Entity* e;
     // ETCS_RID_SIZE rather than ETCS::RID: RIDList.h, where the alias lives,
     // is included after this header. Same type, spelled with what is in scope.
@@ -734,7 +737,7 @@ struct ScopeTag
     ScopeTag(const ScopeTag&)            = delete;
     ScopeTag& operator=(const ScopeTag&) = delete;
     ScopeTag(ScopeTag&& other) noexcept
-        : e(other.e), rid(other.rid), conjugate_key(other.conjugate_key),
+        : call(::std::move(other.call)), e(other.e), rid(other.rid), conjugate_key(other.conjugate_key),
           tag(other.tag), scope_ctx(other.scope_ctx),
           scope_id(other.scope_id), extra_mask(other.extra_mask)
     {
@@ -1033,6 +1036,11 @@ public:
     // owners (the window between the previous owner's ~Module() and either a
     // new spawn claiming it or RequestUnloadEvent finding it still empty).
     LifetimeOwner lifetime_owner;
+    // GLOBAL-INSTANCE-ONLY: how many calls are in this module's code
+    // (ModuleCall), and whether an unload found somebody there and left it to
+    // the last one out to ask again.
+    ::std::atomic<int>  calls_inside{0};
+    ::std::atomic<bool> unload_waits{false};
     // PER-TOKEN-ONLY: true iff THIS token is what lifetime_owner points at on
     // the global instance. Checked in ~Module() to decide whether this
     // token's destruction triggers an election at all -- a token that was only

@@ -3111,7 +3111,7 @@ template<typename T>
 inline ETCS::ScopeTag::ScopeTag(ETCS::Entity* entity, const char* label,
                                  const ETCS::SignalContext& ctx,
                                  const ETCS::TagMask& extra)
-    : e(entity), extra_mask(extra)
+    : call(entity ? entity->module_.parent : nullptr), e(entity), extra_mask(extra)
 {
     /*
  * Recorded HERE, where the entity is unambiguously alive -- the caller is
@@ -3788,9 +3788,9 @@ public:
  * unmapped, for findRootCandidate to hand to requestUnloadImpl.
  *
  * The race a signal test would also guard -- ~Root's vacate
- * firing a RequestUnloadEvent whose recheck thread then dlclose's
- * under still-running workers -- is closed at its own level, by
- * PendingUnloadRegistry's join barrier (DynamicLoader.h). Guarding it
+ * firing a RequestUnloadEvent that dlclose's while the process
+ * exits -- is closed at its own level, by
+ * PendingUnloadRegistry::join_all (DynamicLoader.h). Guarding it
  * a second time here, with a condition that also drops registry
  * bookkeeping, would cost more than it buys.
  *

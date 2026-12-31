@@ -203,8 +203,8 @@ bool claims(ETCS::Entity* e, const char* family)
 bool alive(ETCS::RID rid)
 { return ETCS::etcs_resolve_rid_anywhere(ETCS::etcs_loader_event_node(), rid) != nullptr; }
 
-// A module emptied of its last body is unloaded by a recheck on another
-// thread (core/DynamicLoader.h, PendingUnloadRegistry). Joined before an
+// A module emptied of its last body is unloaded on the loader's ordering
+// thread (core/DynamicLoader.h, PendingUnloadRegistry). Waited for before an
 // answer is read off the loader, and before main returns.
 void settle() { ETCS::PendingUnloadRegistry::getInstance().join_all(); }
 

@@ -14,6 +14,7 @@
 #include <vector>
 #include <unordered_map>
 #include <functional>
+#include <utility>
 
 #include "Buffer.h"
 
@@ -96,6 +97,36 @@ inline thread_local int etcs_cascade_depth = 0;
 // every live sibling per delete. Set while the object is still whole, since
 // a record's own pointer is not comparable with an Entity* once it is not.
 inline thread_local Entity* etcs_destructing_entity = nullptr;
+
+struct Module;
+/*
+ * ONE CALL INSIDE A MODULE, counted on the module's global instance from before
+ * it goes in until it is out. A module with nobody left to own it is let go only
+ * once this count is zero, and whoever takes it there asks for that
+ * (Module::unload_waits): a script's a.Delete() destroys the module's last entity
+ * from inside the module, and has yet to return through its code.
+ *
+ * Three places hold one. ModuleBundle's call operators, on the caller's side of
+ * the line, for every call that goes in by name. ScopeTag, for a body that runs on
+ * past the call that started it; that one is dropped in the module's own code, on
+ * a thread of the module's, which the unload joins before it unmaps. And the
+ * delete of a module root, whoever makes it: its module may have nobody else from
+ * the election on, and its children, its destructor and its arena are still to go
+ * (MemoryArena::cascade).
+ *
+ * Bodies in DynamicLoader.h (they need Module and RequestUnloadEvent).
+ */
+struct ModuleCall
+{
+    explicit ModuleCall(Module* m);
+    ~ModuleCall();
+    ModuleCall(ModuleCall&& o) noexcept : inside(o.inside) { o.inside = nullptr; }
+    ModuleCall& operator=(ModuleCall&& o) noexcept { ::std::swap(inside, o.inside); return *this; }
+    ModuleCall(const ModuleCall&)            = delete;
+    ModuleCall& operator=(const ModuleCall&) = delete;
+private:
+    Module* inside;
+};
 
 /*
  * NO DESTRUCTIBLE STATIC IN HERE, and that is a hard requirement rather than
@@ -587,6 +618,8 @@ private:
     bool                isTeardown_   = false;
     bool                pagesReleased_ = false;   // releasePages ran (memoryTeardown runs it once)
     bool                owned_        = false;    // an entity's own arena (markOwned)
+    // A module root's own arena, from its election until its Leave: see ModuleCall.
+    ModuleCall          leaving_{nullptr};
 
     // ---------------------------------------------------------------------
     // Child-page pool — meaningful ONLY on the true global singleton
@@ -1309,8 +1342,11 @@ public:
                                 // Enter, or a Reparent that turns out to be
                                 // a root: the election first, with e still
                                 // whole; the children are the driver's.
+                                // Inside its module until its Leave has
+                                // returned (cascade), whoever owns it then.
                                 Entity* survivor = parentArena.findNextCandidateScope(
                                     [](Entity*) { return true; }, e);
+                                e->getArena().leaving_ = ModuleCall(e->module_.parent);
                                 e->module_.promoteOrVacate(survivor);
                                 return &e->getArena();
                             }
@@ -1715,10 +1751,13 @@ private:
                 if (stack.size() == 1) break;          // the owner's arena is empty
                 const Frame f = stack.back();
                 stack.pop_back();
+                const ModuleCall inside(::std::move(f.own->leaving_));
                 f.fn(f.ptr, *f.parent, DeleteStep::Leave, f.own);
             }
         }
-        if (owner) ownerFn(owner, *ownerParent, DeleteStep::Leave, own);
+        if (!owner) return;
+        const ModuleCall inside(::std::move(own->leaving_));   // the Leave takes the arena it was kept on
+        ownerFn(owner, *ownerParent, DeleteStep::Leave, own);
     }
 
 public:

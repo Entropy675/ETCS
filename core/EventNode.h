@@ -166,19 +166,16 @@ struct DLInEvent
     // for an ack that would never come.
     ETCS::EventNode*   reply_to = nullptr;
     // RequestUnload only — the ONE, PERMANENT, loader-owned global Module
-    // instance to re-check after the delay. Raw pointer is safe: this
-    // instance never moves and is never freed until the loader itself
-    // exits, however often its lifetime_owner is reassigned.
+    // instance to let go of if it still has no owner. Raw pointer is safe:
+    // this instance never moves and is never freed until the loader itself
+    // exits, however often its lifetime_owner is reassigned. Null is
+    // PendingUnloadRegistry's own question: are the unloads asked for so far
+    // done?
     ETCS::Module*      request_unload_target = nullptr;
-    // false = initial fire; on_event hands the delay to
-    // PendingUnloadRegistry::spawn, which re-enqueues this kind with the
-    // flag set. true = the recheck itself, done synchronously.
-    bool                request_unload_recheck = false;
-    // Recheck fire only — tells the delay thread that THIS recheck has
-    // fully finished (requestUnloadImpl returned, dlclose included), so it
-    // can be joined. Null on the first fire: its only job is to spawn the
-    // recheck, and nothing waits on that.
-    Answer<bool>* request_unload_done = nullptr;
+    // That question only: take no request after this one, and the answer.
+    // A request itself has nobody waiting on it.
+    bool               request_unload_close = false;
+    Answer<bool>*      request_unload_done  = nullptr;
     // The Ack carries no result slot at all: nothing
     // waits on it. sendAckIfNeeded enqueues a heap-allocated Ack and returns
     // immediately, and ModuleProxy::on_event deletes it -- see sendAckIfNeeded's
@@ -499,8 +496,10 @@ struct ChangeModuleEvent : Event
 // anywhere, including synchronously inside a memory arena's own teardown
 // walk (exactly where a blocking EntityUnloadEvent would
 // deadlock): there is no wait here for anything else to still be alive.
-// The loader runs the delay on a PendingUnloadRegistry thread rather than
-// blocking its ordering thread — see on_event's Kind::RequestUnload case.
+// Answered where it lands in the loader's order: whoever claimed the module
+// ahead of it keeps the module, and whoever comes after it loads the module
+// again (requestUnloadImpl). Fired again by the last call out of the module
+// when the first one found somebody inside (ModuleCall, MemoryArena.h).
 struct RequestUnloadEvent : Event
 {
     ETCS::Module* target;
@@ -1021,10 +1020,7 @@ public:
                 if (e != exclude) return e;
             return nullptr;
         }
-        // CRTP callbacks — bodies in DynamicLoader.h. RequestUnload's delay
-        // runs on a PendingUnloadRegistry thread that re-enqueues onto this
-        // same stream when it wakes, not DispatchKind::Async/ThreadPool/
-        // on_completion -- this stays a trivial no-op.
+        // CRTP callbacks — bodies in DynamicLoader.h.
         ETCS::DispatchResult on_event(DLState&, const DLInEventPtr& evt, uint64_t seq);
         void on_completion(DLState&, ETCS::WorkResult*, uint64_t) {}
         // Resolved BEFORE dispatch, from the event alone. Body in
@@ -1085,9 +1081,8 @@ public:
                     if (e->changemodule_done) e->changemodule_done->store(true, ::std::memory_order_release);
                     break;
                 case DLInEvent::Kind::RequestUnload:
-                    // Only the recheck fire has a waiter; the initial one is
-                    // heap-allocated, deleted by its handler, and passes no
-                    // completion.
+                    // PendingUnloadRegistry waits; a request is heap-allocated,
+                    // deleted by its handler, and passes no completion.
                     if (e->request_unload_done)
                         e->request_unload_done->store(true, ::std::memory_order_release);
                     break;
@@ -1154,12 +1149,14 @@ public:
         // loaded module -- attachModule's, and addTagImpl's for a child made
         // under another module's entity. Ordering-thread only.
         void          claimLifetime(ETCS::Module* global_mod, ETCS::LifetimeOwner entity);
-        // THE Kind::RequestUnload delayed-recheck handler -- called after
-        // the delay (see DLInEvent::request_unload_recheck).
-        // Re-verifies lifetime_owner is still nullptr before
-        // actually unloading; a no-op if anything claimed it in the
-        // meantime. Ordering-thread only.
+        // THE Kind::RequestUnload handler: unloads `target` unless somebody
+        // owns it or is inside it. Ordering-thread only.
         void          requestUnloadImpl(ETCS::Module* target);
+        // Ordering-thread only, both. Whether a module went since
+        // PendingUnloadRegistry last asked, and whether it has said that no
+        // more may.
+        bool          unloaded_       = false;
+        bool          unloads_closed_ = false;
         // THE Kind::ChangeModule handler — see its own definition
         // comment, DynamicLoader.h. Ordering-thread only.
         void          changeModuleImpl(ETCS::Root* root, const ::std::string& target_module);

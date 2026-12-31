@@ -1403,9 +1403,7 @@ public:
 
         // No cushion before the joins: a worker leaves only once stop_ is set
         // AND the queue is empty, so every queued task still runs, and the
-        // joins below wait for it. An unload recheck in transit is not ours
-        // to wait for: PendingUnloadRegistry::join_all on the exit path joins
-        // those threads.
+        // joins below wait for it.
 
         /*
  * NEVER JOIN THE THREAD WE ARE RUNNING ON, and this is not a theoretical

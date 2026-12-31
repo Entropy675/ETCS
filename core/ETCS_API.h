@@ -544,6 +544,7 @@ public: \
 // root.ctx_.isInterrupted() could never see a real SIGINT at all,
 // defeating the entire point of Root carrying its own SignalContext.
 #define WIRE_CONTEXT()                          \
+    ETCS::UnloadsSettled unloads_settled;       \
     ETCS::SignalContext ctx;                    \
     ctx.setParent(&ETCS::RootSignalContext());  \
     ETCS::Root root(ctx);                       \

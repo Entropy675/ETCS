@@ -178,139 +178,43 @@ namespace ETCS
 using namespace ETCS;
 /*
  * -- PendingUnloadRegistry ------------------------------------------------------
- * Tracks every RequestUnloadEvent-spawned delay-then-recheck thread
- * joinably, never as a raw ::std::thread(...).detach() (see the
- * Kind::RequestUnload case below). A detached thread has NO
- * handle anywhere at all, meaning nothing -- including, critically, the
- * process's own normal exit path -- can ever wait for it to finish.
+ * For whoever reads the loader's module tables off its ordering thread, or is
+ * about to end the process: both need the unloads asked for so far to be done.
  *
- * The gap that leaves: a vacate (ChangeModuleEvent) is synchronous, but the
- * RequestUnloadEvent it fires is not, so ~Root() returns with the 100ms
- * recheck it triggered not yet started. If main() then returns, the
- * process's own exit sequence runs concurrently with that recheck's
- * eventual dlclose() on a module whose worker threads may still be
- * mid-flight, tearing code out from under a thread that is executing it.
- *
- * Joined from drive_main_loop_then_exit (CommandExecutor.h), right alongside
- * shutdown_detached_executors() -- the process is never allowed to
- * actually exit while any recheck is still in progress. An empty
- * registry (nothing was ever mid-unload, the overwhelmingly common
- * case) joins nothing and costs nothing.
+ * It holds nothing. A request is an event in the loader's order, so the question
+ * is one too, answered behind every request ahead of it. An unload can empty
+ * another module and ask for that one, so the answer waits until none ran since
+ * the question was last put (on_event, Kind::RequestUnload).
  */
 struct PendingUnloadRegistry
 {
-    // A recheck's thread, and whether its body has returned. A finished one is
-    // joined at the next spawn rather than at exit: a joinable thread keeps its
-    // stack mapped until joined, and a process that spawns and deletes would
-    // keep one stack per module emptied, for its whole life.
-    struct Tracked
-    {
-        ::std::thread                        thread;
-        ::std::shared_ptr<::std::atomic<bool>> done;   // null: track()ed, never reaped early
-    };
-    ::std::mutex                 mutex_;
-    ::std::vector<Tracked>       threads_;
+    // Every unload asked for has finished, and later ones are still taken.
+    void settle() { ask(false); }
     /*
- * Set by join_all(): the join barrier has been crossed and no further
- * recheck may be started. Without this the registry has a second hole
- * the same shape as the detach() one it was built to close, just at
- * the other end of the process's life -- see spawn() below.
+ * The same, and from here on a request is dropped. main calls it last: what
+ * vacates a module after that is a Root on main's own frame or a static, and an
+ * unload for it would unmap code on the ordering thread while the exit tears the
+ * same module down on this one.
  */
-    bool                     closed_ = false;
-
-    /*
- * Starts a recheck ONLY while there is still someone left to join it.
- * Returns false once the barrier has passed, and the caller drops the
- * recheck.
- *
- * The barrier is there for static destruction: after main() has called
- * join_all() and returned, vacating a module's lifetime_owner fires one
- * last RequestUnloadEvent. A thread tracked for it would sit in a registry
- * nobody joins again, and ~vector<::std::thread> destroying a joinable
- * thread aborts the process.
- *
- * Dropping the recheck at that point loses nothing: its whole job is
- * to dlclose a module, and the process is already unmapping everything
- * it owns. The construction happens INSIDE the lock so the decision and
- * the spawn cannot straddle a concurrent join_all().
- */
-    bool spawn(::std::function<void()> body)
-    {
-        ::std::vector<Tracked> finished;
-        {
-            ::std::lock_guard<::std::mutex> lock(mutex_);
-            if (closed_) return false;
-            reapLocked(finished);
-            auto done = ::std::make_shared<::std::atomic<bool>>(false);
-            threads_.push_back(Tracked{ ::std::thread([body = ::std::move(body), done]() {
-                struct Mark { ::std::atomic<bool>& d; ~Mark() { d.store(true, ::std::memory_order_release); } } mark{ *done };
-                body();
-            }), done });
-        }
-        for (auto& t : finished) t.thread.join();   // outside the lock, as drain does
-        return true;
-    }
-    void track(::std::thread t)
-    {
-        ::std::lock_guard<::std::mutex> lock(mutex_);
-        threads_.push_back(Tracked{ ::std::move(t), nullptr });
-    }
-    /*
- * JOINED WITH THE LOCK RELEASED. A recheck finishes only when the loader's
- * ordering thread handles its event, and that thread takes this lock itself
- * whenever an initial RequestUnload reaches it (spawn). Joining under the
- * lock is a three-way deadlock: main holding the lock and joining a
- * recheck, the recheck spinning on an event queued behind the ordering
- * thread, the ordering thread waiting for the lock.
- *
- * So each round takes the threads out under the lock and joins them
- * outside it. A recheck spawned meanwhile is accepted (the barrier is not
- * closed yet) and joined on the next round; the barrier closes, under the
- * lock, only when a round finds nothing left -- so spawn's refusal still
- * means exactly "nobody is left to join this".
- */
-    void join_all() { drain(true); }
-    // The same join with the barrier left open: every recheck already started
-    // has finished, and later ones are still accepted.
-    void settle() { drain(false); }
-    /*
- * Belt and braces. With spawn()'s guard nothing can be added after
- * join_all(), so this is empty in every ordering the guard covers -- it
- * exists so that a future call site reaching for track() directly still
- * cannot end a run by destroying a joinable thread.
- */
-    ~PendingUnloadRegistry() { drain(false); }
+    void join_all() { ask(true); }
+    // Built by the first request, so it goes ahead of the statics an unload uses.
+    ~PendingUnloadRegistry() { ask(true); }
     static PendingUnloadRegistry& getInstance()
     {
         static PendingUnloadRegistry instance;
         return instance;
     }
 private:
-    void reapLocked(::std::vector<Tracked>& out)
-    {
-        for (size_t i = 0; i < threads_.size();)
-            if (threads_[i].done && threads_[i].done->load(::std::memory_order_acquire))
-            {
-                out.push_back(::std::move(threads_[i]));
-                threads_[i] = ::std::move(threads_.back());
-                threads_.pop_back();
-            }
-            else ++i;
-    }
-    void drain(bool close)
-    {
-        for (;;)
-        {
-            ::std::vector<Tracked> round;
-            {
-                ::std::lock_guard<::std::mutex> lock(mutex_);
-                if (threads_.empty()) { if (close) closed_ = true; return; }
-                round.swap(threads_);
-            }
-            for (auto& t : round)
-                if (t.thread.joinable()) t.thread.join();
-        }
-    }
+    void ask(bool close);   // below the events it is made of
+};
+/*
+ * Ahead of a main's own Root (WIRE_CONTEXT), so it goes after it. That Root's end
+ * can ask for unloads, and they are done before main returns: from there on the
+ * exit runs the same modules' static destructors on main's thread.
+ */
+struct UnloadsSettled
+{
+    ~UnloadsSettled() { PendingUnloadRegistry::getInstance().settle(); }
 };
 /*
  * -- Module --------------------------------------------------------------------
@@ -570,9 +474,8 @@ void ETCS::Module::promoteOrVacate(LifetimeOwner survivor)
  * ordinary case. requestUnloadImpl searches instead (DynamicLoader.h)
  * -- a function that only ever exists inside the loader binary in
  * the first place, so there is no which-copy ambiguity left to have.
- * The vacated module already waits 100ms there before actually
- * unloading, checking whether anything reclaimed lifetime_owner in
- * the meantime -- checking root_registry there too is the same kind
+ * It asks there whether anything reclaimed lifetime_owner before the
+ * request's turn came -- checking root_registry too is the same kind
  * of check, just covering the population this function cannot
  * safely search itself.
  */
@@ -597,9 +500,8 @@ void ETCS::Module::promoteOrVacate(LifetimeOwner survivor)
  *    loader's own MemoryArena::getInstance() tearing down) -- identified
  *    by library_handle being set, which no per-entity/per-Root token ever
  *    has. If the module was still loaded at process exit, clean it up
- *    directly here rather than through RequestUnloadEvent's own async
- *    delay -- there's no reason to wait 100ms when the process is
- *    exiting anyway.
+ *    directly here: the ordering thread a RequestUnloadEvent needs is
+ *    gone by then.
  *
  * 2. A per-Root token that is STILL the elected lifetime_owner at the
  *    moment it destructs, with nothing ever having been spawned from its
@@ -1259,6 +1161,7 @@ bool ETCS::ModuleBundle::operator()(ETCS_RID_SIZE rid, const ETCS::Buffer& conju
                                     const ETCS::Buffer& work,
                                     ETCS::Buffer& data, ETCS::SignalContext ctx)
 {
+    const ETCS::ModuleCall call(owner);   // out last: `this` goes with the module
 #ifdef ETCS_LOG_FUNCTION_EVOCATION_PATH
     ETCS_LOG("ModuleBundle::operator()", "ENTER tag=" << this->tag << " work=" << work
         << " rid=" << rid);
@@ -1289,6 +1192,7 @@ bool ETCS::ModuleBundle::operator()(ETCS_RID_SIZE rid, const ETCS::Buffer& conju
                                     const ETCS::Buffer& work,
                                     ETCS::MBuffer& data, ETCS::SignalContext ctx)
 {
+    const ETCS::ModuleCall call(owner);
     auto it = actions.find(work);
     bool pass = false;
     if (it != actions.end()) pass = it->second(rid, conjugate_key, data, ctx);
@@ -1613,83 +1517,22 @@ ETCS::DispatchResult ETCS::EventNode::LoaderStream::on_event(
         case DLInEvent::Kind::RequestUnload:
         {
             ETCS::Module* target = evt.request_unload_target;
-            if (!evt.request_unload_recheck)
+            PendingUnloadRegistry::getInstance();   // built here: see its destructor
+            if (target)
             {
-                /*
- * Initial, non-blocking fire: never
- * block THIS ordering thread for the 100ms delay. The
- * delay runs on a thread tracked via
- * PendingUnloadRegistry (this file), never detached, and
- * that thread WAITS for its own recheck to genuinely
- * finish before returning, via a stack-local done flag
- * (request_unload_done) rather than firing the recheck
- * and forgetting about it entirely. Every tracked entry
- * is joined from drive_main_loop_then_exit
- * (CommandExecutor.h), so the process is never allowed to
- * actually exit while any recheck is still in progress --
- * see PendingUnloadRegistry's own comment for what
- * a detached thread does here.
- */
-                // spawn(), not track(): refused once join_all() has run,
-                // which is what keeps a last-gasp vacate during static
-                // destruction from leaving a joinable thread behind. See
-                // PendingUnloadRegistry::spawn's own comment.
-                const bool recheck_started = PendingUnloadRegistry::getInstance().spawn([target]()
-                {
-                    ::std::this_thread::sleep_for(::std::chrono::milliseconds(100));
-                    /*
- * Stack-allocated -- safe specifically because this
- * thread blocks on `done` below before its own frame
- * ever pops, exactly the same stack-lifetime contract
- * every OTHER synchronous DLInEvent-based call in this
- * codebase (TagModifyEvent, ChangeModuleEvent, etc.)
- * already relies on.
- */
-                    Answer<bool> done{false};
-                    DLInEvent recheck_evt{};
-                    recheck_evt.kind                   = DLInEvent::Kind::RequestUnload;
-                    recheck_evt.request_unload_target  = target;
-                    recheck_evt.request_unload_recheck = true;
-                    recheck_evt.request_unload_done    = &done;
-                    /*
- * enqueue() refuses silently (returns false) if this
- * stream is already cleaning up at that point -- in
- * that case there is genuinely nothing left to wait
- * for, so just return; the loader is on its own way
- * out regardless.
- */
-                    if (getLoader().stream.enqueue(DLInEventPtr{&recheck_evt}))
-                    #if defined(__EMSCRIPTEN__)
-    etcs_emscripten_spin([&]{ return done.load(::std::memory_order_acquire); });
-#else
-    done.await();
-#endif
-                });
-                if (!recheck_started)
-                    ETCS_LOG("DynamicLoader:Module", "Module '" << target
-                             << "' unload recheck skipped -- the process is past its join "
-                                "barrier, so the mapping goes with the exit.");
-                /*
- * This event (the FIRST fire) is heap-allocated by
- * RequestUnloadEvent::operator()() -- delete it here.
- * Only the RECHECK event is stack-allocated.
- * No completion: heap-allocated by
- * RequestUnloadEvent::operator()() with nothing waiting on it.
- * The RECHECK fire below has the blocked thread behind it.
- */
-                delete &evt;
+                delete &evt;   // RequestUnloadEvent::operator()()'s, with nobody waiting on it
+                requestUnloadImpl(target);
                 return {ETCS::DispatchKind::Inline, nullptr};
             }
-            /*
- * Recheck fire -- evt is STACK-allocated by the waiting
- * thread spawned above (recheck_evt, held live by that
- * thread's own while(!done) spin), not heap-allocated the
- * way the first fire's own event is. NEVER delete this one:
- * its owning thread's own stack frame is what releases it,
- * once on_emit's store wakes that thread's own spin and lets
- * it return.
- */
-            requestUnloadImpl(target);
+            // PendingUnloadRegistry's question, on its caller's stack. A module that
+            // went since it was last put may have asked for another: it goes to the
+            // back of the line again, behind that request.
+            if (unloaded_)
+            {
+                unloaded_ = false;
+                if (enqueue(ref)) return {ETCS::DispatchKind::Inline, nullptr};
+            }
+            if (evt.request_unload_close) unloads_closed_ = true;
             return {ETCS::DispatchKind::Inline, &evt};
         }
         case DLInEvent::Kind::Ack:
@@ -1754,8 +1597,8 @@ void ETCS::EventNode::LoaderStream::claimLifetime(ETCS::Module* global_mod, ETCS
  * (right after its bootstrap), or the previous owner's own
  * ~Module() already vacated it (a RequestUnloadEvent either already
  * fired or about to be) and this attach is what saves it from
- * actually unloading: RequestUnloadEvent's own delayed recheck will
- * see lifetime_owner non-vacant again and do nothing.
+ * actually unloading: requestUnloadImpl will see lifetime_owner
+ * non-vacant again and do nothing.
  */
     if (!global_mod->lifetime_owner)
     {
@@ -2281,22 +2124,29 @@ void ETCS::EventNode::LoaderStream::entityUnloadImpl(ETCS::Entity* target, bool 
 }
  
 /*
- * requestUnloadImpl - THE Kind::RequestUnload delayed-recheck handler.
- * Runs 100ms after promoteOrVacate() found no survivor and vacated
- * target->lifetime_owner; the delay runs on a PendingUnloadRegistry thread
- * rather than blocking this ordering thread.
+ * requestUnloadImpl - THE Kind::RequestUnload handler. promoteOrVacate() found
+ * no survivor and vacated target->lifetime_owner; this is the request's turn in
+ * the loader's order.
  *
- * Re-verifies lifetime_owner is STILL vacant before doing anything
- * irreversible: if an attachModule call claimed it during the window (a
- * fresh spawn from this same module), this is correctly a no-op.
+ * What decides is what came first. An attach ordered ahead of this claimed the
+ * module again and it stays. One ordered behind this finds it gone and loads it.
+ * A call that is still in the module's code keeps it until it is out.
  */
 void ETCS::EventNode::LoaderStream::requestUnloadImpl(ETCS::Module* target)
 {
+    if (unloads_closed_)
+    {
+        ETCS_LOG("DynamicLoader", "Module '" << target->name
+            << "' RequestUnload dropped -- the process is ending, and the mapping goes with it.");
+        return;
+    }
+    // Vacated twice before the first request's turn: that one took it, and the
+    // name may be a new instance's by now.
+    if (!target->hasLibrary()) return;
     if (target->lifetime_owner)
     {
         ETCS_LOG("DynamicLoader", "Module '" << target->name
-            << "' RequestUnload recheck: lifetime_owner reclaimed during "
-               "the delay -- staying loaded.");
+            << "' RequestUnload: claimed again -- staying loaded.");
         return;
     }
  
@@ -2319,15 +2169,26 @@ void ETCS::EventNode::LoaderStream::requestUnloadImpl(ETCS::Module* target)
         survivor->module_.is_lifetime_owner = true;
         target->lifetime_owner              = survivor;
         ETCS_LOG("DynamicLoader", "Module '" << target->name
-            << "' RequestUnload recheck: promoting already-registered Root "
+            << "' RequestUnload: promoting already-registered Root "
                "RID:" << survivor->getRID() << " -- staying loaded.");
         return;
     }
  
+    // Somebody is still in its code: the last one out asks again. Unless that
+    // was just now, and then one of the two takes the request (~ModuleCall).
+    target->unload_waits.store(true, ::std::memory_order_seq_cst);
+    if (target->calls_inside.load(::std::memory_order_seq_cst) != 0)
+    {
+        ETCS_LOG("DynamicLoader", "Module '" << target->name
+            << "' RequestUnload: a call is still inside -- the last one out asks again.");
+        return;
+    }
+    if (!target->unload_waits.exchange(false, ::std::memory_order_seq_cst)) return;
+
     const ::std::string module_name = target->name;
     ETCS_LOG("DynamicLoader", "Module '" << module_name
-        << "' RequestUnload recheck: still vacant after the delay -- "
-           "unloading now.");
+        << "' RequestUnload: nobody owns it and nobody is inside -- unloading.");
+    unloaded_ = true;
     // Loader-side bookkeeping first: nothing new can find this module while
     // its mapping is being torn down. (The signal-raise is unmapLibrary's
     // step 1 -- see its comment for why it is module-scoped rather than
@@ -3541,8 +3402,7 @@ inline ETCS::Entity* ETCS::CreateEvent::operator()()
  * destroyed (the enclosing function long since returned) by the time the
  * ordering thread gets to it -- a genuine use-after-free. on_event's own
  * Kind::RequestUnload case is responsible for deleting this heap
- * allocation once fully consumed; the delayed recheck it spawns
- * carries its own, stack-allocated event.
+ * allocation once fully consumed.
  */
 inline void ETCS::RequestUnloadEvent::operator()()
 {
@@ -3550,12 +3410,51 @@ inline void ETCS::RequestUnloadEvent::operator()()
     evt->kind                    = DLInEvent::Kind::RequestUnload;
     evt->conjugate_key           = conjugate_key;
     evt->request_unload_target   = target;
-    evt->request_unload_recheck  = false;
-    getLoader().stream.enqueue(DLInEventPtr{evt});
+    if (!getLoader().stream.enqueue(DLInEventPtr{evt}))
+        delete evt;   // refused: the loader is on its own way out
     /*
  * Deliberately no wait here at all -- see this event's own
  * declaration comment for why that's the entire point.
  */
+}
+
+/*
+ * ModuleCall - see its declaration (MemoryArena.h).
+ *
+ * NO REQUEST IS LOST BETWEEN THE TWO SIDES. The unload says that it waits and
+ * then reads the count; the last one out drops the count and then reads whether
+ * one waits. All four in one order (seq_cst), so at least one of them sees the
+ * other, and the exchange lets only one act on it (requestUnloadImpl).
+ */
+inline ETCS::ModuleCall::ModuleCall(ETCS::Module* m) : inside(m)
+{
+    if (inside) inside->calls_inside.fetch_add(1, ::std::memory_order_seq_cst);
+}
+inline ETCS::ModuleCall::~ModuleCall()
+{
+    if (!inside) return;
+    if (inside->calls_inside.fetch_sub(1, ::std::memory_order_seq_cst) != 1) return;
+    if (inside->unload_waits.load(::std::memory_order_seq_cst)
+        && inside->unload_waits.exchange(false, ::std::memory_order_seq_cst))
+        ETCS::RequestUnloadEvent{inside->name, inside}();
+}
+
+inline void ETCS::PendingUnloadRegistry::ask(bool close)
+{
+    // On that thread already (an exit from inside a handler): nothing to wait
+    // for that is not waiting for this.
+    if (ETCS::EventNode::on_ordering_thread || !ETCS::EventNode::alive()) return;
+    Answer<bool> done{false};
+    DLInEvent evt{};
+    evt.kind                 = DLInEvent::Kind::RequestUnload;
+    evt.request_unload_close = close;
+    evt.request_unload_done  = &done;
+    if (!getLoader().stream.enqueue(DLInEventPtr{&evt})) return;
+#if defined(__EMSCRIPTEN__)
+    etcs_emscripten_spin([&]{ return done.load(::std::memory_order_acquire); });
+#else
+    done.await();
+#endif
 }
  
 // The loader's EventNode -- the one node that holds every module's lists under
