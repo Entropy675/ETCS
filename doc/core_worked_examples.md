@@ -122,6 +122,11 @@ Entries are grouped by header and follow the order of the code in it. They name 
 - **The code now:** A module root's arena holds a ModuleCall from the root's election at Enter until its Leave has returned. cascade lets it go in its own frame, which is the deleter's code and not the module's.
 - **What was chased:** The election asks for the unload before the root's children have gone. A delete made on another thread than the loader's (a script's thread that deletes its Shell with a window in it) then lost ShellProvider under it: SIGSEGV in removeTypedChild on the Shell, WindowRunTesterLoader, 4 runs in 4. With the 100 ms sleep it only had to be faster than that.
 
+### A module's sealed copy is closed with its library, once the linker has let go of the name
+- **Where:** `Module::unmapLibrary` in `core/DynamicLoader.h`, `Opened::kept` in `core/Trust.h`
+- **The code now:** The Module holds the descriptor it was mapped from. After dlclose it asks the linker for that name (RTLD_NOLOAD) and closes the descriptor when there is none; a library something else still holds keeps its copy.
+- **What was chased:** The number in /proc/self/fd/N is the name glibc knows the library by. Closed and reused while the old library was still resident, it was answered with that one: NetworkProvider's dlopen returned CryptProvider. So every descriptor was kept for the life of the process, which cost the module's bytes per load. Measured with LayoutProvider: 23 copies of about 1 MB after 23 loads.
+
 ### An unload in progress is waited for before the process exits
 - **Where:** `PendingUnloadRegistry::join_all` in `core/DynamicLoader.h`
 - **The code now:** drive_main_loop_then_exit asks the loader's ordering thread, behind every request ahead of it, and returns when none is left. A main that never comes there waits the same way once its own Root is gone (UnloadsSettled, WIRE_CONTEXT).

@@ -970,18 +970,21 @@ private:
  * each call site has to remember.
  */
     library_handle_t library_handle = nullptr;
+    // The sealed copy it is mapped from (core/Trust.h), closed with it. -1: none.
+    int              library_fd     = -1;
 public:
     bool hasLibrary() const { return library_handle != nullptr; }
     // The one way a freshly dlopen'd handle becomes this Module's. Asserts
     // nothing is already mapped: overwriting would leak the old mapping AND
     // strand whatever threads it started.
-    void adoptLibrary(library_handle_t h)
+    void adoptLibrary(library_handle_t h, int fd = -1)
     {
         if (library_handle && library_handle != h)
             ETCS_LOG("DynamicLoader:Module",
                 "adoptLibrary on '" << name << "' with a handle already mapped -- "
                 "the previous mapping is being dropped without unmapLibrary().");
         library_handle = h;
+        library_fd     = fd;
     }
     /*
  * THE teardown path for a mapped module, and the only place a library
@@ -1265,7 +1268,8 @@ public:
                 ? reinterpret_cast<const void*>(reinterpret_cast<StreamFuncResolver>(foundWorkAddr)())
                 : reinterpret_cast<const void*>(reinterpret_cast<WorkFuncResolver>(foundWorkAddr)());
             HASH_TYPE actualWorkHash = reinterpret_cast<HashFunc>(foundHashAddr)();
-            actions.insert(&ETCS::MemoryArena::getInstance(), ETCS::Buffer(baseName),
+            // In the module's arena, as the catalog that holds this table: both go with it.
+            actions.insert(module_arena, ETCS::Buffer(baseName),
                 {ETCS::Buffer(tag), ETCS::Buffer(baseName), actualWork, actualWorkHash, isStream,
                  end == "produce", ETCS::Buffer(takes), frameBytes});
         }

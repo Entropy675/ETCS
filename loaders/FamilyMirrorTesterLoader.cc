@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -330,6 +331,35 @@ int main(int, char**)
         two.join();
         check(made == 200, "two threads fill and empty it 200 times");
         check(instance() == nullptr, "...and it is gone after the last");
+
+#if defined(__linux__)
+        // The sealed copy each load is mapped from (core/Trust.h), by the name the
+        // linker has for it.
+        auto copies = []
+        {
+            ::std::vector<::std::string> out;
+            ::std::error_code            ec;
+            for (auto& fd : ::std::filesystem::directory_iterator("/proc/self/fd", ec))
+                if (::std::filesystem::read_symlink(fd.path(), ec).string().rfind("/memfd:etcs:LayoutProvider", 0) == 0)
+                    out.push_back(fd.path().string());
+            return out;
+        };
+        check(copies().empty(), "...with no copy kept of any of the times it was loaded");
+
+        c = fill();
+        const auto one_copy = copies();
+        check(one_copy.size() == 1, "loaded, it has the one copy it is mapped from");
+        void* held = one_copy.empty() ? nullptr : dlopen(one_copy[0].c_str(), RTLD_LAZY | RTLD_NOLOAD);
+        empty(c);
+        check(held && instance() == nullptr && copies() == one_copy,
+              "unloaded while something else holds the library, the copy stays, and its number is not reused");
+        c = fill();
+        check(c && ETCS::etcs_resolve_by_key("LayoutProvider:Layout", c->getRID()) != nullptr && copies().size() == 2,
+              "...and loaded again beside it, it is a new image and finds its own entities");
+        empty(c);
+        check(instance() == nullptr && copies() == one_copy, "...which leaves nothing behind when it goes");
+        if (held) dlclose(held);
+#endif
     }
     ETCS::PendingUnloadRegistry::getInstance().join_all();
 

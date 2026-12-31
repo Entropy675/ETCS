@@ -2170,12 +2170,11 @@ inline bool answer(uint8_t op, const std::string& name, const std::string& a, co
  *   web      read out of MEMFS. The page owns that filesystem and this memory
  *            alike; there is no one to race.
  *
- * A LOADED memfd IS NEVER CLOSED (kept()). Its number is the name the dynamic
- * linker knows the module by, and glibc answers a dlopen by name before it
- * opens anything: a number closed and reused is answered with whichever module
- * last had it -- still resident if a thread_local destructor pins it. Found
- * that way: NetworkProvider's dlopen returned CryptProvider. The cost is one
- * descriptor and the module's bytes per load, for the life of the process.
+ * A LOADED memfd IS CLOSED WITH ITS LIBRARY, by the Module that has it
+ * (kept(), Module::unmapLibrary), and no sooner. Its number is the name the
+ * dynamic linker knows the module by, and glibc answers a dlopen by name before
+ * it opens anything: a number reused while that library is still mapped is
+ * answered with it.
  */
 struct Opened
 {
@@ -2188,16 +2187,13 @@ struct Opened
     Opened() = default;
     Opened(const Opened&) = delete;
     Opened& operator=(const Opened&) = delete;
-    // After a successful load: the descriptor outlives this.
-    void kept()
+    // After a successful load: the descriptor is the caller's to close. -1: none.
+    int kept()
     {
-#if !defined(_WIN32)
-        static std::mutex m;
-        static std::vector<int> held;
-        if (fd < 0) return;
-        std::lock_guard<std::mutex> g(m);
-        held.push_back(fd);
-        fd = -1;
+#if defined(_WIN32)
+        return -1;
+#else
+        return std::exchange(fd, -1);
 #endif
     }
     ~Opened()

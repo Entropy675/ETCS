@@ -596,6 +596,24 @@ void ETCS::Module::unmapLibrary(ETCS::EventNode* node)
     FreeLibrary(library_handle);
 #else
     dlclose(library_handle);
+    /*
+ * The copy goes with the mapping. Its number is the name the dynamic linker
+ * knows the library by, so the linker is asked first whether it still has one of
+ * that name: something else can hold a library after its last dlclose, and that
+ * number, reused, would then be answered with this module.
+ */
+    if (library_fd >= 0)
+    {
+        const ::std::string copy = "/proc/self/fd/" + ::std::to_string(library_fd);
+        if (void* held = dlopen(copy.c_str(), RTLD_LAZY | RTLD_NOLOAD))
+        {
+            dlclose(held);
+            ETCS_LOG("DynamicLoader:Module", "Module '" << name << "' is still mapped after its unload: "
+                     "something else holds it, so its copy stays too.");
+        }
+        else ::close(library_fd);
+        library_fd = -1;
+    }
 #endif
     library_handle = nullptr;
 #else
@@ -1822,8 +1840,7 @@ bool ETCS::EventNode::LoaderStream::attachModule(
             if (!handle)
                 throw ::std::runtime_error(::std::string("Failed to load SO: ") + dlerror());
 #endif
-            sealed.kept();
-            global_mod->adoptLibrary(handle);
+            global_mod->adoptLibrary(handle, sealed.kept());
             global_mod->local_only = local;
             if (local)
                 ETCS_LOG("DynamicLoader:Module", module_name << " is this loader's own: local, it crosses no link.");

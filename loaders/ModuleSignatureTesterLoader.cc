@@ -897,9 +897,9 @@ int main(int, char**)
         std::remove((bin + "SigProbeU.so").c_str());
         check(run("spawn ChessProvider::ChessGame board\n") && s.names.count("board"),
               "the signed module under its own name does");
-        // Each load is its own /proc/self/fd/N for the life of the process: a
-        // descriptor closed after one load and reused by the next was answered
-        // by the dynamic linker with the module already loaded under that name.
+        // Each load is its own /proc/self/fd/N for as long as it is mapped: a
+        // number reused before that is answered by the dynamic linker with the
+        // module already loaded under that name.
         check(run("spawn LayoutProvider::Layout box\n") && s.names.count("box"),
               "and a second module after it is that module, not the first again");
         run("board.Delete()\nbox.Delete()\n");
